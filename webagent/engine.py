@@ -75,12 +75,19 @@ class NeedsUser(Exception):
 MUSIC_SOURCES = ("library", "yue2", "suno", "upload")   # library = a song from the music studio
 
 
+_PROJECT_LOCKS = {}
+_PROJECT_LOCKS_GUARD = threading.Lock()
+
+
 class Project:
     def __init__(self, pid):
         self.id = pid
         self.dir = PROJECTS / pid
         self.path = self.dir / "project.json"
-        self.lock = threading.RLock()
+        # one lock per project id, shared by every Project object (each request makes a new one): otherwise
+        # a page edit and the engine thread can load/save project.json at the same time and lose an update
+        with _PROJECT_LOCKS_GUARD:
+            self.lock = _PROJECT_LOCKS.setdefault(pid, threading.RLock())
 
     # -------- state
     def load(self):
@@ -500,6 +507,9 @@ class Engine:
         llm_local.release(p.log)   # Demucs (--stems, singer_id) needs the GPU too
         self.sh(p, [SCRIPTS / "analyze_audio.py", "audio/song.wav", "--stems"])
         b = p.jload("analysis/beats.json")
+        if b.get("source") == "audio":   # no score: vocal bars come from the Demucs stem, which exists only now
+            self.sh(p, [SCRIPTS / "analyze_audio.py", "audio/song.wav"])
+            b = p.jload("analysis/beats.json")
         self.align_lyrics(p, b)
         b = p.jload("analysis/beats.json")
         p.log(f"analysis: {len(b['bars'])} bars, {len(b['sections'])} sections, {b['tempo_bpm']:.1f} BPM, "
@@ -514,8 +524,10 @@ class Engine:
         song = self.library_song(p)
         stem = p.dir / "stems/htdemucs_6s/song/vocals.wav"
         timing = p.dir / "analysis/lyrics_timing.json"
+        sheet = p.dir / "lyrics.txt"   # uploaded/Suno songs: no score, so no lyrics on the sections
         if (song and song.get("instrumental")) or not stem.exists() \
-                or not any(s.get("lyrics") for s in beats["sections"]):
+                or not (any(s.get("lyrics") for s in beats["sections"])
+                        or (sheet.exists() and sheet.read_text(encoding="utf-8").strip())):
             timing.unlink(missing_ok=True)
             return
         try:
@@ -574,9 +586,9 @@ class Engine:
         lights = {l["key"]: l["description"] for l in c["lights"]}
         rng, locs = self.bar_range(p, beats), self.locations(p)
         if rng:
-            p.log(f"design: making bars {rng[0]}-{rng[1]} only ({beats['bars'][rng[0]]['start']:.1f}-"
-                  f"{beats['bars'][rng[1]]['end']:.1f}s)")
-        text = design.bars_text(beats, rng)
+            bi = {b["index"]: b for b in beats["bars"]}
+            p.log(f"design: making bars {rng[0]}-{rng[1]} only ({bi[rng[0]]['start']:.1f}-{bi[rng[1]]['end']:.1f}s)")
+        text = design.bars_text(beats, rng, p.dir)
         song = self.library_song(p)
         ctx = self.design_context(p)
         feedback, rows, soft_retried = None, None, False
@@ -588,7 +600,7 @@ class Engine:
             p.log(f"design: {len(raw)} rows in {time.time() - t0:.0f}s")
             if not errors:
                 # soft check (generic / repeated actions, stage props unused): one redesign, then accept
-                soft = design.variety(rows, list(info), c.get("stage_plate") or "")
+                soft = design.variety(rows, list(info), c.get("stage_plate") or "", c.get("subjects") or [])
                 if not soft or soft_retried or attempt == 2:
                     for s in soft:
                         p.log(f"design (accepted anyway): {s}")
@@ -697,7 +709,8 @@ class Engine:
         beats = beats or p.jload("analysis/beats.json")
         bars = beats["bars"]
         if isinstance(r, dict) and "bars" in r:
-            a, b = (max(0, min(int(x), len(bars) - 1)) for x in r["bars"])
+            lo, hi = bars[0]["index"], bars[-1]["index"]   # bar numbers (the first bars may be shifted away)
+            a, b = (max(lo, min(int(x), hi)) for x in r["bars"])
             return (min(a, b), max(a, b))
         if r == "chorus":
             for sec in beats["sections"]:
@@ -708,8 +721,8 @@ class Engine:
                         return (idx[0], idx[-1])
             return None
         if r == "first45":
-            last = max((b["index"] for b in bars if b["end"] <= bars[0]["start"] + 45), default=len(bars) - 1)
-            return (0, last)
+            last = max((b["index"] for b in bars if b["end"] <= bars[0]["start"] + 45), default=bars[-1]["index"])
+            return (bars[0]["index"], last)
         return None
 
     def range_args(self, p):
@@ -720,7 +733,7 @@ class Engine:
         rng = self.bar_range(p)
         if not rng:
             return []
-        bars = p.jload("analysis/beats.json")["bars"]
+        bars = {b["index"]: b for b in p.jload("analysis/beats.json")["bars"]}
         return ["--start", f"{bars[rng[0]]['start']:.3f}", "--end", f"{bars[rng[1]]['end']:.3f}"]
 
     def filler(self, p):
@@ -731,6 +744,7 @@ class Engine:
         c = st["concept"] or {}
         return {"title": c.get("title"), "style": c.get("style"), "brief": st.get("brief"),
                 "stage_plate": c.get("stage_plate"), "instrumental": bool(song and song.get("instrumental")),
+                "subjects": c.get("subjects") or [],
                 "vmode": self.scene_mode(p), "locations": c.get("locations") or []}
 
     # -------- storyboard editor (board): edit rows, keep what is still valid
@@ -816,7 +830,7 @@ class Engine:
         for attempt in range(2):
             req = message + (f"\n\nYour previous revision had problems, fix them:\n{fb}" if fb else "")
             rng, locs = self.bar_range(p, beats), self.locations(p)
-            raw = brain.revise_design(rows, req, design.bars_text(beats, rng), info, lights, self.design_context(p))
+            raw = brain.revise_design(rows, req, design.bars_text(beats, rng, p.dir), info, lights, self.design_context(p))
             raw, notes = design.restore_locked(raw, rows)
             fixed, errors = design.validate(raw, beats, list(info), rng, list(locs) if len(locs) > 1 else None)
             if not errors:

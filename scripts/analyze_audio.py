@@ -279,31 +279,109 @@ def detect_sections(y, sr, beat_frames, n_sections):
     return sorted(set(float(round(t, 3)) for t in times))
 
 
-def analyze_audio_only(args):
+def vocal_activity(stem, bars):
+    """bar index -> True if the Demucs vocal stem is singing for a good part of the bar."""
+    y, sr = librosa.load(str(stem), sr=SR, mono=True)
+    rms = librosa.feature.rms(y=y, hop_length=512)[0]
+    t = librosa.times_like(rms, sr=sr, hop_length=512)
+    on = rms > 0.25 * np.percentile(rms, 95)
+    out = {}
+    for b in bars:
+        m = (t >= b["start"]) & (t < b["end"])
+        out[b["index"]] = bool(m.any() and on[m].mean() > 0.3)
+    return out
+
+
+def name_sections(sections):
+    """Names for audio-only sections (no lyric tags): unsung ends are intro/outro, unsung middles break; sung
+    sections at or above the median sung energy are chorus, the rest verse. lyrics_align.py renames them from
+    the lyric tags when written lyrics exist."""
+    sung = [s for s in sections if s["vocal_bars"] >= max(1, s["n_bars"] // 3)]
+    if sum(s["vocal_bars"] for s in sections) < 0.15 * sum(s["n_bars"] for s in sections):
+        # (nearly) instrumental beat: name by energy instead; quiet ends are intro/outro, quiet middles break
+        top = max(s["mean_energy"] for s in sections)
+        med = float(np.median([s["mean_energy"] for s in sections]))
+        for i, s in enumerate(sections):
+            quiet = s["mean_energy"] < 0.5 * top
+            s["name"] = ("intro" if i == 0 else "outro" if i == len(sections) - 1 else "break") if quiet                 else "chorus" if s["mean_energy"] >= med else "verse"
+        return
+    med = float(np.median([s["mean_energy"] for s in sung])) if sung else 0.0
+    first = sections.index(sung[0]) if sung else len(sections)
+    last = sections.index(sung[-1]) if sung else -1
+    for i, s in enumerate(sections):
+        if s in sung:
+            s["name"] = "chorus" if s["mean_energy"] >= med else "verse"
+        else:
+            s["name"] = "intro" if i < first else "outro" if i > last else "break"
+
+
+def analyze_audio_only(args, warnings):
+    """No score: a steady bar grid from the onset envelope (the same grid search as the score path; librosa's
+    beat tracker drifts on trap/DnB drums), downbeat = the beat position with the strongest onsets, sections
+    from chroma+MFCC snapped to bars, vocal bars from the Demucs vocal stem when it exists."""
     feat = audio_features(args.audio)
     y, sr, dur = feat["y"], feat["sr"], feat["duration"]
-    beat_frames, beat_times = feat["beat_frames"], feat["beat_times"]
     bpb = args.beats_per_bar
-    strengths = feat["onset_env"][np.clip(beat_frames, 0, len(feat["onset_env"]) - 1)]
-    phase = int(np.argmax([strengths[q::bpb].mean() if len(strengths[q::bpb]) else 0
-                           for q in range(bpb)]))
-    downbeats = beat_times[phase::bpb]
-    energy = energy_at(feat, beat_times)
+    p, phase, contrast = grid_search(y, sr, 60.0 / feat["tempo"])
+    if contrast < 1.3:
+        warnings.append(f"weak beat grid (contrast {contrast:.2f}); check the bars by ear")
+    beat_times = np.arange(phase % p, dur, p)
+    frames = librosa.time_to_frames(beat_times, sr=sr, hop_length=512)
+    env = feat["onset_env"]
+    strengths = env[np.clip(frames, 0, len(env) - 1)]
+    q = int(np.argmax([strengths[k::bpb].mean() if len(strengths[k::bpb]) else 0 for k in range(bpb)]))
+    bar_len = bpb * p
+    first_down = beat_times[q] if q < len(beat_times) else 0.0
+    t0 = first_down - np.ceil(first_down / bar_len) * bar_len      # bar 0 starts at or before 0 s
+    bars, downbeats = [], []
+    k = 0
+    while t0 + k * bar_len < dur - 0.25 * bar_len:
+        a, b = t0 + k * bar_len, min(dur, t0 + (k + 1) * bar_len)
+        if a >= 0:
+            downbeats.append(float(a))
+        bars.append({"index": k, "start": max(0.0, float(a)), "end": float(b), "chord": None})
+        k += 1
+    bars[-1]["end"] = dur
+    for b, e in zip(bars, energy_at(feat, [b["start"] for b in bars])):
+        b["energy"] = round(float(e), 3)
+    stem = Path("stems/htdemucs_6s") / Path(args.audio).stem / "vocals.wav"
+    if stem.exists():
+        voc = vocal_activity(stem, bars)
+    else:
+        voc = {}
+        warnings.append("no vocal stem yet: every bar counts as vocal (run with --stems, then analyse again)")
+    for b in bars:
+        b["vocal"] = voc.get(b["index"], True)
 
-    bounds = detect_sections(y, sr, beat_frames, args.sections)
-    if not bounds or bounds[0] > 0.01:
-        bounds = [0.0] + bounds
+    # section bounds -> bar starts, at least 4 bars apart
+    bounds = detect_sections(y, sr, feat["beat_frames"], args.sections)
+    starts = [0]
+    for t in bounds:
+        bi = int(round((t - t0) / bar_len))
+        if 4 <= bi <= len(bars) - 4 and bi - starts[-1] >= 4:
+            starts.append(bi)
     sections = []
-    for i, start in enumerate(bounds):
-        end = bounds[i + 1] if i + 1 < len(bounds) else dur
-        mask = (beat_times >= start) & (beat_times < end)
-        sections.append({"index": i, "name": f"section{i}", "start": start, "end": float(end),
-                         "mean_energy": round(float(energy[mask].mean()) if mask.any() else 0.0, 3)})
+    for i, sb in enumerate(starts):
+        eb = starts[i + 1] if i + 1 < len(starts) else len(bars)
+        sbars = bars[sb:eb]
+        sections.append({"index": i, "name": f"section{i}", "start": sbars[0]["start"], "end": sbars[-1]["end"],
+                         "start_bar": sb, "n_bars": eb - sb, "vocal_bars": sum(b["vocal"] for b in sbars),
+                         "mean_energy": round(float(np.mean([b["energy"] for b in sbars])), 3), "lyrics": []})
+        for b in sbars:
+            b["section_index"] = i
+    name_sections(sections)
+    for b in bars:
+        b["section"] = sections[b["section_index"]]["name"]
+    lyrics = load_lyrics(args)
+    if lyrics:
+        attach_lyrics(sections, lyrics)
+    beats = [float(t) for t in beat_times]
     return {
         "audio": str(args.audio), "duration": dur, "source": "audio",
-        "tempo_bpm": feat["tempo"], "beats_per_bar": bpb,
-        "beats": [float(t) for t in beat_times], "downbeats": [float(t) for t in downbeats],
-        "beat_energy": [float(e) for e in energy], "sections": sections,
+        "tempo_bpm": 60.0 / p, "meter": f"{bpb}/4", "beats_per_bar": bpb,
+        "beats": beats, "downbeats": downbeats,
+        "beat_energy": [float(e) for e in energy_at(feat, beats)], "sections": sections, "bars": bars,
+        "alignment": {"period": round(p, 4), "grid_contrast": round(contrast, 2), "t0": round(float(t0), 4)},
     }
 
 
@@ -339,7 +417,7 @@ def main():
         if not score["n_bars"] or score["first_onset_beat"] is None:
             warnings.append("score has no notes; falling back to audio-only analysis")
             use_score = False
-    result = analyze_with_score(args, score, warnings) if use_score else analyze_audio_only(args)
+    result = analyze_with_score(args, score, warnings) if use_score else analyze_audio_only(args, warnings)
     result["warnings"] = warnings
 
     out = Path(args.out)

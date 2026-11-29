@@ -30,6 +30,10 @@ def load_timing(beats_path):
     if not p.exists():
         return None
     data = json.loads(p.read_text(encoding="utf-8"))
+    # a poor Whisper match (heavy vocal effects, wrong language) would leave most bars without lyrics:
+    # fall back to spreading the sheet evenly unless most written lines were found
+    if data.get("matched_lines", 0) < 0.6 * max(1, data.get("written_lines", 1)):
+        return None
     return data.get("lines") or None
 
 

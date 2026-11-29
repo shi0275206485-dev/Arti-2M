@@ -117,7 +117,7 @@ async function refresh() {
   const log = $("#log"); const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
   log.textContent = data.log.join("\n"); if (atBottom) log.scrollTop = log.scrollHeight;
   // only re-render the panel when something relevant changed (keeps edits in text areas)
-  const key = JSON.stringify([LANG, v, st.stages, st.music, st.qc, st.refs, st.final, st.animatic, st.board_proposal?.t,
+  const key = JSON.stringify([LANG, v, st.stages, st.music, st.qc, st.refs, st.final, st.animatic, st.board_proposal?.t, st.publish?.job, st.publish?.uploads?.length, st.publish?.assets?.t,
     data.shots.map((s) => [s.id, s.bars, s.frame_file, s.clip_file])]);
   const typing = document.activeElement?.matches?.("input,textarea,select") && document.activeElement.closest("#panel");
   if (key !== lastPanelKey && !typing) { lastPanelKey = key; renderPanel(v); }
@@ -203,12 +203,13 @@ function renderPanel(stage) {
       : `<p class="muted">${t("按小节时间轴把所有片段拼接成片。")}</p>`;
     h += postPanel(data.post);
     h += actionsBar(stage, `<button id="postgo" class="${st.final ? "" : "hidden"}">${t("保存后期设置并重新拼接")}</button>`);
+    h += publishPanel(st);
   }
   P.innerHTML = h;
   bindCommon();
   if (stage === "music") bindMusic(st);
   if (stage === "design") initBoard();
-  if (stage === "assemble") bindPost();
+  if (stage === "assemble") { bindPost(); initPublish(); }
   const save = $("#savec");
   if (save) save.onclick = async () => {
     const nc = structuredClone(c);
@@ -387,13 +388,22 @@ function bindMusic(st) {
 let modalKind = null;   // "shot" | "workflows": re-rendered on language switch
 let modalShot = null;
 
-function closeModal() { $("#modal").classList.add("hidden"); modalKind = null; }
+function closeModal() {
+  // hiding alone keeps <video>/<audio> playing in the background: stop them and drop the content
+  $("#mbox").querySelectorAll("video, audio").forEach(m => { m.pause(); m.removeAttribute("src"); m.load(); });
+  $("#mbox").innerHTML = "";
+  $("#modal").classList.add("hidden"); modalKind = null;
+}
 
 function openShot(sid, vid, keepText) {
   modalKind = "shot"; modalShot = [sid, vid];
   const s = data.shots.find((x) => x.id === sid);
   const q = vid ? s.qc_clip : s.qc_frame;
-  const media = vid ? (s.clip_file ? `<video controls autoplay loop src="${F(s.clip_file)}"></video>` : "")
+  // LTX makes up its own soundtrack for every clip (the final MV drops it and uses the song), so the preview
+  // mutes the clip and plays the song at this shot's time instead
+  const media = vid ? (s.clip_file ? `<video id="mvid" controls autoplay loop muted src="${F(s.clip_file)}"></video>
+      <audio id="maud" preload="auto" src="${F("audio/song.wav")}"></audio>
+      <div class="muted">${t("预览播放的是原曲这一段（模型生成的片段自带声音，成片不用）")}</div>` : "")
     : (s.frame_file ? `<img src="${F(s.frame_file)}">` : "");
   const vers = vid ? s.clip_versions : s.frame_versions, chosen = vid ? s.clip_file : s.frame_file;
   const strip = vers.length > 1 ? `<div class="label">${t("版本（点选使用哪一版，其余都保留）")}</div><div class="verstrip">` + vers.map((f, k) =>
@@ -417,6 +427,22 @@ function openShot(sid, vid, keepText) {
     await api(`/api/projects/${cur}/choose`, { kind: vid ? "clips" : "frames", sid, file: el.dataset.ver });
     await refresh(); openShot(sid, vid);
   });
+  const mv = $("#mvid"), ma = $("#maud");
+  if (mv && ma) {
+    // the clip's "sound" button controls the song; the clip's own audio stays muted
+    const off = s.video.mode === "lipsync" ? 0 : ((s.edit || {}).offset || 0);
+    const songT = () => Math.max(0, s.start + mv.currentTime - off);
+    const sync = () => { if (Math.abs(ma.currentTime - songT()) > 0.15) ma.currentTime = songT(); };
+    mv.onplay = () => { sync(); ma.play().catch(() => {}); };
+    mv.onpause = () => ma.pause();
+    mv.onseeked = sync;
+    mv.ontimeupdate = sync;            // also re-syncs when the clip loops back to 0
+    mv.onvolumechange = () => {        // the clip's mute button / volume slider control the song
+      ma.volume = mv.volume;
+      if (!mv.muted) { ma.muted = !ma.muted; mv.muted = true; }
+    };
+    if (!mv.paused) mv.onplay();
+  }
   $("#mbox").querySelectorAll(".ver video").forEach((v) => { v.onmouseenter = () => v.play(); v.onmouseleave = () => v.pause(); });
   const me = $("#medit");
   if (me) me.onclick = async () => {

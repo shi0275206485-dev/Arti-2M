@@ -1,5 +1,5 @@
 // Settings: local LLM (Unsloth Studio) instead of Claude, chosen per task. Server: /api/llm* (webagent/llm_local.py).
-const LLM_TASKS = { song: "写歌", cover: "封面提示词", concept: "MV 概念", design: "分镜设计", pick: "挑参考图（看图）", qc: "质检（看图）" };
+const LLM_TASKS = { song: "写歌", cover: "封面提示词", concept: "MV 概念", design: "分镜设计", pick: "挑参考图（看图）", qc: "质检（看图）", publish: "发布文案" };
 const errText = (e) => { let m = e.message || String(e); try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return m; };
 
 async function loadLlm() {

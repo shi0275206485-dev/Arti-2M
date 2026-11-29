@@ -75,7 +75,8 @@ def timed_events(timing, cut0, cut1, karaoke):
         if karaoke:
             parts, t = [], a
             for i, (w, ws, we) in enumerate(words):
-                w = w.replace("{", "(").replace("}", ")") + ("" if i == len(words) - 1 else " ")
+                cjk = re.search(r"[぀-ヿ㐀-鿿가-힯]", w)   # Chinese/Japanese/Korean: no spaces between characters
+                w = w.replace("{", "(").replace("}", ")") + ("" if i == len(words) - 1 or cjk else " ")
                 if we <= a:                      # already sung before the cut starts
                     parts.append(f"{{\\k0}}{w}")
                     continue

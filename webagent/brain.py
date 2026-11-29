@@ -147,9 +147,15 @@ description of the first location. lights are now moods / times of day for the l
 DAWN), still 5-8 keys. Keep it simple and readable: one clear arc, no crowds, no complex action.""",
     "visualizer": """
 
-MODE: VISUALIZER (no people). members must be an empty list: the video is abstract / atmospheric imagery
-driven by the music (light, shapes, landscapes, objects, particles). stage_plate is the main set or landscape
-the inserts are built around (no people, no letters). lights are 6-8 visual states that follow the song's energy.
+MODE: VISUALIZER (no performers). members must be an empty list. Only PEOPLE are left out (no singers, no
+visible faces or drivers): everything else the brief asks for is the heart of the video. subjects: 1-3 short
+English noun phrases for the brief's main subjects, each with a fixed look so it stays recognisable (e.g. brief
+"neon city street racing" -> "a matte-black sports car with cyan underglow", "a white drift car with magenta
+light strips"); if the brief names no subject, pick concrete ones that fit the song (not just "light"). The
+subjects appear in most shots; abstract light / particles are only accents between them. stage_plate is the main
+set or landscape where the subjects are shown (no people, no letters); it may contain the subjects and must never
+exclude them ("no cars" when the brief is about cars is wrong). This overrides the single-stage rules above: no
+stage, no singing; lights are 6-8 visual states that follow the song's energy.
 Lyrics stay as they are (or empty for instrumentals).""",
 }
 
@@ -180,6 +186,8 @@ def concept(brief, song=None, cast=None, vmode="stage", style=None):
                      "string. Members perform through presence, looks, small natural movement and interaction with "
                      "each other and the light; no instruments in their hands, no microphones.")
     schema = CONCEPT_SCHEMA
+    if vmode == "visualizer":
+        schema = _obj({**CONCEPT_SCHEMA["properties"], "subjects": {"type": "array", "items": S}})
     if vmode == "story":
         schema = _obj({**CONCEPT_SCHEMA["properties"],
                        "locations": {"type": "array", "items": _obj({"key": S, "description": S})}})
@@ -190,6 +198,8 @@ def concept(brief, song=None, cast=None, vmode="stage", style=None):
                  lyrics=song.get("lyrics") or "")
     if vmode == "visualizer":
         c["members"] = []
+        c["subjects"] = [s.strip() for s in c.get("subjects") or [] if s and s.strip()][:3]
+        c["stage_plate"] = _keep_subjects(c["stage_plate"], c["subjects"])
     elif cast:   # never trust the model to copy them: the portraits only match the saved looks
         c["members"] = [dict(m) for m in cast]
     else:
@@ -200,6 +210,26 @@ def concept(brief, song=None, cast=None, vmode="stage", style=None):
         c["locations"] = _fix_locations(c.get("locations") or [], c["stage_plate"])
         c["stage_plate"] = c["locations"][0]["description"]
     return c
+
+
+def subject_words(subjects):
+    """Head nouns of the visualizer subjects ('a matte-black sports car with cyan underglow' -> car / cars), used
+    to keep them in the plate and to check that the storyboard actually shows them."""
+    words = set()
+    for s in subjects or []:
+        head = re.split(r"\b(?:with|in|on|of|and|that)\b", s.lower())[0]
+        toks = re.findall(r"[a-z]+", head)
+        if toks:
+            w = toks[-1].rstrip("s") if len(toks[-1]) > 3 else toks[-1]
+            words |= {w, w + "s"}
+    return {w for w in words if len(w) > 2}
+
+
+def _keep_subjects(plate, subjects):
+    """Drop negations of the subjects that the 'empty plate' habit adds ('no people, no cars')."""
+    for w in subject_words(subjects):
+        plate = re.sub(rf",?\s*\bno (?:\w+ )?{w}\b", "", plate, flags=re.I)
+    return plate
 
 
 def _fix_locations(locs, plate):
@@ -304,8 +334,39 @@ def cover_prompt(title, style, lyrics="", instrumental=False, genre=None, brief=
     return _call(COVER_SYSTEM, [{"type": "text", "text": text}], COVER_SCHEMA, effort="low", max_tokens=8000, task="cover")
 
 
+# ---------------------------------------------------------------- publishing (YouTube title/description/tags)
+PUBLISH_SCHEMA = _obj({"title": S, "description": S, "tags": {"type": "array", "items": S},
+                       "shorts_title": S, "language": S})
+PUBLISH_SYSTEM = """You write the YouTube listing for an original AI-made music video (song and pictures were made
+with AI tools by the uploader). Write in the language of the song's title/lyrics (English if unclear).
+- title: max 70 characters: "<Song title> - <short hook>" or "<Song title> (Official Music Video)"-style, honest,
+  no clickbait, no ALL CAPS, no emoji spam, no other artists' names, no words like "official remix" of real songs.
+- description: 600-1500 characters. First two lines = a hook about the song and the video (shown above "more").
+  Then a short paragraph about the mood/story of the visuals, then the lyrics (if any, a short excerpt of up to
+  8 lines, not the whole song), then 3-5 hashtags on the last line. Include the line
+  "Music and visuals created with AI tools." Never claim a real artist, label or brand; no links.
+- tags: 10-20 search tags (genre, mood, instruments, visual theme, "AI music video", language), each <= 30 chars.
+- shorts_title: max 60 characters for a vertical chorus cut, ending with " #Shorts".
+- language: the BCP-47 code of the listing language (e.g. "en", "zh-Hans", "ja", "ko")."""
+
+
+def publish_meta(title, style, lyrics="", brief="", visuals="", instrumental=False, allow_local=True):
+    """allow_local=False: Claude only (the local model would stop ComfyUI under a running render)."""
+    text = (f"Song title: {title or '(untitled)'}\nStyle: {style}\n"
+            + (f"Creator's idea for the video: {brief}\n" if brief else "")
+            + (f"What the video shows: {visuals}\n" if visuals else "")
+            + ("Instrumental (no lyrics).\n" if instrumental or not (lyrics or "").strip()
+               else f"Lyrics:\n{lyrics[:3000]}\n"))
+    r = _call(PUBLISH_SYSTEM, [{"type": "text", "text": text}], PUBLISH_SCHEMA, effort="low", max_tokens=8000,
+              task="publish" if allow_local else None)
+    r["tags"] = [t.strip().lstrip("#") for t in r.get("tags") or [] if t.strip()][:25]
+    if "ai tools" not in r.get("description", "").lower() and "AI" not in r.get("description", ""):
+        r["description"] = r.get("description", "").rstrip() + "\n\nMusic and visuals created with AI tools."
+    return r
+
+
 # ---------------------------------------------------------------- shot design
-SIZES = ["close-up", "medium close-up", "medium", "wide"]
+SIZES =["close-up", "medium close-up", "medium", "wide"]
 KINDS = ["solo", "duo", "stage_wide", "back_view", "empty"]
 DESIGN_SCHEMA = _obj({"rows": {"type": "array", "items": _obj({
     "first_bar": {"type": "integer"}, "last_bar": {"type": "integer"},
@@ -400,9 +461,12 @@ VMODE_DESIGN = {
   (sitting on the bed edge, leaning on the railing, walking two steps along the street). The light key is the
   location's mood / time of day and should match the location (e.g. no DAWN light in a night scene).""",
     "visualizer": """
-- VISUALIZER MODE: there are no members. Every row is kind "empty" with members [] and lipsync null; the action
-  describes the image (light, shapes, landscape, objects, particles, the set), the motion how it moves with the
-  music. Vary the images strongly between rows (scale, subject, colour) and cut faster on high-energy bars.""",
+- VISUALIZER MODE: there are no members (no people at all). Every row is kind "empty" with members [] and
+  lipsync null. The listed SUBJECTS are the stars: at least two thirds of the rows show one of them doing
+  something that fits the music, named in the action (e.g. "the black sports car drifts through a wet corner,
+  tyre smoke glowing magenta", "close-up of the white drift car's front wheel throwing sparks", "the two cars race
+  side by side under a bridge"); the rest are accents (city, light streaks, reflections). Vary scale and angle
+  between rows (wide chase, low tracking shot, close-up detail) and cut faster on high-energy bars.""",
 }
 
 
@@ -423,6 +487,8 @@ def _design_brief_base(members, lights, ctx):
             + (" (instrumental: nobody sings)" if ctx.get("instrumental") else "")
             + (f"\nMV idea: {ctx['brief']}" if ctx.get("brief") else "")
             + (f"\nStage (the set every shot happens on): {ctx['stage_plate']}" if ctx.get("stage_plate") else "")
+            + ("\nSUBJECTS (show them in at least two thirds of the rows): " + "; ".join(ctx["subjects"])
+               if ctx.get("subjects") else "")
             + f"\n\nMembers (left to right on stage):\n{mem}\n\nLighting keys:\n{lt}")
 
 

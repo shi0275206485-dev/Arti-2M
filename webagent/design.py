@@ -6,6 +6,7 @@ the stage, close-ups keep hands out of frame, mediums keep arms relaxed, no micr
 import importlib.util
 import json
 import re
+from difflib import SequenceMatcher
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -38,6 +39,8 @@ def cut_ok(a, b):
     """True when the cut a -> b changes the subject, the size by >= 2 steps or the camera-angle family."""
     if subject(a) != subject(b):
         return True
+    if a["kind"] == "empty" and SequenceMatcher(None, a["action"].lower(), b["action"].lower()).ratio() < 0.6:
+        return True   # no people: a different thing in the frame (city -> highway) is already a change of subject
     if abs(SIZES.index(a["size"]) - SIZES.index(b["size"])) >= 2:
         return True
     return ANGLE_FAMILY[a.get("angle", "front")] != ANGLE_FAMILY[b.get("angle", "front")]
@@ -46,6 +49,10 @@ def cut_ok(a, b):
 def fix_cut(prev, r):
     """Make r contrast with prev by changing only HOW it is filmed, never what happens: solo shots switch between
     close-up and medium, otherwise the camera angle changes. Returns a note, or None if nothing fits."""
+    if r["kind"] == "empty":   # the same view again: jump the shot size (empty shots keep the front angle)
+        alt = "close-up" if SIZES.index(prev["size"]) >= 2 else "wide"
+        r["size"] = alt
+        return f"size -> {alt}"
     if r["kind"] == "solo":
         alt = "medium" if SIZES.index(prev["size"]) <= 1 else "close-up"
         if abs(SIZES.index(alt) - SIZES.index(prev["size"])) >= 2:
@@ -106,16 +113,24 @@ def _gaze(r):
             "down": ", eyes lowered", "up": ", eyes raised toward the lights", "partner": ""}[g]
 
 
-def _bar_lyrics():
+def _build_shots():
     spec = importlib.util.spec_from_file_location("build_shots", ROOT / "scripts" / "build_shots.py")
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
-    return mod.bar_lyrics
+    return mod
 
 
-def bars_text(beats, rng=None):
+def bar_lyrics(beats, root=None):
+    """bar -> lyric line, the same as shots.json: from the sung timing (analysis/lyrics_timing.json under the
+    project dir `root`) when there is a good one, else spread evenly."""
+    mod = _build_shots()
+    timing = mod.load_timing(Path(root) / "analysis/beats.json") if root else None
+    return mod.bar_lyrics(beats, timing)
+
+
+def bars_text(beats, rng=None, root=None):
     """The bar grid for the model; rng = (first_bar, last_bar) limits it to the part of the song being made."""
-    lyr = _bar_lyrics()(beats)
+    lyr = bar_lyrics(beats, root)
     secs = beats["sections"]
     lines = []
     for b in beats["bars"]:
@@ -161,7 +176,8 @@ def validate(rows, beats, members, rng=None, locations=None):
     rng = (first_bar, last_bar): the rows must cover exactly these bars (default: the whole song).
     locations: location keys (story mode); every row gets a valid one."""
     vocal = {b["index"]: b["vocal"] for b in beats["bars"]}
-    first, last = rng or (0, len(beats["bars"]) - 1)
+    # bar numbers, not list positions: after a bar shift (align_fix) the first bars may be gone
+    first, last = rng or (beats["bars"][0]["index"], beats["bars"][-1]["index"])
     errors, fixed = [], []
     rows = sorted(rows, key=lambda r: r["first_bar"])
     expect = first
@@ -217,7 +233,7 @@ def _norm_action(r, members):
     return " ".join(t.split())
 
 
-def variety(rows, members, plate=""):
+def variety(rows, members, plate="", subjects=()):
     """Soft problems of a structurally valid design: generic or repeated actions, the stage never used.
     Returned as feedback for one redesign (the design is accepted if they persist)."""
     issues = []
@@ -244,6 +260,14 @@ def variety(rows, members, plate=""):
         if len(used) < max(2, len(people) // 5):
             issues.append(f"the stage has a {props[0]} but only {len(used)} of {len(people)} people shots use it: "
                           "let members lean on, sit on/in or stand beside it in about a third of the shots")
+    if subjects and not people:   # visualizer: the brief's subjects (cars, ...) must actually be on screen
+        from .brain import subject_words
+        words = subject_words(subjects)
+        shown = [r for r in rows if any(re.search(rf"\b{w}\b", (r.get("action") or "").lower()) for w in words)]
+        if len(shown) < len(rows) / 2:
+            issues.append(f"only {len(shown)} of {len(rows)} rows show the subjects ({'; '.join(subjects)}): name "
+                          "one of them in the action of at least two thirds of the rows; light/particles only as "
+                          "accents")
     return issues
 
 

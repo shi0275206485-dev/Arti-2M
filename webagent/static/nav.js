@@ -21,7 +21,7 @@ function route() {
   if (page === "mv" || page === "mvlib") refreshList().catch(() => {});
   if (page === "mv") refreshSongs().catch(() => {});
   if (page === "mv" || page === "cast") refreshCast().catch(() => {});
-  if (page === "settings") loadLlm().catch(() => {});
+  if (page === "settings") { loadLlm().catch(() => {}); loadYoutube().catch(() => {}); }
   $("#main").scrollTop = 0;
 }
 

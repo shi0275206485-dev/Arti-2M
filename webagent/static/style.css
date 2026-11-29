@@ -238,3 +238,13 @@ button.danger:hover:not(:disabled) { background:var(--bad); color:#fff; }
 .postkv { max-width:720px; } .postkv input[type=range] { width:200px; }
 .platerow { display:flex; gap:10px; flex-wrap:wrap; } .platerow figure { margin:0; } .platerow img { max-height:260px; max-width:420px; border-radius:8px; display:block; }
 .platerow figcaption { font-size:12px; color:var(--muted); }
+
+/* publish panel */
+.pubgrid{display:flex;gap:16px;flex-wrap:wrap;align-items:flex-start;margin:8px 0}
+.pubgrid figure{margin:0}
+.pubgrid img{width:320px;max-width:100%;border-radius:6px;display:block}
+.pubgrid video{border-radius:6px;display:block;max-width:100%}
+.pubgrid figcaption{font-size:12px;opacity:.7;margin-top:4px}
+.manual{padding-left:20px;line-height:1.9}
+.manual li{margin:6px 0}
+.manual .row{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:4px}

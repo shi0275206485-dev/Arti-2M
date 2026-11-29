@@ -9,11 +9,12 @@ from pathlib import Path
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 
-from . import brain, cast, design, engine, llm_local, studio, workflows
+from . import brain, cast, design, engine, llm_local, publish, studio, workflows
 
 sys.path.insert(0, str(engine.SCRIPTS))
 import spotify_genres  # noqa: E402
 import suno_api  # noqa: E402
+import youtube_api  # noqa: E402
 
 app = FastAPI(title="MV Agent")
 ENGINE = engine.Engine()
@@ -62,9 +63,10 @@ def static(name: str):
 
 @app.get("/api/status")
 def status():
-    cfg = llm_local.load_cfg()
-    return {"claude": brain.status(), "current": ENGINE.current, "queue": ENGINE.queued(),
-            "llm": {"model": cfg["model"], "tasks": cfg["tasks"], "ready": {t: brain.ready(t) for t in llm_local.TASKS}}}
+    cfg, claude = llm_local.load_cfg(), brain.status()   # polled every few seconds: read the config once
+    ready = {t: (cfg["tasks"].get(t) == "local" and bool(cfg["model"])) or claude["ok"] for t in llm_local.TASKS}
+    return {"claude": claude, "current": ENGINE.current, "queue": ENGINE.queued(),
+            "llm": {"model": cfg["model"], "tasks": cfg["tasks"], "ready": ready}}
 
 
 @app.post("/api/key")
@@ -236,7 +238,7 @@ def board(pid: str):
     p = proj(pid)
     st, lights, members = _board_ctx(p)
     beats = p.jload("analysis/beats.json")
-    lyr = design._bar_lyrics()(beats)
+    lyr = design.bar_lyrics(beats, p.dir)
     shots = {tuple(s["bars"]): s for s in p.jload("shots/shots.json", [])}
     fidx, cidx = p.jload("shots/frames/index.json", {}), p.jload("clips/index.json", {})
     rows = p.jload("shots/design_rows.json", [])
@@ -294,6 +296,8 @@ def choose_version(pid: str, kind: str = Body(...), sid: str = Body(...), file: 
     rel = {"frames": "shots/frames/index.json", "clips": "clips/index.json"}.get(kind)
     if not rel:
         raise HTTPException(400, "kind must be frames or clips")
+    if jobs_for(pid):   # gen_frames/gen_videos/board_apply rewrite index.json from their own copy
+        raise HTTPException(409, "this MV has a job running or queued: wait until it finishes")
     with p.lock:
         idx = p.jload(rel, {})
         if sid not in idx or file not in [v["file"] for v in idx[sid].get("versions", [])]:
@@ -386,7 +390,10 @@ def llm_get():
 
 @app.post("/api/llm")
 def llm_save(config: dict = Body(..., embed=True)):
-    return {"config": llm_local.save_cfg(config)}
+    try:
+        return {"config": llm_local.save_cfg(config)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.get("/api/llm/models")
@@ -621,6 +628,123 @@ def suno_callback(code: str = None, state: str = None, error: str = None):
 def suno_logout():
     suno_api.logout()
     _suno_cache["data"] = None
+    return {"ok": True}
+
+
+# ---------- publishing (YouTube): sign-in, listing text, thumbnail, Shorts cut, upload
+_CB_PAGE = ("<!doctype html><meta charset=utf-8><body style='font:16px sans-serif;background:#0e0f14;color:#e6e7ee;"
+            "padding:40px'><p>{}</p><script>setTimeout(()=>window.close(),1500)</script>")
+
+
+@app.get("/api/youtube")
+def youtube_status():
+    return youtube_api.status()
+
+
+@app.post("/api/youtube/client")
+def youtube_client(client: dict = Body(..., embed=True)):
+    """The OAuth client file the user downloaded from Google Cloud Console (stored in .youtube/, git-ignored)."""
+    try:
+        youtube_api.save_client(client)
+    except youtube_api.YTError as e:
+        raise HTTPException(400, str(e))
+    return youtube_api.status()
+
+
+@app.get("/api/youtube/login")
+def youtube_login():
+    try:
+        return {"url": youtube_api.login_url(youtube_api.REDIRECTS[0])}
+    except youtube_api.YTError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/youtube/callback", response_class=HTMLResponse)
+def youtube_callback(code: str = None, state: str = None, error: str = None):
+    if error or not code:
+        return _CB_PAGE.format(f"YouTube 登录未完成 / YouTube sign-in not completed: {error or 'no code'}")
+    try:
+        youtube_api.finish_login(code, state)
+    except youtube_api.YTError as e:
+        return _CB_PAGE.format(f"YouTube 登录失败 / YouTube sign-in failed: {e}")
+    return _CB_PAGE.format("已登录 YouTube，可以关闭此页 / Signed in to YouTube - you can close this tab.")
+
+
+@app.post("/api/youtube/logout")
+def youtube_logout():
+    youtube_api.logout()
+    return {"ok": True}
+
+
+@app.get("/api/projects/{pid}/publish")
+def publish_get(pid: str):
+    p = proj(pid)
+    return {"publish": publish.state(p), "rights": publish.rights(p), "busy": publish.busy(pid),
+            "final": p.load().get("final"), "aspect": ENGINE.opts(p)["aspect"]}
+
+
+@app.post("/api/projects/{pid}/publish/prepare")
+def publish_prepare(pid: str, regen_text: bool = Body(True, embed=True)):
+    p = proj(pid)
+    if not p.load().get("final"):
+        raise HTTPException(400, "no final cut yet: assemble the MV first")
+    try:
+        publish.start(p, "prepare", lambda p: publish.prepare(ENGINE, p, regen_text))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/projects/{pid}/publish/meta")
+def publish_meta(pid: str, kind: str = Body(...), meta: dict = Body(...)):
+    p = proj(pid)
+    if kind not in ("video", "shorts"):
+        raise HTTPException(400, "kind must be video or shorts")
+    clean = {"title": str(meta.get("title") or "").strip()[:100],
+             "description": str(meta.get("description") or "")[:5000],
+             "tags": [str(t).strip().lstrip("#")[:100] for t in (meta.get("tags") or []) if str(t).strip()][:40],
+             "language": str(meta.get("language") or "")[:20],
+             "privacy": meta.get("privacy") if meta.get("privacy") in ("private", "unlisted", "public") else "private",
+             "made_for_kids": bool(meta.get("made_for_kids", False))}
+    if not clean["title"]:
+        raise HTTPException(400, "the title is empty")
+    key = "shorts_meta" if kind == "shorts" else "meta"
+    p.update(lambda st: st.setdefault("publish", {}).__setitem__(key, clean))
+    return {key: clean}
+
+
+@app.post("/api/projects/{pid}/publish/record")
+def publish_record(pid: str, kind: str = Body(...), url: str = Body(...)):
+    """Manual mode: the user uploaded in YouTube Studio themselves and pastes the link here."""
+    p = proj(pid)
+    if kind not in ("video", "shorts"):
+        raise HTTPException(400, "kind must be video or shorts")
+    m = re.fullmatch(r"https://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?v=|shorts/)|youtu\.be/)([\w-]{11})\S*", url.strip())
+    if not m:
+        raise HTTPException(400, "paste a YouTube video link (youtu.be/..., youtube.com/watch?v=... or /shorts/...)")
+    st = p.load()
+    meta = (st.get("publish") or {}).get("shorts_meta" if kind == "shorts" else "meta") or {}
+    rec = {"platform": "youtube", "kind": kind, "id": m.group(1), "url": f"https://youtu.be/{m.group(1)}",
+           "manual": True, "title": meta.get("title"), "t": time.time()}
+    p.update(lambda st: st.setdefault("publish", {}).setdefault("uploads", []).append(rec))
+    p.log(f"publish: recorded manual upload {rec['url']} ({kind})")
+    return rec
+
+
+@app.post("/api/projects/{pid}/publish/upload")
+def publish_upload(pid: str, kind: str = Body(...), confirm_rights: bool = Body(False)):
+    """Started by the user's click on Upload (with the rights box ticked); nothing uploads on its own."""
+    p = proj(pid)
+    if kind not in ("video", "shorts"):
+        raise HTTPException(400, "kind must be video or shorts")
+    if not confirm_rights:
+        raise HTTPException(400, "confirm that you own the rights to the music and the pictures first")
+    if not youtube_api.signed_in():
+        raise HTTPException(400, "sign in to YouTube first (Settings)")
+    try:
+        publish.start(p, "upload_" + kind, lambda p: publish.upload(p, kind))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
     return {"ok": True}
 
 

@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CFG_FILE = ROOT / ".llm" / "unsloth.json"
-TASKS = ["song", "cover", "concept", "design", "pick", "qc"]
+TASKS = ["song", "cover", "concept", "design", "pick", "qc", "publish"]
 DEFAULT = {"base_url": "http://127.0.0.1:8888", "api_key": "", "model": "", "gguf_variant": "",
            "thinking": False, "unload_for_gpu": True, "context": 32768, "tasks": {t: "local" for t in TASKS}}   # local first (saves Claude tokens)
 
@@ -50,7 +50,12 @@ def save_cfg(new):
             cfg[k] = str(new[k] or "").strip()
     cfg["base_url"] = cfg["base_url"].rstrip("/").removesuffix("/v1") or DEFAULT["base_url"]
     if new.get("api_key"):            # empty = keep the stored key
-        cfg["api_key"] = new["api_key"].strip()
+        key = new["api_key"].strip()
+        # HTTP headers are latin-1: a key pasted with other text (seen: Chinese characters) crashed every request
+        if not key.isascii() or any(c.isspace() for c in key):
+            raise ValueError("the API key must be the key alone (letters, digits, - and _), with no spaces or "
+                             "other text; copy it again from Unsloth Studio Settings -> API")
+        cfg["api_key"] = key
     for k in ("thinking", "unload_for_gpu"):
         if k in new:
             cfg[k] = bool(new[k])
@@ -83,6 +88,8 @@ def any_local():
 # ---------------------------------------------------------------- HTTP
 def _req(path, body=None, timeout=30, method=None):
     cfg = load_cfg()
+    if cfg["api_key"] and not cfg["api_key"].isascii():
+        raise Unavailable("the saved Unsloth Studio API key contains non-ASCII characters; enter it again in Settings")
     data = None if body is None else json.dumps(body).encode()
     r = urllib.request.Request(cfg["base_url"] + path, data=data, method=method or ("POST" if data else "GET"),
                                headers={"Content-Type": "application/json",

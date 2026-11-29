@@ -6,6 +6,11 @@ Usage:
 
 video.mode "lipsync" -> workflows/ltx23_ia2v_api.json: the shot's slice of the vocal stem
 drives the mouth (audio latent is kept, not regenerated). "i2v" -> workflows/ltx23_i2v_api.json.
+LTX-2.3 makes sound and picture together: with an empty audio latent (plain i2v) it often invents a
+singing voice and the person's mouth sings along, even on instrumental bars. So i2v shots WITH people
+go through the ia2v workflow too, fed the shot's slice of the instrumental (all Demucs stems except
+vocals): the model hears music without a voice and keeps the mouth still. --no-real-audio turns it off;
+it is also skipped when the i2v role is not an LTX joint-audio workflow (e.g. MiniMax H3).
 First frames come from shots/frames/index.json ("chosen"). Each shot is generated
 gen_seconds long (slot + handle). Output never overwrites: clips/<id>_v<offset>_<time>.mp4;
 clips/index.json records versions and the chosen one.
@@ -46,12 +51,23 @@ def video_prompt(s):
     lip = ""
     if s["video"]["mode"] == "lipsync":
         lip = f" {WHO[s['lipsync']].capitalize()} is singing along to the vocals with clear, accurate mouth movements."
+    elif s["members"]:
+        lip = " " + " ".join(f"{WHO[m].capitalize()} keeps the mouth closed, silent, not singing or speaking."
+                             for m in s["members"])
     return f"{text}. Action: {motion}.{lip} {STYLE}"
 
 
 def cut_vocal(vocals, start, seconds, dest):
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{start:.3f}", "-t", f"{seconds:.3f}",
                     "-i", str(vocals), "-ac", "2", "-ar", "48000", str(dest)], check=True)
+
+
+def cut_instrumental(stems, start, seconds, dest):
+    """Mix every non-vocal stem of the shot's slice (song minus voice)."""
+    ins = [a for f in stems for a in ("-ss", f"{start:.3f}", "-t", f"{seconds:.3f}", "-i", str(f))]
+    mix = "".join(f"[{i}:a]" for i in range(len(stems))) + f"amix=inputs={len(stems)}:normalize=0[a]"
+    subprocess.run(["ffmpeg", "-y", "-v", "error", *ins, "-filter_complex", mix, "-map", "[a]",
+                    "-ac", "2", "-ar", "48000", str(dest)], check=True)
 
 
 def main():
@@ -64,6 +80,8 @@ def main():
     ap.add_argument("--only")
     ap.add_argument("--range")
     ap.add_argument("--seed-offset", type=int, default=0)
+    ap.add_argument("--no-real-audio", action="store_true",
+                    help="plain i2v for shots with people (lets LTX invent the soundtrack; mouths may move)")
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=720)
     args = ap.parse_args()
@@ -88,6 +106,10 @@ def main():
     index_path = out / "index.json"
     index = json.loads(index_path.read_text(encoding="utf-8")) if index_path.exists() else {}
     bases = {k: load_role(k) for k in WF}   # workflows/bindings.json may swap in other workflows
+    # i2v shots with people -> ia2v + instrumental (see module docstring)
+    stems = sorted(f for f in Path(args.vocals).parent.glob("*.wav") if f.name != "vocals.wav")
+    ltx_i2v = any(n.get("class_type") == "LTXVEmptyLatentAudio" for n in bases["i2v"][0].values())
+    real_audio = not args.no_real_audio and ltx_i2v and bool(stems)
     client = str(uuid.uuid4())
     tmp = Path(tempfile.mkdtemp(prefix="aimv_vocal_"))
     t_all = time.time()
@@ -97,7 +119,8 @@ def main():
             print(f"[{i}/{len(shots)}] {s['id']}: no first frame yet, skipped")
             continue
         mode = s["video"]["mode"]
-        base, b = bases[mode]
+        quiet = mode == "i2v" and real_audio and bool(s["members"])
+        base, b = bases["lipsync" if quiet else mode]
         seed = 2000 + int(s["id"][1:]) + args.seed_offset
         values = {"image": upload(args.host, frames[s["id"]]["chosen"]), "prompt": video_prompt(s),
                   "seconds": float(s["gen_seconds"]), "seed": seed, "width": args.width, "height": args.height,
@@ -105,6 +128,10 @@ def main():
         if mode == "lipsync":
             clip = tmp / f"{s['id']}_vocal.wav"
             cut_vocal(args.vocals, s["start"], s["gen_seconds"], clip)
+            values["audio"] = upload(args.host, clip)
+        elif quiet:
+            clip = tmp / f"{s['id']}_inst.wav"
+            cut_instrumental(stems, s["start"], s["gen_seconds"], clip)
             values["audio"] = upload(args.host, clip)
         wf = fill(json.loads(json.dumps(base)), b, values)
         t0 = time.time()
@@ -117,12 +144,13 @@ def main():
         entry = index.get(s["id"], {})
         entry.setdefault("versions", []).append({"file": saved[0].as_posix(), "seed": seed, "mode": mode,
                                                  "frame": frames[s["id"]]["chosen"], "seconds": s["gen_seconds"],
-                                                 "size": [args.width, args.height], "gen_time": round(dt, 1)})
+                                                 "size": [args.width, args.height], "gen_time": round(dt, 1),
+                                                 **({"audio": "instrumental"} if quiet else {})})
         if not entry.get("pinned"):
             entry["chosen"] = saved[0].as_posix()
         index[s["id"]] = entry
         index_path.write_text(json.dumps(index, indent=1, ensure_ascii=False), encoding="utf-8")
-        print(f"[{i}/{len(shots)}] {s['id']} {mode:<7} {s['gen_seconds']:.2f}s clip in {dt:6.1f}s -> {saved[0].name}",
+        print(f"[{i}/{len(shots)}] {s['id']} {mode + ('+ins' if quiet else ''):<7} {s['gen_seconds']:.2f}s clip in {dt:6.1f}s -> {saved[0].name}",
               flush=True)
     print(f"done: {len(shots)} clips in {time.time() - t_all:.0f}s")
 

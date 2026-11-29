@@ -26,7 +26,10 @@ async function initBoard(force) {
   renderBoard();
 }
 
-function bt(i) { return board.data.bars[i]; }
+function bt(i) {   // by bar number: after a bar shift the list may not start at bar 0
+  const bs = board.data.bars;
+  return bs.find((b) => b.i === i) || bs[Math.max(0, Math.min(bs.length - 1, i - (bs[0] ? bs[0].i : 0)))];
+}
 function rowSecs(r) { return bt(r.last_bar).end - bt(r.first_bar).start; }
 
 function renderBoard() {
@@ -37,7 +40,7 @@ function renderBoard() {
   const total = rows.reduce((a, r) => a + rowSecs(r), 0);
   // section band (only the bars this MV covers)
   const secs = [];
-  data.bars.slice(rows[0].first_bar, rows[rows.length - 1].last_bar + 1).forEach((b) => { const l = secs[secs.length - 1]; if (l && l.name === b.section) l.end = b.end; else secs.push({ name: b.section, start: b.start, end: b.end }); });
+  data.bars.filter((x) => x.i >= rows[0].first_bar && x.i <= rows[rows.length - 1].last_bar).forEach((b) => { const l = secs[secs.length - 1]; if (l && l.name === b.section) l.end = b.end; else secs.push({ name: b.section, start: b.start, end: b.end }); });
   const band = secs.map((s) => `<div class="tlsec" style="flex:${(s.end - s.start).toFixed(3)}">${esc(s.name)}</div>`).join("");
   const blocks = rows.map((r, i) => {
     const thumb = r.frame_file && board.orig.has(rowJson(r)) ?`style="flex:${rowSecs(r).toFixed(3)};background-image:url('${F(r.frame_file)}')"` : `style="flex:${rowSecs(r).toFixed(3)}"`;
@@ -80,7 +83,7 @@ function opt(list, v, label = (x) => x) { return list.map((x) => `<option value=
 
 function shotEditor(r, i) {
   const d = board.data;
-  const lyr = [...new Set(d.bars.slice(r.first_bar, r.last_bar + 1).map((b) => b.lyric).filter(Boolean))].join(" / ");
+  const lyr = [...new Set(d.bars.filter((b) => b.i >= r.first_bar && b.i <= r.last_bar).map((b) => b.lyric).filter(Boolean))].join(" / ");
   const splitOpts = [];
   for (let b = r.first_bar + 1; b <= r.last_bar; b++) splitOpts.push(b);
   const mem = d.members.map((m) => `<label class="chk"><input type="checkbox" data-bm="${esc(m)}" ${r.members.includes(m) ? "checked" : ""}>${esc(m)}</label>`).join("");

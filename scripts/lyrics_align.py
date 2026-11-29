@@ -29,16 +29,38 @@ from pathlib import Path
 MODEL = "openai/whisper-large-v3-turbo"
 
 
+CJK = re.compile(r"[぀-ヿ㐀-鿿가-힯]")
+
+
 def norm(w):
     return re.sub(r"[^\w']+", "", w.lower().replace("’", "'"))
 
 
-def transcribe(vocals, model, cache):
+def split_tokens(text):
+    """Words for Latin text; single characters for Chinese/Japanese/Korean (no spaces between words there)."""
+    out = []
+    for w in text.split():
+        out += [c for c in w if norm(c)] if CJK.search(w) else [w]
+    return [w for w in out if norm(w)]
+
+
+def language(lines):
+    text = " ".join(l["text"] for l in lines)
+    if re.search(r"[぀-ヿ]", text):
+        return "ja"
+    if re.search(r"[가-힯]", text):
+        return "ko"
+    if re.search(r"[㐀-鿿]", text):
+        return "zh"
+    return "en"
+
+
+def transcribe(vocals, model, cache, lang="en"):
     st = vocals.stat()
-    key = f"{st.st_size}:{int(st.st_mtime)}:{model}"
+    key = f"{st.st_size}:{int(st.st_mtime)}:{model}:{lang}"
     if cache.exists():
         c = json.loads(cache.read_text(encoding="utf-8"))
-        if c.get("key") == key:
+        if c.get("key") in (key, key.removesuffix(":en")):   # caches from before the language was in the key
             return c["words"]
     import librosa
     from transformers import pipeline
@@ -46,22 +68,35 @@ def transcribe(vocals, model, cache):
     y, _ = librosa.load(str(vocals), sr=16000)
     # sequential long-form decoding: chunk_length_s snaps word times to the chunk edges
     r = asr(y.copy(), return_timestamps="word",
-            generate_kwargs={"language": "en", "task": "transcribe", "condition_on_prev_tokens": False,
+            generate_kwargs={"language": lang, "task": "transcribe", "condition_on_prev_tokens": False,
                              "no_speech_threshold": 0.6, "logprob_threshold": -1.0,
                              "compression_ratio_threshold": 1.35, "temperature": (0.0, 0.2, 0.4)})
-    words = [[c["text"].strip(), c["timestamp"][0], c["timestamp"][1] or c["timestamp"][0]]
-             for c in r["chunks"] if c["timestamp"][0] is not None and norm(c["text"])]
+    words = []
+    for c in r["chunks"]:
+        a, b = c["timestamp"][0], c["timestamp"][1] or c["timestamp"][0]
+        toks = split_tokens(c["text"]) if a is not None else []
+        for n, w in enumerate(toks):      # a CJK chunk can hold several characters: spread its time over them
+            d = (b - a) / len(toks)
+            words.append([w, round(a + n * d, 3), round(a + (n + 1) * d, 3)])
     cache.write_text(json.dumps({"key": key, "words": words}), encoding="utf-8")
     return words
 
 
-def written_lines(beats):
+def written_lines(beats, sheet=None):
+    """Lyric lines from the analysis sections (a score put them there); an uploaded/Suno song analysed from
+    audio alone has none, so fall back to the plain lyrics sheet (section tags like [Chorus] skipped,
+    section_index None: matching by listening does not need the sections)."""
     out = []
-    for s in beats["sections"]:
-        for t in s.get("lyrics") or []:
-            toks = [norm(w) for w in t.split() if norm(w)]
-            if toks:
-                out.append({"line": len(out), "section_index": s["index"], "text": t.strip(), "toks": toks})
+    secs = [(s["index"], s.get("lyrics") or []) for s in beats["sections"]]
+    if not any(ls for _, ls in secs) and sheet and Path(sheet).exists():
+        secs = [(None, [t for t in Path(sheet).read_text(encoding="utf-8").splitlines()
+                        if t.strip() and not re.fullmatch(r"\s*\[[^\]]*\]\s*", t)])]
+    for idx, lyr in secs:
+        for t in lyr:
+            disp = split_tokens(t)
+            if disp:
+                out.append({"line": len(out), "section_index": idx, "text": t.strip(), "disp": disp,
+                            "toks": [norm(w) for w in disp]})
     return out
 
 
@@ -110,7 +145,7 @@ def place(line, sung):
             a = times[prev][1] if prev is not None else s0
             b = times[nxt][0] if nxt is not None else e0
             times[i] = (a, max(a, b))
-    words = [w for w in line["text"].split() if norm(w)]
+    words = line["disp"]
     return {"line": line["line"], "section_index": line["section_index"], "text": line["text"],
             "start": round(s0, 2), "end": round(e0, 2),
             "words": [[w, round(a, 2), round(b, 2)] for w, (a, b) in zip(words, times)]}
@@ -154,6 +189,7 @@ def main():
     ap.add_argument("--vocals", default="stems/htdemucs_6s/song/vocals.wav")
     ap.add_argument("--out", default="analysis/lyrics_timing.json")
     ap.add_argument("--model", default=MODEL)
+    ap.add_argument("--lyrics", default="lyrics.txt", help="lyrics sheet used when beats.json sections have none")
     ap.add_argument("--write-fix", action="store_true", help="store a detected bar shift in analysis/align_fix.json")
     args = ap.parse_args()
 
@@ -161,18 +197,20 @@ def main():
     vocals = Path(args.vocals)
     if not vocals.exists():
         raise SystemExit(f"no vocal stem at {vocals}; run analyze_audio.py --stems first")
-    lines = written_lines(beats)
+    lines = written_lines(beats, args.lyrics)
     if not lines:
-        raise SystemExit("no lyrics in beats.json")
-    words = transcribe(vocals, args.model, Path(args.out).with_name("asr_words.json"))
+        raise SystemExit(f"no lyrics in beats.json or {args.lyrics}")
+    lang = language(lines)
+    words = transcribe(vocals, args.model, Path(args.out).with_name("asr_words.json"), lang)
     words = [w for w in words if norm(w[0])]
     sung = match(words, lines)
     offs, bar_len = offsets(beats, sung)
-    shift = bar_shift(beats, offs, bar_len)
-    if beats.get("alignment", {}).get("bar_shift"):
-        shift = 0      # beats.json is already corrected; offsets are relative to the corrected grid
     covered = len({x["line"] for x in sung})
-    res = {"model": args.model, "lines": sung, "offsets": offs, "bar_shift": shift,
+    # shift = what is still off on the current grid; a grid already moved by align_fix can be corrected again
+    # (only a score grid can be "off": an audio-only grid is fitted to the audio itself)
+    shift = bar_shift(beats, offs, bar_len) if covered >= 0.6 * len(lines) and beats.get("score") else 0
+    applied = int(beats.get("alignment", {}).get("bar_shift") or 0)
+    res = {"model": args.model, "language": lang, "lines": sung, "offsets": offs, "bar_shift": shift,
            "written_lines": len(lines), "matched_lines": covered, "sung_lines": len(sung)}
     Path(args.out).write_text(json.dumps(res, indent=1, ensure_ascii=False), encoding="utf-8")
     print(f"lyrics: {len(sung)} sung lines matched ({covered}/{len(lines)} written lines) -> {args.out}")
@@ -187,8 +225,8 @@ def main():
             else:
                 fix = Path(args.beats).with_name("align_fix.json")
                 fix.write_text(json.dumps({"score_sha256": hashlib.sha256(score.read_bytes()).hexdigest(),
-                                           "bar_shift": shift}, indent=1), encoding="utf-8")
-                print(f"  wrote {fix}; re-run analyze_audio.py")
+                                           "bar_shift": applied + shift}, indent=1), encoding="utf-8")
+                print(f"  wrote {fix} (bar_shift {applied + shift:+d}); re-run analyze_audio.py")
 
 
 if __name__ == "__main__":
