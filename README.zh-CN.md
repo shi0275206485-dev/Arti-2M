@@ -2,45 +2,64 @@
 
 [English](README.md) | **简体中文**
 
-在自己的电脑上，用开源模型把一个想法变成一首歌，再把这首歌变成音乐 MV。
-本地网页应用（MV Agent）由 Claude 担任导演：写歌、设计分镜、检查每一张首帧和每一段视频；
-真正的生成全部在本地完成（音乐用 YuE2，图像和视频用 ComfyUI）。
+[![YouTube 频道](https://img.shields.io/badge/YouTube-%40Arti2MMusic-red?logo=youtube)](https://www.youtube.com/@Arti2MMusic)
+[![Release](https://img.shields.io/github/v/release/shi0275206485-dev/Arti-2M?include_prereleases)](https://github.com/shi0275206485-dev/Arti-2M/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+在自己的电脑上，用开源模型把一个想法变成一首歌，再把这首歌变成完整的音乐 MV——从第一句歌词一直到上传 YouTube。
+全部在一块 16GB 显存的笔记本显卡上完成。
+
+## 🎬 作品展示
+
+用 Arti-2M 做的 MV 都发布在 **[Arti2M Music YouTube 频道](https://www.youtube.com/@Arti2MMusic)**，欢迎订阅。
+
+- [Trap T – Midnight Neon Drive](https://youtu.be/jcGq7NZagKs)（另有 [Shorts 竖屏版](https://youtu.be/_QfkFWGgPUc)）
+- [Panent ReLive – A Cinematic Journey of Rebirth](https://youtu.be/O_ABTkQAbyE)
 
 ## 功能
 
+本地网页应用（MV Agent）担任导演：写歌、设计分镜、检查每一张首帧和每一段视频。
+这些任务默认由**本地大模型**（Unsloth Studio）完成，Claude 可选，作为备用。
+真正的生成也全部在本地：音乐用 YuE2，图像和视频用 ComfyUI。
+
 **音乐**
-- **音乐创作**：写一句描述，或者只选一个分类，Claude 就会写好歌名、曲风和歌词。
+- **音乐创作**：写一句描述，或者只选一个分类，模型就会写好歌名、曲风和歌词。
 - **点选式设定**，不用写长提示词：曲风类型、人声、语言、情绪、乐器、速度、长度。
 - **三种歌曲来源**：本地 **YuE2**（默认）、**Suno**（可选，走官方 API），或者导入自己的音频文件。
 - **纯音乐**：不需要歌词，按 YuE2 官方流程完成：先写谱，再把旋律移到乐器声部，最后生成。
+- **封面**：每首新歌自动生成封面图。
 - **分类**：59 个内置分类（音乐类型 / 地区 / 情绪），每个都带有为生成器写好的曲风提示。
-- **YuE2 生成选项**都用白话写成：作曲方式、创意度、风格贴合度、加长乐谱上限、种子。
 
 **MV**
-- **概念**：Claude 围绕歌曲设计画面故事。
+- **视频模式**：舞台表演、剧情（2–4 个场景）、视觉化（没有人物，有固定主体，比如车）、歌词视频。
+- **画风预设、画幅**（16:9 / 9:16 / 1:1）和**范围**（整首、第一段副歌、前 45 秒，或任意小节）。
 - **节拍与段落分析**：依据 YuE2 乐谱（没有乐谱时只用音频），并用 Demucs 分轨、识别歌手。
-- **角色与分镜**：保持形象一致的成员参考图、按小节对齐的分镜表、舞台 / 场景底图。
-- **首帧**：在 ComfyUI 里用 Qwen 图像模型生成。
-- **视频**：LTX-2.3 图生视频和音频驱动的对口型，也可以用 MiniMax H3。
-- **自动质检**：Claude 检查每一张首帧和每一段视频，不合格的会改好提示词再重做。
-- **按节拍剪辑**成最终的 MP4。
+- **真实歌词时间**：Whisper 听人声分轨，找出每一行、每一个词实际唱出的时间。
+- **分镜编辑器**：时间轴、逐个镜头修改、拆分 / 合并 / 锁定、一句话让模型改分镜、静帧预览——全部在渲染之前完成。
+- **连续性规则**：人物和站位固定，相邻镜头换机位，每个镜头接着上一个镜头的结束状态。
+- **角色库**：保存角色，以后的 MV 继续用同一张脸。
+- **首帧**用 Qwen 图像模型；**视频**用 LTX-2.3 图生视频和音频驱动的对口型，也可以用 MiniMax H3。
+- **自动质检**：视觉模型检查每一张首帧和每一段视频，不合格的会改好提示词再重做。
+- **后期**：卡拉 OK 字幕、跟着鼓点的闪光和推镜、转场、调色、放大到 1080p。
+- **发布到 YouTube**：自动写标题、简介、标签，生成缩略图和竖屏 Shorts；可以用 API 上传，也可以手动上传。
 - **两种运行模式**：每个关键节点等你确认，或者全自动。
 
 **网页**
-- **导航**：左侧菜单（音乐创作 · 音乐库 · MV 制作 · MV 库 · 设置），底部有播放器。
+- **导航**：音乐创作 · 音乐库 · MV 制作 · MV 库 · 角色库 · 设置，底部有播放器。
 - **语言**：界面支持中文 / 英文。
 
 ## 流程
 
 ```
-想法 / 分类 ──► Claude 写歌 ──► YuE2 / Suno / 上传 ──► audio/song.wav + score.abc
-                                                              │
-          ┌───────────────────────────────────────────────────┘
+想法 / 分类 ──► 模型写歌 ──► YuE2 / Suno / 上传 ──► audio/song.wav（+ score.abc）
+                                                          │
+          ┌───────────────────────────────────────────────┘
           ▼
-   节拍/段落分析 ─► 成员参考图 ─► 分镜设计 ─► 首帧（Qwen）─► 视频片段（LTX-2.3 / H3）
-                                                │ Claude 质检       │ Claude 质检
-                                                ▼                   ▼
-                                         按节拍剪辑 ─► output/*.mp4
+  节拍、段落、歌词时间分析 ─► 概念与成员参考图 ─► 分镜（可编辑）
+          │
+          ▼
+  首帧（Qwen）─► 视频片段（LTX-2.3 / H3）─► 按节拍剪辑 + 字幕 ─► YouTube
+          │ 质检          │ 质检
 ```
 
 ## 环境要求
@@ -49,13 +68,14 @@
 |---|---|
 | 系统 | Windows 10/11 + **WSL 2**（Ubuntu） |
 | 显卡 | NVIDIA，已在 **16GB 显存**上测试（RTX 5080 Laptop；Blackwell 需要 PyTorch cu128 及以上） |
+| 内存 | 建议 32GB（渲染视频时约占 20GB） |
 | 音乐 | 在 WSL 中安装 [YuE2](https://github.com/multimodal-art-projection/YuE)（`~/AI-Music/YuE`），用 `--low-vram --budget 8` 运行 |
 | 图像 / 视频 | [ComfyUI](https://www.comfy.org/)（Desktop），装好 Qwen 图像、LTX-2.3 模型（MiniMax H3 可选） |
 | 工具 | Python 3.13，`ffmpeg` 在 PATH 中 |
-| Claude | Anthropic API Key |
-| 可选 | Suno 账号 |
+| 大模型 | [Unsloth Studio](https://unsloth.ai/) + 本地模型（已测试 Gemma 4 26B-A4B），**或** Anthropic API Key，也可以两个都配 |
+| 可选 | Suno 账号；用 API 上传 YouTube 需要 Google Cloud OAuth 客户端 |
 
-YuE2 和 ComfyUI 共用显卡，不能同时运行。生成音乐前，Agent 会自动关闭 ComfyUI。
+YuE2、ComfyUI 和本地大模型共用显卡，轮流使用：Agent 会先停掉或卸载一个，再启动下一个。
 
 ## 快速开始
 
@@ -68,9 +88,10 @@ start_webagent.bat
 ```
 
 1. 浏览器会打开 **http://127.0.0.1:8700**，服务只在本机监听。
-2. 进入 **设置**，填入 Anthropic API Key。Key 只保存在服务器内存里，重启后要重新填。
-3. **音乐创作**：选一个分类，或者写一句描述 → **Claude 写歌** → 调整设定 → 生成。
-4. **MV 制作**：从音乐库选一首做好的歌，写上画面想法（可选）→ **开始**。
+2. 进入 **设置**：连接 Unsloth Studio（地址、API Key、模型），和/或填入 Anthropic API Key。
+3. **音乐创作**：选一个分类，或者写一句描述 → 让模型写歌 → 调整设定 → 生成。
+4. **MV 制作**：从音乐库选一首歌，选视频模式、画风和画幅，写上画面想法（可选）→ **开始**。
+5. MV 做好后：**发布到 YouTube** 会准备好标题、简介、缩略图和 Shorts。
 
 缺少 ComfyUI 模型时，可以按官方模板的模型清单下载：
 `python scripts/fetch_models.py <模板名> [--dry-run]`。
@@ -84,27 +105,31 @@ python scripts/gen_music.py --id city --style "Mandopop ballad, piano, female vo
 python scripts/gen_music.py --id calm --style "warm solo piano, 72 BPM" --instrumental
 python scripts/suno_music.py login | status | generate ... | download <id> [--confirm] | import <文件>
 python scripts/analyze_audio.py audio/song.wav [--stems]
+python scripts/lyrics_align.py [--write-fix]
 python scripts/singer_id.py
 python scripts/build_shots.py
 python scripts/gen_frames.py --range s001-s013
 python scripts/gen_videos.py --range s001-s013
-python scripts/assemble.py --shots shots/shots.json --audio audio/song.wav --out output/mv.mp4
+python scripts/captions.py --style classic
+python scripts/beat_fx.py --pulse 0.5 --punch 0.5
+python scripts/assemble.py --shots shots/shots.json --audio audio/song.wav --captions output/captions.ass --out output/mv.mp4
+python scripts/youtube_api.py login
 python scripts/comfy_server.py start | status | stop
 ```
 
 ## 目录结构
 
 ```
-scripts/      流水线脚本（音乐、分析、首帧、视频、剪辑，Suno 客户端）
-webagent/     网页应用：FastAPI 服务、Claude「大脑」、任务引擎、前端页面
+scripts/      流水线脚本（音乐、分析、歌词时间、首帧、视频、剪辑、字幕，Suno 和 YouTube 客户端）
+webagent/     网页应用：FastAPI 服务、大模型「大脑」（本地或 Claude）、任务引擎、分镜、发布、前端页面
 workflows/    ComfyUI 工作流（API 格式）和工作流库
 shots/        示例分镜设计（shot_design.py）、成员定义和参考图
-data/         内置分类表（genres_builtin.json）
+data/         内置分类表（genres_builtin.json）和 MV 画风预设（mv_styles.json）
 CLAUDE.md     详细的工作笔记：硬件、约定、踩过的坑
 ```
 
 生成的媒体文件（`songs/`、`projects/`、`music/`、`audio/`、`clips/`、`output/` 等）和凭证
-（`.suno/`、`.spotify/`）都由 `.gitignore` 排除，不会进仓库。
+（`.suno/`、`.spotify/`、`.youtube/`、`.llm/`）都由 `.gitignore` 排除，不会进仓库。
 
 ## 许可证
 
@@ -112,6 +137,8 @@ CLAUDE.md     详细的工作笔记：硬件、约定、踩过的坑
 
 ## 说明
 
-- **第三方许可**：MIT 许可证只适用于本仓库的代码。各模型权重（YuE2、Qwen、LTX-2.3、MiniMax、Demucs 等）和第三方服务（Claude、Suno）有各自的许可与条款。商用生成内容前请先确认。
+- **第三方许可**：MIT 许可证只适用于本仓库的代码。各模型权重（YuE2、Qwen、LTX-2.3、MiniMax、Demucs、Whisper、Gemma 等）和第三方服务（Claude、Suno、YouTube）有各自的许可与条款。商用生成内容前请先确认。
+- **歌曲版权**：Suno 免费套餐生成的歌不能商用，上传的音频必须是你有权使用的。发布面板会按歌曲来源显示版权提示。
 - **Suno**：只有在你逐首明确批准后才会消耗下载额度。应用遵守免费套餐的限制，不会绕过。
-- **AI 生成内容**：生成的音乐可能有瑕疵，纯音乐也不保证完全没有人声。发布前请先试听。
+- **YouTube**：默认以「私享」上传，并标记为 AI 生成内容。未通过审核的 Google Cloud 项目上传的视频会一直锁定为私享，需要在 YouTube Studio 里手动公开。
+- **AI 生成内容**：生成的音乐和视频可能有瑕疵，纯音乐也不保证完全没有人声。发布前请先检查。
