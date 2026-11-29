@@ -1,6 +1,7 @@
 """MV Agent web server. Run:  .venv\\Scripts\\python -m webagent  (then open http://127.0.0.1:8700)"""
 import json
 import re
+import shutil
 import sys
 import time
 from pathlib import Path
@@ -8,11 +9,12 @@ from pathlib import Path
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 
-from . import brain, engine, studio, workflows
+from . import brain, cast, design, engine, llm_local, publish, studio, workflows
 
 sys.path.insert(0, str(engine.SCRIPTS))
 import spotify_genres  # noqa: E402
 import suno_api  # noqa: E402
+import youtube_api  # noqa: E402
 
 app = FastAPI(title="MV Agent")
 ENGINE = engine.Engine()
@@ -24,6 +26,26 @@ def proj(pid):
     if not p.path.exists():
         raise HTTPException(404, "no such project")
     return p
+
+
+TRASH = engine.ROOT / "trash"
+
+
+def to_trash(kind, d, name):
+    """Deleting a song / MV project moves its folder to trash/<kind>/<id>_<time>/ (recoverable by moving it back);
+    nothing generated is erased."""
+    dest = TRASH / kind / f"{name}_{time.strftime('%Y%m%d_%H%M%S')}"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        shutil.move(str(d), str(dest))
+    except OSError as e:   # e.g. a file still open (audio playing in another program)
+        raise HTTPException(409, f"could not move the folder (a file may be in use): {e}")
+    return dest.relative_to(engine.ROOT).as_posix()
+
+
+def jobs_for(target):
+    jobs = ([ENGINE.current] if ENGINE.current else []) + ENGINE.queued()
+    return [j for j in jobs if j[0] == target]
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -41,7 +63,10 @@ def static(name: str):
 
 @app.get("/api/status")
 def status():
-    return {"claude": brain.status(), "current": ENGINE.current, "queue": ENGINE.queued()}
+    cfg, claude = llm_local.load_cfg(), brain.status()   # polled every few seconds: read the config once
+    ready = {t: (cfg["tasks"].get(t) == "local" and bool(cfg["model"])) or claude["ok"] for t in llm_local.TASKS}
+    return {"claude": claude, "current": ENGINE.current, "queue": ENGINE.queued(),
+            "llm": {"model": cfg["model"], "tasks": cfg["tasks"], "ready": ready}}
 
 
 @app.post("/api/key")
@@ -63,9 +88,13 @@ def projects():
 
 @app.post("/api/projects")
 def create(title: str = Body(...), brief: str = Body(""), mode: str = Body("review"),
-           music_source: str = Body(None), song_id: str = Body(None)):
+           music_source: str = Body(None), song_id: str = Body(None), cast_ids: list[str] = Body(None),
+           vmode: str = Body("stage"), style: str = Body(None), aspect: str = Body("16:9"), rng: str = Body("full", alias="range")):
     if mode not in ("review", "auto"):
         raise HTTPException(400, "mode must be review or auto")
+    opts = _check_opts({"vmode": vmode, "style": style or None, "aspect": aspect, "range": rng})
+    if vmode == "visualizer" and cast_ids:
+        raise HTTPException(400, "a visualizer has no people: don't pick cast members")
     if song_id:
         if not song_obj(song_id).has_audio():
             raise HTTPException(400, "that song has no audio yet")
@@ -75,9 +104,49 @@ def create(title: str = Body(...), brief: str = Body(""), mode: str = Body("revi
         raise HTTPException(400, "unknown music source")
     if not song_id and not brief.strip():
         raise HTTPException(400, "a brief is required when no song is chosen")
-    p = engine.create_project(title, brief, mode, music_source, song_id)
+    cast_ids = list(dict.fromkeys(cast_ids or []))
+    if len(cast_ids) > 2:
+        raise HTTPException(400, "an MV has at most 2 members")
+    try:
+        chosen = [cast.member(c) for c in cast_ids]
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    if len({m["name"] for m in chosen}) != len(chosen):
+        raise HTTPException(400, "two cast members have the same name")
+    p = engine.create_project(title, brief, mode, music_source, song_id, cast_ids, opts)
     ENGINE.submit(p.id, "concept")
     return {"id": p.id}
+
+
+def _check_opts(o):
+    if o.get("vmode", "stage") not in engine.VMODES:
+        raise HTTPException(400, "unknown video mode")
+    if o.get("aspect", "16:9") not in engine.ASPECTS:
+        raise HTTPException(400, "unknown aspect ratio")
+    if o.get("style") and o["style"] not in {s["id"] for s in engine.mv_styles()}:
+        raise HTTPException(400, "unknown style preset")
+    r = o.get("range", "full")
+    if not (r in engine.RANGES or (isinstance(r, dict) and isinstance(r.get("bars"), list) and len(r["bars"]) == 2
+                                   and all(isinstance(x, int) for x in r["bars"]))):
+        raise HTTPException(400, "unknown song range")
+    return o
+
+
+@app.get("/api/mv_styles")
+def mv_styles():
+    return engine.mv_styles()
+
+
+@app.post("/api/projects/{pid}/opts")
+def set_opts(pid: str, rng: str | dict | None = Body(None, alias="range"), aspect: str = Body(None)):
+    """Change the song range / aspect ratio of an existing MV; the page then redoes the shot design."""
+    p = proj(pid)
+    if jobs_for(pid):
+        raise HTTPException(409, "this MV has a job running or queued: wait until it finishes")
+    new = {k: v for k, v in {"range": rng, "aspect": aspect}.items() if v is not None}
+    _check_opts(new)
+    p.update(lambda s: s.__setitem__("opts", {**engine.DEFAULT_OPTS, **(s.get("opts") or {}), **new}))
+    return {"opts": ENGINE.opts(p)}
 
 
 @app.get("/api/projects/{pid}")
@@ -90,19 +159,41 @@ def project(pid: str, log_lines: int = 200):
     for s in shots:
         s["frame_file"] = fidx.get(s["id"], {}).get("chosen")
         s["clip_file"] = cidx.get(s["id"], {}).get("chosen")
+        s["frame_versions"] = [v["file"] for v in fidx.get(s["id"], {}).get("versions", [])]
+        s["clip_versions"] = [v["file"] for v in cidx.get(s["id"], {}).get("versions", [])]
+        s["edit"] = {k: v for k, v in st["overrides"].get(s["id"], {}).items() if k in engine.SHOT_EDIT_KEYS}
         s["qc_frame"] = st["qc"]["frames"].get(s["id"])
         s["qc_clip"] = st["qc"]["clips"].get(s["id"])
     refs = {}
     members = (p.jload("shots/members.json") or {}).get("members", {})
-    for name in members:
+    in_cast = {(c.get("from", {}).get("project"), c["name"]): c["id"] for c in cast.list_cast()}
+    for name, m in members.items():
         refs[name] = {"cands": sorted(f.name for f in (p.dir / "shots/refs").glob(f"{name}_cand*.png")),
-                      "chosen": st["refs"].get(name)}
+                      "chosen": st["refs"].get(name),
+                      "cast_id": m.get("cast_id") or in_cast.get((pid, name))}
+    rows = {r["first_bar"]: r for r in p.jload("shots/design_rows.json", [])}
+    for s in shots:   # start/end state chain from the shot design (older designs have none)
+        r = rows.get(s["bars"][0]) or {}
+        s["prev_state"], s["end_state"] = r.get("prev_state"), r.get("end_state")
     log = (p.dir / "agent.log")
     tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-log_lines:] if log.exists() else []
     return {"state": st, "shots": shots, "refs": refs, "log": tail, "labels": engine.LABELS,
             "stages": engine.STAGES,
             "has_audio": (p.dir / "audio/song.wav").exists(),
-            "plate": (p.dir / "shots/plates/stage.png").exists()}
+            "plate": (p.dir / "shots/plates/stage.png").exists(),
+            "plates": [f"shots/plates/{k}.png" for k in ENGINE.locations(p) if (p.dir / f"shots/plates/{k}.png").exists()]
+            if st.get("concept") else [],
+            "opts": ENGINE.opts(p), "post": ENGINE.post(p)}
+
+
+@app.post("/api/projects/{pid}/delete")
+def project_delete(pid: str):
+    if not re.fullmatch(r"[\w-]{1,80}", pid):
+        raise HTTPException(400, "bad project id")
+    p = proj(pid)
+    if jobs_for(pid):
+        raise HTTPException(409, "this MV has a job running or queued: stop it first")
+    return {"ok": True, "trash": to_trash("projects", p.dir, pid)}
 
 
 @app.post("/api/projects/{pid}/approve/{stage}")
@@ -129,7 +220,133 @@ def mode(pid: str, mode: str = Body(..., embed=True)):
 
 
 ACTIONS = {"regen_music", "regen_concept", "regen_refs", "regen_design", "regen_frame", "regen_clip", "assemble",
-           "suno_download", "use_song"}
+           "suno_download", "use_song", "animatic"}
+
+
+# ---------- storyboard editor (board)
+def _board_ctx(p):
+    st = p.load()
+    if not st.get("concept") or not (p.dir / "shots/design_rows.json").exists():
+        raise HTTPException(409, "no storyboard yet: run the shot design step first")
+    lights = {l["key"]: l["description"] for l in st["concept"]["lights"]}
+    members = (p.jload("shots/members.json") or {}).get("members", {})
+    return st, lights, members
+
+
+@app.get("/api/projects/{pid}/board")
+def board(pid: str):
+    p = proj(pid)
+    st, lights, members = _board_ctx(p)
+    beats = p.jload("analysis/beats.json")
+    lyr = design.bar_lyrics(beats, p.dir)
+    shots = {tuple(s["bars"]): s for s in p.jload("shots/shots.json", [])}
+    fidx, cidx = p.jload("shots/frames/index.json", {}), p.jload("clips/index.json", {})
+    rows = p.jload("shots/design_rows.json", [])
+    for r in rows:
+        s = shots.get((r["first_bar"], r["last_bar"])) or {}
+        r["sid"] = s.get("id")
+        r["frame_file"] = fidx.get(s.get("id"), {}).get("chosen")
+        r["clip_file"] = cidx.get(s.get("id"), {}).get("chosen")
+    secs = beats["sections"]
+    locs = ENGINE.locations(p)
+    return {"rows": rows, "lights": lights, "members": list(members), "opts": ENGINE.opts(p),
+            "locations": locs if len(locs) > 1 else {}, "range": ENGINE.bar_range(p, beats),
+            "bars": [{"i": b["index"], "start": round(b["start"], 3), "end": round(b["end"], 3),
+                      "section": secs[b["section_index"]]["name"], "vocal": b["vocal"],
+                      "energy": round(b["energy"], 2), "lyric": lyr.get(b["index"], "")} for b in beats["bars"]],
+            "proposal": st.get("board_proposal"), "animatic": st.get("animatic"),
+            "busy": bool(jobs_for(pid))}
+
+
+@app.post("/api/projects/{pid}/board")
+def board_save(pid: str, rows: list[dict] = Body(..., embed=True)):
+    p = proj(pid)
+    st, lights, members = _board_ctx(p)
+    locs = list(ENGINE.locations(p))
+    locs = locs if len(locs) > 1 else None
+    try:
+        clean = [design.clean_board_row(r, lights, members, locs) for r in rows]
+    except (ValueError, KeyError, TypeError) as e:
+        raise HTTPException(400, str(e))
+    beats = p.jload("analysis/beats.json")
+    fixed, errors = design.validate(clean, beats, list(members), ENGINE.bar_range(p, beats), locs)
+    if errors:
+        raise HTTPException(400, "; ".join(errors[:8]))
+    ENGINE.submit(pid, "apply_board", rows=clean)
+    return {"ok": True, "changed": len(design.diff_rows(p.jload("shots/design_rows.json", []), fixed))}
+
+
+@app.post("/api/projects/{pid}/board/chat")
+def board_chat(pid: str, message: str = Body(..., embed=True)):
+    p = proj(pid)
+    _board_ctx(p)
+    message = message.strip()[:2000]
+    if not message:
+        raise HTTPException(400, "empty request")
+    if not brain.ready("design"):
+        raise HTTPException(409, "no model for the shot design: set a Claude key or choose the local model")
+    ENGINE.submit(pid, "board_chat", message=message)
+    return {"ok": True}
+
+
+@app.post("/api/projects/{pid}/choose")
+def choose_version(pid: str, kind: str = Body(...), sid: str = Body(...), file: str = Body(...)):
+    """Pick which generated version of a first frame / clip a shot uses (every version is kept)."""
+    p = proj(pid)
+    rel = {"frames": "shots/frames/index.json", "clips": "clips/index.json"}.get(kind)
+    if not rel:
+        raise HTTPException(400, "kind must be frames or clips")
+    if jobs_for(pid):   # gen_frames/gen_videos/board_apply rewrite index.json from their own copy
+        raise HTTPException(409, "this MV has a job running or queued: wait until it finishes")
+    with p.lock:
+        idx = p.jload(rel, {})
+        if sid not in idx or file not in [v["file"] for v in idx[sid].get("versions", [])]:
+            raise HTTPException(400, "unknown shot or version")
+        idx[sid]["chosen"] = file
+        (p.dir / rel).write_text(json.dumps(idx, indent=1, ensure_ascii=False), encoding="utf-8")
+    p.update(lambda s: s["qc"][kind].pop(sid, None))   # the QC result was for the other version
+    return {"ok": True}
+
+
+@app.post("/api/projects/{pid}/shot_edit")
+def shot_edit(pid: str, sid: str = Body(...), offset: float = Body(None), trans: str = Body(None)):
+    """Per-shot editing for the cut: start offset into the clip (seconds) and the transition into the shot."""
+    p = proj(pid)
+    if trans is not None and trans not in ("cut", "flash", "dip", "fade"):
+        raise HTTPException(400, "unknown transition")
+
+    def f(s):
+        e = s["overrides"].setdefault(sid, {})
+        if offset is not None:
+            e["offset"] = max(0.0, min(float(offset), 5.0))
+        if trans is not None:
+            e["trans"] = trans
+    p.update(f)
+    return {"ok": True}
+
+
+@app.post("/api/projects/{pid}/post")
+def set_post(pid: str, post: dict = Body(..., embed=True)):
+    """Post-production settings used by the next cut (captions, music-driven effects, grade, upscale)."""
+    p = proj(pid)
+    cap, fx = post.get("captions") or {}, post.get("fx") or {}
+    clean = {"captions": {"on": bool(cap.get("on")), "style": cap.get("style", "classic")},
+             "fx": {"pulse": max(0.0, min(float(fx.get("pulse") or 0), 1.0)),
+                    "punch": max(0.0, min(float(fx.get("punch") or 0), 1.0)), "where": fx.get("where", "all")},
+             "grade": post.get("grade", "none"), "upscale": bool(post.get("upscale"))}
+    if clean["captions"]["style"] not in ("classic", "bold", "minimal") or clean["fx"]["where"] not in \
+            ("all", "chorus", "high") or clean["grade"] not in ("none", "warm", "cool", "tealorange", "bw",
+                                                                 "vintage", "contrast"):
+        raise HTTPException(400, "unknown post-production option")
+    p.update(lambda s: s.__setitem__("post", clean))
+    return {"post": clean}
+
+
+@app.post("/api/projects/{pid}/board/discard")
+def board_discard(pid: str):
+    p = proj(pid)
+    p.update(lambda s: s.pop("board_proposal", None))
+    return {"ok": True}
 
 
 @app.post("/api/projects/{pid}/action")
@@ -162,6 +379,98 @@ def pick_ref(pid: str, name: str = Body(...), k: int = Body(...)):
     p = proj(pid)
     ENGINE.pick_ref(p, name, k)
     return {"ok": True}
+
+
+# ---------- local LLM (Unsloth Studio) instead of Claude, per task
+
+@app.get("/api/llm")
+def llm_get():
+    return {"config": llm_local.public_cfg(), "status": llm_local.status(), "tasks": llm_local.TASKS}
+
+
+@app.post("/api/llm")
+def llm_save(config: dict = Body(..., embed=True)):
+    try:
+        return {"config": llm_local.save_cfg(config)}
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/llm/models")
+def llm_models():
+    try:
+        return llm_local.models()
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
+
+
+def _gpu_free():
+    if ENGINE.current:
+        raise HTTPException(409, "a GPU job is running: try again when the queue is idle")
+
+
+@app.post("/api/llm/test")
+def llm_test():
+    _gpu_free()   # loading the model stops ComfyUI
+    try:
+        return llm_local.test()
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
+
+
+@app.post("/api/llm/unload")
+def llm_unload():
+    _gpu_free()
+    cfg = llm_local.load_cfg()
+    try:
+        return llm_local._req("/v1/unload", {"model_path": cfg["model"], "force_cancel_active": True}, timeout=120)
+    except RuntimeError as e:
+        raise HTTPException(502, str(e))
+
+
+# ---------- cast library (members reused across MVs)
+
+@app.get("/api/cast")
+def cast_list():
+    return cast.list_cast()
+
+
+@app.post("/api/cast/save")
+def cast_save(pid: str = Body(...), name: str = Body(...)):
+    """Save a project member with a chosen reference portrait to the cast library."""
+    p = proj(pid)
+    st = p.load()
+    m = next((m for m in (st.get("concept") or {}).get("members", []) if m["name"] == name), None)
+    ref = p.dir / f"shots/refs/{name}.png"
+    if not m or not st["refs"].get(name) or not ref.exists():
+        raise HTTPException(400, "choose a reference portrait for this member first")
+    m = dict(m)
+    m.update({k: v for k, v in ((p.jload("shots/members.json") or {}).get("members", {}).get(name) or {}).items()
+              if k in cast.FIELDS})   # the edited look in members.json wins
+    m["name"] = name
+    return cast.save_from_project(pid, st["title"], m, ref)
+
+
+@app.post("/api/cast/{cid}/delete")
+def cast_delete(cid: str):
+    try:
+        d = cast.ref_path(cid).parent
+    except ValueError:
+        raise HTTPException(400, "bad cast id")
+    if not (d / "cast.json").exists():
+        raise HTTPException(404, "no such cast member")
+    return {"ok": True, "trash": to_trash("cast", d, cid)}
+
+
+@app.get("/castfiles/{cid}/ref.png")
+def cast_ref(cid: str):
+    try:
+        f = cast.ref_path(cid)
+    except ValueError:
+        raise HTTPException(400, "bad cast id")
+    if not f.exists():
+        raise HTTPException(404)
+    return FileResponse(f, headers={"Cache-Control": "no-cache"})
 
 
 # ---------- ComfyUI workflows (library + per-project choice)
@@ -322,6 +631,123 @@ def suno_logout():
     return {"ok": True}
 
 
+# ---------- publishing (YouTube): sign-in, listing text, thumbnail, Shorts cut, upload
+_CB_PAGE = ("<!doctype html><meta charset=utf-8><body style='font:16px sans-serif;background:#0e0f14;color:#e6e7ee;"
+            "padding:40px'><p>{}</p><script>setTimeout(()=>window.close(),1500)</script>")
+
+
+@app.get("/api/youtube")
+def youtube_status():
+    return youtube_api.status()
+
+
+@app.post("/api/youtube/client")
+def youtube_client(client: dict = Body(..., embed=True)):
+    """The OAuth client file the user downloaded from Google Cloud Console (stored in .youtube/, git-ignored)."""
+    try:
+        youtube_api.save_client(client)
+    except youtube_api.YTError as e:
+        raise HTTPException(400, str(e))
+    return youtube_api.status()
+
+
+@app.get("/api/youtube/login")
+def youtube_login():
+    try:
+        return {"url": youtube_api.login_url(youtube_api.REDIRECTS[0])}
+    except youtube_api.YTError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/youtube/callback", response_class=HTMLResponse)
+def youtube_callback(code: str = None, state: str = None, error: str = None):
+    if error or not code:
+        return _CB_PAGE.format(f"YouTube 登录未完成 / YouTube sign-in not completed: {error or 'no code'}")
+    try:
+        youtube_api.finish_login(code, state)
+    except youtube_api.YTError as e:
+        return _CB_PAGE.format(f"YouTube 登录失败 / YouTube sign-in failed: {e}")
+    return _CB_PAGE.format("已登录 YouTube，可以关闭此页 / Signed in to YouTube - you can close this tab.")
+
+
+@app.post("/api/youtube/logout")
+def youtube_logout():
+    youtube_api.logout()
+    return {"ok": True}
+
+
+@app.get("/api/projects/{pid}/publish")
+def publish_get(pid: str):
+    p = proj(pid)
+    return {"publish": publish.state(p), "rights": publish.rights(p), "busy": publish.busy(pid),
+            "final": p.load().get("final"), "aspect": ENGINE.opts(p)["aspect"]}
+
+
+@app.post("/api/projects/{pid}/publish/prepare")
+def publish_prepare(pid: str, regen_text: bool = Body(True, embed=True)):
+    p = proj(pid)
+    if not p.load().get("final"):
+        raise HTTPException(400, "no final cut yet: assemble the MV first")
+    try:
+        publish.start(p, "prepare", lambda p: publish.prepare(ENGINE, p, regen_text))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    return {"ok": True}
+
+
+@app.post("/api/projects/{pid}/publish/meta")
+def publish_meta(pid: str, kind: str = Body(...), meta: dict = Body(...)):
+    p = proj(pid)
+    if kind not in ("video", "shorts"):
+        raise HTTPException(400, "kind must be video or shorts")
+    clean = {"title": str(meta.get("title") or "").strip()[:100],
+             "description": str(meta.get("description") or "")[:5000],
+             "tags": [str(t).strip().lstrip("#")[:100] for t in (meta.get("tags") or []) if str(t).strip()][:40],
+             "language": str(meta.get("language") or "")[:20],
+             "privacy": meta.get("privacy") if meta.get("privacy") in ("private", "unlisted", "public") else "private",
+             "made_for_kids": bool(meta.get("made_for_kids", False))}
+    if not clean["title"]:
+        raise HTTPException(400, "the title is empty")
+    key = "shorts_meta" if kind == "shorts" else "meta"
+    p.update(lambda st: st.setdefault("publish", {}).__setitem__(key, clean))
+    return {key: clean}
+
+
+@app.post("/api/projects/{pid}/publish/record")
+def publish_record(pid: str, kind: str = Body(...), url: str = Body(...)):
+    """Manual mode: the user uploaded in YouTube Studio themselves and pastes the link here."""
+    p = proj(pid)
+    if kind not in ("video", "shorts"):
+        raise HTTPException(400, "kind must be video or shorts")
+    m = re.fullmatch(r"https://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?v=|shorts/)|youtu\.be/)([\w-]{11})\S*", url.strip())
+    if not m:
+        raise HTTPException(400, "paste a YouTube video link (youtu.be/..., youtube.com/watch?v=... or /shorts/...)")
+    st = p.load()
+    meta = (st.get("publish") or {}).get("shorts_meta" if kind == "shorts" else "meta") or {}
+    rec = {"platform": "youtube", "kind": kind, "id": m.group(1), "url": f"https://youtu.be/{m.group(1)}",
+           "manual": True, "title": meta.get("title"), "t": time.time()}
+    p.update(lambda st: st.setdefault("publish", {}).setdefault("uploads", []).append(rec))
+    p.log(f"publish: recorded manual upload {rec['url']} ({kind})")
+    return rec
+
+
+@app.post("/api/projects/{pid}/publish/upload")
+def publish_upload(pid: str, kind: str = Body(...), confirm_rights: bool = Body(False)):
+    """Started by the user's click on Upload (with the rights box ticked); nothing uploads on its own."""
+    p = proj(pid)
+    if kind not in ("video", "shorts"):
+        raise HTTPException(400, "kind must be video or shorts")
+    if not confirm_rights:
+        raise HTTPException(400, "confirm that you own the rights to the music and the pictures first")
+    if not youtube_api.signed_in():
+        raise HTTPException(400, "sign in to YouTube first (Settings)")
+    try:
+        publish.start(p, "upload_" + kind, lambda p: publish.upload(p, kind))
+    except RuntimeError as e:
+        raise HTTPException(409, str(e))
+    return {"ok": True}
+
+
 # ---------- music studio (song library, independent of MV projects)
 
 def song_obj(sid):
@@ -394,7 +820,9 @@ def song_get(sid: str, log_lines: int = 120):
     tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-log_lines:] if log.exists() else []
     used_by = [p["id"] for p in engine.list_projects()
                if (engine.Project(p["id"]).load()["music"].get("song_id") == sid)]
+    jobs = ([ENGINE.current] if ENGINE.current else []) + ENGINE.queued()
     return {"state": so.load(), "has_audio": so.has_audio(), "log": tail, "busy": song_busy(sid),
+            "cover_busy": (f"song:{sid}", "cover") in jobs, "has_cover": (so.dir / "cover.png").exists(),
             "used_by": used_by}
 
 
@@ -402,8 +830,12 @@ def song_get(sid: str, log_lines: int = 120):
 def song_edit(sid: str, title: str = Body(None), style: str = Body(None), lyrics: str = Body(None),
               engine_: str = Body(None, alias="engine"), brief: str = Body(None), instrumental: bool = Body(None),
               genre: str = Body(None), settings: dict = Body(None), yue: dict = Body(None),
-              style_custom: bool = Body(None), seed: int = Body(None)):
+              style_custom: bool = Body(None), seed: int = Body(None), suno_pick: str = Body(None)):
     so = song_obj(sid)
+    if suno_pick is not None:   # the Suno take the user chose (to download on suno.com and import)
+        if suno_pick and not re.fullmatch(r"[0-9a-fA-F-]{8,64}", suno_pick):
+            raise HTTPException(400, "bad clip id")
+        so.update(lambda st: (st.get("suno") or {}).__setitem__("pick", suno_pick or None))
     if genre is not None:
         so.set(genre=genre_obj(genre))
     if settings is not None:
@@ -424,21 +856,36 @@ def song_edit(sid: str, title: str = Body(None), style: str = Body(None), lyrics
     return {"ok": True}
 
 
+@app.post("/api/songs/{sid}/delete")
+def song_delete(sid: str):
+    so = song_obj(sid)
+    if song_busy(sid):
+        raise HTTPException(409, "this song has a job running or queued: stop it first")
+    # MV projects keep their own copy of the audio/score, so they still work without the library song
+    return {"ok": True, "trash": to_trash("songs", so.dir, sid)}
+
+
 @app.post("/api/songs/{sid}/run")
 def song_run(sid: str, task: str = Body(...), clip_id: str = Body(None), confirm: bool = Body(False),
-             new_seed: bool = Body(False)):
+             new_seed: bool = Body(False), prompt: str = Body(None)):
     so = song_obj(sid)
     if song_busy(sid):
         raise HTTPException(409, "this song already has a job running or queued")
     if task == "draft":
-        if not so.load()["brief"].strip():
-            raise HTTPException(400, "the song has no brief")
+        st = so.load()
+        if not st["brief"].strip() and not st.get("genre"):
+            raise HTTPException(400, "the song has no brief or category")
         so.set(status="drafting", msg="")
         ENGINE.submit(f"song:{sid}", "draft")
     elif task == "generate":
         if so.load()["engine"] not in ("yue2", "suno"):
             raise HTTPException(400, "choose YuE2 or Suno first")
         ENGINE.submit(f"song:{sid}", "generate", new_seed=new_seed)
+    elif task == "cover":   # (re)make the cover art; prompt = the user's own image prompt (else Claude writes one)
+        if prompt is not None and len(prompt) > 2000:
+            raise HTTPException(400, "prompt too long")
+        so.set(cover_error=None)
+        ENGINE.submit(f"song:{sid}", "cover", prompt=(prompt or "").strip() or None)
     elif task == "suno_download":
         if not re.fullmatch(r"[0-9a-fA-F-]{8,64}", clip_id or ""):
             raise HTTPException(400, "bad clip id")
@@ -446,6 +893,38 @@ def song_run(sid: str, task: str = Body(...), clip_id: str = Body(None), confirm
     else:
         raise HTTPException(400, "unknown task")
     so.log(f"queued: {task}")
+    return {"ok": True}
+
+
+async def _save_upload(request, so, name):
+    stem, ext = Path(name).stem, Path(name).suffix.lower()
+    safe = (re.sub(r"[^\w.-]+", "_", stem).strip("._") or "song")[:60] + ext
+    d = so.dir / "music" / f"upload_{time.strftime('%Y%m%d_%H%M%S')}"
+    d.mkdir(parents=True, exist_ok=True)
+    size = 0
+    with open(d / safe, "wb") as fh:
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > 300 * 1024 * 1024:
+                raise HTTPException(413, "file too large (300 MB max)")
+            fh.write(chunk)
+    so.log(f"uploaded {name} ({size // 1024} KB)")
+    return (d / safe).relative_to(so.dir).as_posix()
+
+
+@app.post("/api/songs/{sid}/import")
+async def song_import_into(sid: str, request: Request, name: str = "song.mp3", clip_id: str = None):
+    """Audio for an existing song, e.g. the Suno take the user picked and downloaded on suno.com themselves."""
+    so = song_obj(sid)
+    if Path(name).suffix.lower() not in AUDIO_EXT:
+        raise HTTPException(400, f"unsupported audio type {Path(name).suffix or '(none)'}")
+    if clip_id and not re.fullmatch(r"[0-9a-fA-F-]{8,64}", clip_id):
+        raise HTTPException(400, "bad clip id")
+    if song_busy(sid):
+        raise HTTPException(409, "this song already has a job running or queued")
+    path = await _save_upload(request, so, name)
+    so.set(status="generating", msg="", needs=None)
+    ENGINE.submit(f"song:{sid}", "import", path=path, clip_id=clip_id)
     return {"ok": True}
 
 
