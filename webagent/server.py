@@ -88,8 +88,8 @@ def projects():
 
 @app.post("/api/projects")
 def create(title: str = Body(...), brief: str = Body(""), mode: str = Body("review"),
-           music_source: str = Body(None), song_id: str = Body(None), cast_ids: list[str] = Body(None),
-           vmode: str = Body("stage"), style: str = Body(None), aspect: str = Body("16:9"), rng: str = Body("full", alias="range")):
+           music_source: str | None = Body(None), song_id: str | None = Body(None), cast_ids: list[str] | None = Body(None),
+           vmode: str = Body("stage"), style: str | None = Body(None), aspect: str = Body("16:9"), rng: str = Body("full", alias="range")):
     if mode not in ("review", "auto"):
         raise HTTPException(400, "mode must be review or auto")
     opts = _check_opts({"vmode": vmode, "style": style or None, "aspect": aspect, "range": rng})
@@ -138,7 +138,7 @@ def mv_styles():
 
 
 @app.post("/api/projects/{pid}/opts")
-def set_opts(pid: str, rng: str | dict | None = Body(None, alias="range"), aspect: str = Body(None)):
+def set_opts(pid: str, rng: str | dict | None = Body(None, alias="range"), aspect: str | None = Body(None)):
     """Change the song range / aspect ratio of an existing MV; the page then redoes the shot design."""
     p = proj(pid)
     if jobs_for(pid):
@@ -309,7 +309,7 @@ def choose_version(pid: str, kind: str = Body(...), sid: str = Body(...), file: 
 
 
 @app.post("/api/projects/{pid}/shot_edit")
-def shot_edit(pid: str, sid: str = Body(...), offset: float = Body(None), trans: str = Body(None)):
+def shot_edit(pid: str, sid: str = Body(...), offset: float | None = Body(None), trans: str | None = Body(None)):
     """Per-shot editing for the cut: start offset into the clip (seconds) and the transition into the shot."""
     p = proj(pid)
     if trans is not None and trans not in ("cut", "flash", "dip", "fade"):
@@ -350,9 +350,9 @@ def board_discard(pid: str):
 
 
 @app.post("/api/projects/{pid}/action")
-def action(pid: str, task: str = Body(...), sid: str = Body(None), prompt: str = Body(None),
-           motion: str = Body(None), clip_id: str = Body(None), confirm: bool = Body(False),
-           song_id: str = Body(None)):
+def action(pid: str, task: str = Body(...), sid: str | None = Body(None), prompt: str | None = Body(None),
+           motion: str | None = Body(None), clip_id: str | None = Body(None), confirm: bool = Body(False),
+           song_id: str | None = Body(None)):
     proj(pid)
     if task not in ACTIONS:
         raise HTTPException(400, "unknown action")
@@ -497,8 +497,8 @@ def wf_get(lib_id: str):
 
 
 @app.post("/api/workflows/save")
-def wf_save(name: str = Body(...), role: str = Body(...), bind: dict = Body(...), workflow: dict = Body(None),
-            fixed: dict = Body(None), fps: float = Body(24), frame_multiple: int = Body(1), id: str = Body(None)):
+def wf_save(name: str = Body(...), role: str = Body(...), bind: dict = Body(...), workflow: dict | None = Body(None),
+            fixed: dict | None = Body(None), fps: float = Body(24), frame_multiple: int = Body(1), id: str | None = Body(None)):
     if workflow is None:
         if not id or id.startswith("builtin:"):
             raise HTTPException(400, "workflow JSON required")
@@ -798,7 +798,7 @@ def songs():
 @app.post("/api/songs")
 def song_create(brief: str = Body(""), engine_: str = Body("yue2", alias="engine"), title: str = Body(""),
                 style: str = Body(""), lyrics: str = Body(""), instrumental: bool = Body(False),
-                genre: str = Body(""), draft: bool = Body(None)):
+                genre: str = Body(""), draft: bool | None = Body(None)):
     if engine_ not in ("yue2", "suno"):
         raise HTTPException(400, "engine must be yue2 or suno")
     g = genre_obj(genre)
@@ -827,10 +827,10 @@ def song_get(sid: str, log_lines: int = 120):
 
 
 @app.post("/api/songs/{sid}")
-def song_edit(sid: str, title: str = Body(None), style: str = Body(None), lyrics: str = Body(None),
-              engine_: str = Body(None, alias="engine"), brief: str = Body(None), instrumental: bool = Body(None),
-              genre: str = Body(None), settings: dict = Body(None), yue: dict = Body(None),
-              style_custom: bool = Body(None), seed: int = Body(None), suno_pick: str = Body(None)):
+def song_edit(sid: str, title: str | None = Body(None), style: str | None = Body(None), lyrics: str | None = Body(None),
+              engine_: str | None = Body(None, alias="engine"), brief: str | None = Body(None), instrumental: bool | None = Body(None),
+              genre: str | None = Body(None), settings: dict | None = Body(None), yue: dict | None = Body(None),
+              style_custom: bool | None = Body(None), seed: int | None = Body(None), suno_pick: str | None = Body(None)):
     so = song_obj(sid)
     if suno_pick is not None:   # the Suno take the user chose (to download on suno.com and import)
         if suno_pick and not re.fullmatch(r"[0-9a-fA-F-]{8,64}", suno_pick):
@@ -866,8 +866,8 @@ def song_delete(sid: str):
 
 
 @app.post("/api/songs/{sid}/run")
-def song_run(sid: str, task: str = Body(...), clip_id: str = Body(None), confirm: bool = Body(False),
-             new_seed: bool = Body(False), prompt: str = Body(None)):
+def song_run(sid: str, task: str = Body(...), clip_id: str | None = Body(None), confirm: bool = Body(False),
+             new_seed: bool = Body(False), prompt: str | None = Body(None)):
     so = song_obj(sid)
     if song_busy(sid):
         raise HTTPException(409, "this song already has a job running or queued")
