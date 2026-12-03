@@ -87,7 +87,8 @@ async function refreshCast() {
   castDrafts = all.filter((c) => c.status);
   renderDrafts();
   clearTimeout(castTimer);
-  if (castDrafts.some((c) => c.status === "queued" || c.status === "running"))
+  const busy = (x) => x === "queued" || x === "running";
+  if (castDrafts.some((c) => busy(c.status)) || castList.some((c) => busy(c.view_status)))
     castTimer = setTimeout(() => { if (page === "cast") refreshCast().catch(() => {}); }, 4000);
   for (const id of [...castPicked]) if (!castList.some((c) => c.id === id)) castPicked.delete(id);
   renderCastLib();
@@ -164,6 +165,20 @@ function renderDrafts() {
   });
 }
 
+// side / back views of a finished member: shown under the look, click one to use it
+function viewsHtml(c) {
+  const id = esc(c.id);
+  if (c.view_status === "queued" || c.view_status === "running")
+    return `<div class="views muted small">${t("侧面/背面图生成中…")}</div>`;
+  const has = c.view_cands && (c.view_cands.side.length || c.view_cands.back.length);
+  const err = c.view_status === "error" ? `<div class="issues small">${esc(c.view_msg === "cancelled" ? t("已停止。") : c.view_msg || "")}</div>` : "";
+  if (!has) return `<div class="views">${err}<button class="small" data-viewsgo="${id}" title="${esc(t("侧脸、背影镜头会用这两张图，比只用正面图更不容易画错"))}">${t("生成侧面/背面图")}</button></div>`;
+  const row = (v, label) => `<div class="vrow"><span class="muted small">${t(label)}</span>${c.view_cands[v].map((k) =>
+    `<img src="/castfiles/${id}/view/${v}/${k}.png?t=${c.vt}" data-cid="${id}" data-view="${v}" data-viewk="${k}" class="${(c.views || {})[v] === k ? "on" : ""}" alt="">`).join("")}</div>`;
+  return `<div class="views">${err}${row("side", "侧面")}${row("back", "背面")}
+    <button class="small linkish" data-viewsgo="${id}">${t("重做侧面/背面")}</button></div>`;
+}
+
 function renderCastLib() {
   const shown = castList.filter((c) => castFilter.lib === "all" || c.category === castFilter.lib);
   $("#castcats").innerHTML = castList.length ? castChips("lib") : "";
@@ -175,12 +190,23 @@ function renderCastLib() {
         <select class="catsel" data-castcat="${esc(c.id)}" aria-label="${esc(t("类型"))}">${CAST_CATS.map(([id, label]) =>
           `<option value="${id}" ${c.category === id ? "selected" : ""}>${esc(t(label))}</option>`).join("")}</select></div>
       <div class="look">${esc(c.look)}</div>
+      ${viewsHtml(c)}
       <div class="sub muted small">${c.from?.title ? esc(t("来自：{0}", c.from.title)) : ""}${c.used_in?.length ? " · " + esc(t("用于 {0} 个 MV", c.used_in.length)) : ""}</div></div>`).join("")
     || `<p class="muted">${t("角色库是空的：在 MV 的「成员参考图」步骤点「存入角色库」。")}</p>`;
   $("#castlist").querySelectorAll("[data-castdel]").forEach((b) => b.onclick = async () => {
     if (!confirm(t("从角色库删除「{0}」？\n文件夹会移到 trash/cast/。已经用它做的 MV 不受影响。", b.dataset.title))) return;
     try { await api(`/api/cast/${encodeURIComponent(b.dataset.castdel)}/delete`, {}); }
     catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } alert(t("没有删除：{0}", m)); }
+    refreshCast();
+  });
+  $("#castlist").querySelectorAll("[data-viewk]").forEach((img) => img.onclick = async () => {
+    try { await api(`/api/cast/${encodeURIComponent(img.dataset.cid)}/view`, { view: img.dataset.view, k: +img.dataset.viewk }); }
+    catch (e) { alert(e.message); }
+    refreshCast();
+  });
+  $("#castlist").querySelectorAll("[data-viewsgo]").forEach((b) => b.onclick = async () => {
+    try { await api(`/api/cast/${encodeURIComponent(b.dataset.viewsgo)}/views`, {}); }
+    catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } alert(m); }
     refreshCast();
   });
   $("#castlist").querySelectorAll("[data-castcat]").forEach((s) => s.onchange = async () => {

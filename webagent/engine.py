@@ -259,14 +259,17 @@ class Engine:
         except ValueError:
             return
         llm_local.LOG = d.log
+        # a finished member's views job must not turn it back into a draft: its state lives in view_status
+        fail = (lambda m: d.set(view_status="error", view_msg=m)) if task == "views" else \
+            (lambda m: d.set(status="error", msg=m))
         try:
             getattr(self, "cast_" + task)(d, **kw)
         except Cancelled:
             d.log(f"{task}: cancelled")
-            d.set(status="error", msg="cancelled")
+            fail("cancelled")
         except Exception as e:
             d.log(f"{task}: ERROR {e}\n{traceback.format_exc()}")
-            d.set(status="error", msg=str(e)[:500])
+            fail(str(e)[:500])
         finally:
             self.current = None
             self.proc = None
@@ -289,17 +292,36 @@ class Engine:
             "members": {"char": {"look": c["look"], "signature_color": c.get("signature_color") or "neutral"}},
             "reference_sheet_prompt": cast.sheet_prompt(c["category"], c["render"])}, indent=1, ensure_ascii=False),
             encoding="utf-8")
+        self._comfy_side_job(d, [SCRIPTS / "gen_refs.py", "--members", "members.json", "--n", "4", "--only", "char",
+                                 "--workflow", ROOT / "workflows/qwen21_t2i_api.json", "--seed-base", 10 + 7 * c["gens"]])
+        d.set(status="pick", gens=c["gens"] + 1)
+        d.log("portraits ready: pick one")
+
+    def _comfy_side_job(self, d, args):
+        """A ComfyUI job outside an MV: start ComfyUI if needed and stop it again afterwards (unless an MV job
+        is queued and will want it)."""
         was_running = subprocess.run([PY, SCRIPTS / "comfy_server.py", "status"], capture_output=True,
                                      text=True).stdout.startswith("running")
         self.ensure_comfy(d)
         try:
-            self.sh(d, [SCRIPTS / "gen_refs.py", "--members", "members.json", "--n", "4", "--only", "char",
-                        "--workflow", ROOT / "workflows/qwen21_t2i_api.json", "--seed-base", 10 + 7 * c["gens"]])
+            self.sh(d, args)
         finally:
             if not was_running and not any(not j[0].startswith(("song:", "cast:")) for j in self.queued()):
                 self.comfy(d, "stop")   # give the GPU/RAM back unless an MV job is waiting for ComfyUI
-        d.set(status="pick", gens=c["gens"] + 1)
-        d.log("portraits ready: pick one")
+
+    def cast_views(self, d):
+        """Side + back views edited from the confirmed portrait (2 candidates each; the first is chosen)."""
+        c = d.set(view_status="running", view_msg="")
+        if not cast.ref_path(d.id).exists():
+            raise RuntimeError("pick a portrait first")
+        n = c.get("view_gens", 0)
+        self._comfy_side_job(d, [SCRIPTS / "gen_views.py", "--ref", "ref.png", "--noun", c.get("noun") or "woman",
+                                 "--category", c.get("category") or "human", "--n", "2", "--seed-base", 30 + 7 * n,
+                                 "--workflow", ROOT / "workflows/qwen21_edit_api.json"])
+        for v in cast.VIEW_NAMES:
+            cast.choose_view(d.id, v, 0)
+        d.set(view_status=None, view_msg="", view_gens=n + 1)
+        d.log("side and back views ready")
 
     def _song_job(self, sid, task, kw):
         s = studio.Song(sid)
@@ -638,6 +660,12 @@ class Engine:
                 for old in (p.dir / "shots/refs").glob(f"{name}_cand*.png"):
                     old.unlink()
                 shutil.copyfile(src, p.dir / f"shots/refs/{name}_cand0.png")
+                for v in cast.VIEW_NAMES:   # side / back views for side-profile and from-behind shots
+                    vs, dest = cast.view_path(m["cast_id"], v), p.dir / f"shots/refs/{name}_{v}.png"
+                    if vs.exists():
+                        shutil.copyfile(vs, dest)
+                    else:
+                        dest.unlink(missing_ok=True)
                 self.pick_ref(p, name, 0, "from the cast library")
             else:
                 new.append(name)

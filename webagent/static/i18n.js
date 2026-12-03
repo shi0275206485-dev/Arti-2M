@@ -5,6 +5,12 @@ try { LANG = localStorage.getItem("mv_lang") === "en" ? "en" : "zh"; } catch (e)
 
 const EN = {
   // publishing
+  "侧面/背面图生成中…": "Making side / back views…",
+  "生成侧面/背面图": "Make side / back views",
+  "侧脸、背影镜头会用这两张图，比只用正面图更不容易画错": "Side-profile and from-behind shots use these instead of the front portrait, so the character stays right from every angle",
+  "侧面": "Side",
+  "背面": "Back",
+  "重做侧面/背面": "Redo side / back",
   "在这里直接新建角色，或在 MV 的「成员参考图」步骤把选好的成员存进来。以后新建 MV 时选上，就是同一张脸、同一身造型。": "Create characters here, or save members from an MV's reference-portrait step. Pick them for a new MV and they keep the same face and look.",
   "新建角色": "New character",
   "名字": "Name",

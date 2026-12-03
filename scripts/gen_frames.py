@@ -13,6 +13,7 @@ Writes shots/frames/index.json mapping shot id -> chosen frame (latest unless pi
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import uuid
@@ -42,6 +43,19 @@ if os.environ.get("MV_KEEP_NEUTRAL"):
 MEMBERS = {}
 if Path("shots/members.json").exists():
     MEMBERS = json.loads(Path("shots/members.json").read_text(encoding="utf-8")).get("members", {})
+
+
+SIDE_RE = re.compile(r"\bside profile\b|\bprofile view\b|\bfrom the side\b", re.I)
+BACK_RE = re.compile(r"\bfrom behind\b|\bbacks? to the camera\b|\bback view\b", re.I)
+
+
+def view_ref(ref, prompt):
+    """Side-profile / from-behind shots use the member's side or back view (cast library, gen_views.py) when the
+    project has one: shots/refs/<name>.png -> <name>_side.png / <name>_back.png."""
+    p = Path(ref)
+    view = "back" if BACK_RE.search(prompt) else "side" if SIDE_RE.search(prompt) else None
+    alt = p.with_name(f"{p.stem}_{view}{p.suffix}") if view else None
+    return str(alt) if alt and alt.exists() else ref
 
 
 def keep_text(names):
@@ -127,6 +141,11 @@ def main():
         values = {"prompt": prompt, "seed": seed, "width": args.width, "height": args.height,
                   "output": f"ai-mv/frame_{s['id']}"}
         for k, ref in enumerate(f["refs"], 1):
+            if k <= len(s["members"]):   # member portraits come first, a location plate last
+                alt = view_ref(ref, f["prompt"])
+                if alt != ref:
+                    print(f"  {s['id']}: using {Path(alt).name} for this angle", flush=True)
+                ref = alt
             values[f"image{k}"] = upload(args.host, ref)
         # built-in edit workflows also get 468.switch=True (output size from 456) via the binding's "fixed"
         wf = fill(json.loads(json.dumps(base)), b, values)

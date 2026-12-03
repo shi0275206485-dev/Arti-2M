@@ -486,9 +486,48 @@ def cast_pick(cid: str, k: int = Body(..., embed=True), name: str | None = Body(
     if any(x["name"] == (name or c.get("name")) for x in cast.list_cast()):
         raise HTTPException(400, "the cast already has a character with this name")
     try:
-        return cast.pick(cid, k)
+        c = cast.pick(cid, k)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    cast.clear_views(cid)
+    cast.Draft(cid).set(view_status="queued")
+    ENGINE.submit(f"cast:{cid}", "views")   # side + back views right away (about 2 minutes on the GPU)
+    return c
+
+
+@app.post("/api/cast/{cid}/views")
+def cast_views(cid: str):
+    """(Re)make the side and back views of a finished member."""
+    c = _draft(cid)
+    if c.get("status") or not cast.ref_path(cid).exists():
+        raise HTTPException(400, "pick a portrait first")
+    if jobs_for(f"cast:{cid}"):
+        raise HTTPException(409, "this character already has a job in the GPU queue")
+    cast.Draft(cid).set(view_status="queued", view_msg="")
+    ENGINE.submit(f"cast:{cid}", "views")
+    return {"ok": True}
+
+
+@app.post("/api/cast/{cid}/view")
+def cast_choose_view(cid: str, view: str = Body(...), k: int = Body(...)):
+    _draft(cid)
+    if jobs_for(f"cast:{cid}"):
+        raise HTTPException(409, "wait until the views are ready")
+    try:
+        return cast.choose_view(cid, view, k)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/castfiles/{cid}/view/{view}/{k}.png")
+def cast_view_file(cid: str, view: str, k: int):
+    try:
+        f = cast.view_cand_path(cid, view, k)
+    except ValueError:
+        raise HTTPException(400, "bad cast id or view")
+    if not f.exists():
+        raise HTTPException(404)
+    return FileResponse(f, headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/castfiles/{cid}/cand/{k}.png")
@@ -520,7 +559,11 @@ def cast_save(pid: str = Body(...), name: str = Body(...)):
     m.update({k: v for k, v in ((p.jload("shots/members.json") or {}).get("members", {}).get(name) or {}).items()
               if k in cast.FIELDS})   # the edited look in members.json wins
     m["name"] = name
-    return cast.save_from_project(pid, st["title"], m, ref, style=(st.get("opts") or {}).get("style"))
+    c = cast.save_from_project(pid, st["title"], m, ref, style=(st.get("opts") or {}).get("style"))
+    if not any(cast.view_path(c["id"], v).exists() for v in cast.VIEW_NAMES) and not jobs_for(f"cast:{c['id']}"):
+        cast.Draft(c["id"]).set(view_status="queued", view_msg="")
+        ENGINE.submit(f"cast:{c['id']}", "views")   # side + back views for side-profile / from-behind shots
+    return c
 
 
 @app.post("/api/cast/{cid}/category")

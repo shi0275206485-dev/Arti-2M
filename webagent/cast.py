@@ -12,6 +12,11 @@ the GPU job (engine.cast_gen) has the model write the look and renders 4 candida
 cast/<id>/shots/refs/char_cand<k>.png, the user picks one (pick()) and the entry becomes a normal cast member.
 Drafts carry "status" (queued / running / pick / error); finished members have none.
 
+Side and back views: cast/<id>/views/{side,back}_cand<k>.png edited from ref.png (scripts/gen_views.py, engine
+cast_views), the chosen ones copied to ref_side.png / ref_back.png ("views": {"side": k, "back": k},
+"view_status" while a job is queued/running/error). An MV copies them next to the portrait (<name>_side.png ...)
+and gen_frames.py uses them for side-profile and from-behind shots.
+
 category groups the library (human / cartoon / animal / creature / object / other). Old entries without one get a
 guess from the noun; the user can change it on the cast page.
 """
@@ -113,6 +118,8 @@ def list_cast(drafts=False):
         if (f.parent / "ref.png").exists():
             if c.get("category") not in CATEGORIES:
                 c["category"] = guess_category(c)
+            c["view_cands"] = view_cands(c["id"])
+            c["vt"] = int(max([x.stat().st_mtime for x in (f.parent / "views").glob("*.png")] or [0]))
             c["t"] = int((f.parent / "ref.png").stat().st_mtime)
             out.append(c)
     return sorted(out, key=lambda c: -c.get("created", 0))
@@ -134,12 +141,57 @@ def save_from_project(pid, title, member, ref_png, style=None):
     if c.get("category") not in CATEGORIES:
         c["category"] = guess_category(member, style)
     _write(c)
+    if existing and ref_path(c["id"]).exists() and ref_path(c["id"]).read_bytes() != Path(ref_png).read_bytes():
+        clear_views(c["id"])   # a new portrait: the old views show someone else
     shutil.copyfile(ref_png, ref_path(c["id"]))
     return c
 
 
 def _cands(d):
     return list((d / "shots/refs").glob("char_cand*.png"))
+
+
+VIEW_NAMES = ("side", "back")
+
+
+def view_cands(cid):
+    d = _dir(cid) / "views"
+    return {v: sorted(int(x.stem.rsplit("cand", 1)[1]) for x in d.glob(f"{v}_cand*.png")) for v in VIEW_NAMES}
+
+
+def view_cand_path(cid, view, k):
+    if view not in VIEW_NAMES:
+        raise ValueError("view must be side or back")
+    return _dir(cid) / f"views/{view}_cand{int(k)}.png"
+
+
+def view_path(cid, view):
+    if view not in VIEW_NAMES:
+        raise ValueError("view must be side or back")
+    return _dir(cid) / f"ref_{view}.png"
+
+
+def choose_view(cid, view, k):
+    src = view_cand_path(cid, view, k)
+    if not src.exists():
+        raise ValueError("no such view candidate")
+    shutil.copyfile(src, view_path(cid, view))
+    c = get(cid)
+    c.setdefault("views", {})[view] = int(k)
+    _write(c)
+    return c
+
+
+def clear_views(cid):
+    """The portrait changed: the old side/back views no longer match it."""
+    c = get(cid)
+    for v in VIEW_NAMES:
+        view_path(cid, v).unlink(missing_ok=True)
+        for f in (_dir(cid) / "views").glob(f"{v}_cand*.png"):
+            f.unlink()
+    if c and c.get("views"):
+        c["views"] = {}
+        _write(c)
 
 
 def cand_path(cid, k):
