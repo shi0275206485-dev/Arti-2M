@@ -22,7 +22,7 @@ import requests
 
 INSTALL = Path(r"D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI")
 PYTHON = INSTALL / ".venv" / "Scripts" / "python.exe"
-MODEL_PATHS = Path(os.environ["APPDATA"]) / "Comfy Desktop" / "instance-model-paths" / "inst-1794813914203.yaml"
+MODEL_PATHS = Path(os.environ.get("APPDATA", "")) / "Comfy Desktop"   # Windows only: stop/status still work elsewhere / "instance-model-paths" / "inst-1794813914203.yaml"
 SHARED = Path(r"D:\Comfy-Desktop\ComfyUI-Shared")
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / ".comfy_server.json"
@@ -40,6 +40,8 @@ def start(args):
     if alive(args.host):
         print(f"ComfyUI already running at {args.host}")
         return
+    if not PYTHON.exists():
+        sys.exit(f"ComfyUI Desktop install not found ({INSTALL}); this script only knows the Windows install")
     port = args.host.split(":")[1]
     cmd = [str(PYTHON), "main.py", "--listen", "127.0.0.1", "--port", port,
            "--extra-model-paths-config", str(MODEL_PATHS),

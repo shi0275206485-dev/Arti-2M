@@ -383,7 +383,7 @@ def pick_ref(pid: str, name: str = Body(...), k: int = Body(...)):
     return {"ok": True}
 
 
-# ---------- local LLM (Unsloth Studio) instead of Claude, per task
+# ---------- local LLM (Unsloth Studio / Ollama) instead of Claude, per task
 
 @app.get("/api/llm")
 def llm_get():
@@ -423,9 +423,8 @@ def llm_test():
 @app.post("/api/llm/unload")
 def llm_unload():
     _gpu_free()
-    cfg = llm_local.load_cfg()
     try:
-        return llm_local._req("/v1/unload", {"model_path": cfg["model"], "force_cancel_active": True}, timeout=120)
+        return llm_local.unload()
     except RuntimeError as e:
         raise HTTPException(502, str(e))
 

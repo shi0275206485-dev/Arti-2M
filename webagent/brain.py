@@ -64,10 +64,10 @@ def who(task):
 
 
 def _call(system, content, schema, effort="high", max_tokens=32000, task=None):
-    if task and llm_local.uses_local(task):   # settings page: this task runs on the local model (Unsloth Studio)
+    if task and llm_local.uses_local(task):   # settings page: this task runs on the local model (Unsloth Studio / Ollama)
         try:
             return llm_local.chat_json(system, content, schema, max_tokens=min(max_tokens, 24000))
-        except llm_local.Unavailable as e:   # Studio down / not loadable: use Claude if a key is set
+        except llm_local.Unavailable as e:   # server down / not loadable: use Claude if a key is set
             if not status()["ok"]:
                 raise
             llm_local.LOG(f"local LLM unavailable ({e}); using Claude for '{task}' this time")

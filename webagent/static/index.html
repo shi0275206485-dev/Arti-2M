@@ -155,14 +155,15 @@
       <p class="muted small" data-i18n>Key 只保存在服务器内存里：重启服务器后要重新填。</p>
     </div>
     <div class="panel" id="llmpanel">
-      <h2 data-i18n>本地模型（Unsloth Studio）</h2>
-      <p class="muted small" data-i18n>可以把部分或全部任务交给本机 Unsloth Studio 里的模型。它和 ComfyUI / YuE2 共用显卡：需要时自动加载，生成画面或音乐前自动卸载。</p>
+      <h2 data-i18n>本地模型</h2>
+      <p class="muted small" data-i18n>可以把部分或全部任务交给本机的模型（Windows 用 Unsloth Studio，Mac 用 Ollama）。它和 ComfyUI / YuE2 共用显卡：需要时自动加载，生成画面或音乐前自动卸载。</p>
       <p id="llmstat" class="muted"></p>
       <div class="kv">
-        <div data-i18n>地址</div><input id="llm_url" placeholder="http://127.0.0.1:8888">
-        <div>API Key</div><input id="llm_key" type="password" autocomplete="off">
+        <div data-i18n>后端</div><select id="llm_backend"></select>
+        <div data-i18n>地址</div><input id="llm_url" data-i18n-ph placeholder="留空用默认端口">
+        <div class="llm_studio">API Key</div><input id="llm_key" class="llm_studio" type="password" autocomplete="off">
         <div data-i18n>模型</div><div class="row"><input id="llm_model" style="flex:1" list="llm_models" data-i18n-ph placeholder="例如 unsloth/Qwen3-VL-8B-Instruct-GGUF"><datalist id="llm_models"></datalist><button id="llm_list" data-i18n>读取模型列表</button></div>
-        <div data-i18n>量化</div><input id="llm_variant" data-i18n-ph placeholder="可选，例如 UD-Q4_K_XL">
+        <div class="llm_studio" data-i18n>量化</div><input id="llm_variant" class="llm_studio" data-i18n-ph placeholder="可选，例如 UD-Q4_K_XL">
         <div data-i18n>选项</div><div class="row">
           <label class="row"><input type="checkbox" id="llm_think"> <span data-i18n>思考模式（更慢）</span></label>
           <label class="row"><input type="checkbox" id="llm_unload"> <span data-i18n>用显卡前自动卸载</span></label></div>

@@ -1,4 +1,4 @@
-"""Generate a song with YuE2 (running inside WSL) and hand it to the MV pipeline.
+"""Generate a song with YuE2 (inside WSL on Windows, natively on macOS) and hand it to the MV pipeline.
 
 Usage:
     python scripts/gen_music.py --id city_lights --style "English, piano pop, female vocal, 88 BPM" \
@@ -17,9 +17,14 @@ score.abc, result.json, request.json ...). Unless --no-promote, the result is th
 copied to audio/song.wav and analysis/score.abc for the rest of the pipeline.
 
 YuE2 and ComfyUI share the GPU: close ComfyUI before running this.
+
+macOS (Apple Silicon): YuE2 is called directly from --yue-dir (default ~/AI-Music/YuE, its main branch: torch
+2.14.1 for MPS) with --device mps. No --low-vram / --budget there (MPS has no allocator budget; unified memory,
+a 70 s song peaks at ~9.4 GB) and no OOM retry. Measured on an M5: 70 s of audio in ~250 s.
 """
 import argparse
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -28,6 +33,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+NATIVE = sys.platform != "win32"   # Windows runs YuE2 inside WSL; macOS / Linux run it directly
 
 
 def to_wsl_path(p: Path, distro):
@@ -93,7 +99,9 @@ def main():
     ap.add_argument("--max-tokens", type=int, help="audio (semantic) token limit (default 9000, ~25 tokens/s)")
     ap.add_argument("--instrumental", action="store_true",
                     help="no vocals / no lyrics: plan -> move melody to Ins -> render (YuE2 instrumental workflow)")
-    ap.add_argument("--yue-dir", default="~/AI-Music/YuE", help="YuE2 repo inside WSL")
+    ap.add_argument("--yue-dir", default="~/AI-Music/YuE", help="YuE2 repo (inside WSL on Windows)")
+    ap.add_argument("--device", default="mps" if sys.platform == "darwin" else "cuda",
+                    help="yue2 --device (default: mps on macOS, cuda elsewhere)")
     ap.add_argument("--distro", help="WSL distro name (default distro if omitted)")
     ap.add_argument("--budget", type=float, default=8, help="GiB VRAM budget for yue2 (--budget)")
     ap.add_argument("--no-low-vram", action="store_true")
@@ -121,14 +129,26 @@ def main():
     req_path = req_dir / f"{run_id}.json"
     req_path.write_text(json.dumps(request, ensure_ascii=False, indent=2), encoding="utf-8")
 
+    yue_dir = Path(args.yue_dir).expanduser()
+    cuda = args.device == "cuda"
+    if NATIVE and not (yue_dir / ".venv/bin/yue2").exists():
+        raise SystemExit(f"[gen_music] YuE2 not found at {yue_dir} (.venv/bin/yue2): install it there "
+                         "(git clone https://github.com/multimodal-art-projection/YuE; python -m venv .venv; "
+                         ".venv/bin/pip install .) or pass --yue-dir")
+
     def run_yue(req, stage, budget=None, resume=False):
+        opts = (["--device", args.device, "--stage", stage]
+                + (["--budget", f"{budget or args.budget:g}"] + ([] if args.no_low_vram else ["--low-vram"])
+                   if cuda else [])
+                + ([] if args.online else ["--offline"]) + (["--resume"] if resume else []))
+        if NATIVE:
+            cmd = [str(yue_dir / ".venv/bin/yue2"), "generate", "--request", str(req), "--output", str(music_dir)] + opts
+            print(f"[gen_music] $ {shlex.join(cmd)}", flush=True)
+            env = dict(os.environ, **({"PYTORCH_ALLOC_CONF": "expandable_segments:True"} if cuda else {}))
+            return subprocess.run(cmd, cwd=yue_dir, env=env)
         yue_cmd = (f"cd {args.yue_dir} && PYTORCH_ALLOC_CONF=expandable_segments:True .venv/bin/yue2 generate"
                    f" --request '{to_wsl_path(req, args.distro)}'"
-                   f" --output '{to_wsl_path(music_dir, args.distro)}'"
-                   f" --device cuda --budget {budget or args.budget} --stage {stage}"
-                   + ("" if args.no_low_vram else " --low-vram")
-                   + ("" if args.online else " --offline")
-                   + (" --resume" if resume else ""))
+                   f" --output '{to_wsl_path(music_dir, args.distro)}' " + shlex.join(opts))
         print(f"[gen_music] wsl> {yue_cmd}", flush=True)
         return subprocess.run(wsl_base + ["-e", "bash", "-lc", yue_cmd])
 
@@ -151,12 +171,19 @@ def main():
                   f"group -> {score.name} (the song may end without an outro)", flush=True)
         # 2) move the Vocal melody into Ins (CPU; the skill's own converter and checks)
         ins_dir = music_dir / f"{run_id}_ins"
-        conv = (f"cd {args.yue_dir}/skills/yue2-music/instrumental && {args.yue_dir}/.venv/bin/python"
-                f" scripts/instrumental.py run --abc '{to_wsl_path(score, args.distro)}'"
-                f" --style {shlex.quote(request['style'])} --empty-lyrics --prepare-only"
-                f" --output '{to_wsl_path(ins_dir, args.distro)}'")
         print("[gen_music] instrumental 2/3: moving the melody to the instrument voice", flush=True)
-        if subprocess.run(wsl_base + ["-e", "bash", "-lc", conv]).returncode != 0:
+        if NATIVE:
+            conv_rc = subprocess.run([str(yue_dir / ".venv/bin/python"), "scripts/instrumental.py", "run",
+                                      "--abc", str(score), "--style", request["style"], "--empty-lyrics",
+                                      "--prepare-only", "--output", str(ins_dir)],
+                                     cwd=yue_dir / "skills/yue2-music/instrumental").returncode
+        else:
+            conv = (f"cd {args.yue_dir}/skills/yue2-music/instrumental && {args.yue_dir}/.venv/bin/python"
+                    f" scripts/instrumental.py run --abc '{to_wsl_path(score, args.distro)}'"
+                    f" --style {shlex.quote(request['style'])} --empty-lyrics --prepare-only"
+                    f" --output '{to_wsl_path(ins_dir, args.distro)}'")
+            conv_rc = subprocess.run(wsl_base + ["-e", "bash", "-lc", conv]).returncode
+        if conv_rc != 0:
             raise SystemExit("[gen_music] instrumental score conversion failed (see above)")
         prepared = json.loads((ins_dir / "prepared/request.json").read_text(encoding="utf-8"))
         prepared["id"] = run_id
@@ -171,12 +198,12 @@ def main():
     # cfg_scale != 1 runs a second (unconditional) pass in the same batch: at budget 8 YuE2 caps itself at 6 GiB
     # and dies at the first audio token (seen 2026-11-24 with cfg 1.2, 8.6 GiB still free). Start higher.
     cfg = request.get("cfg_scale", 1.01 if request.get("cot") == "off" else 1.0)
-    if args.stage == "audio" and float(cfg) != 1.0 and budget < 12:
+    if cuda and args.stage == "audio" and float(cfg) != 1.0 and budget < 12:
         budget = 12
         print(f"[gen_music] cfg_scale {cfg} needs more GPU memory: using budget 12", flush=True)
     proc = run_yue(req_path, args.stage, budget=budget)
     fail = run_dir / "failure.json"
-    if proc.returncode != 0 and fail.exists() and "OutOfMemory" in fail.read_text(encoding="utf-8") \
+    if cuda and proc.returncode != 0 and fail.exists() and "OutOfMemory" in fail.read_text(encoding="utf-8") \
             and budget < 12:
         # long/dense songs can outgrow the budget's memory cap at audio synthesis; the GPU usually has room.
         # --resume only reuses a COMPLETED run (a failed one is "Nonempty output"), so keep the failed attempt

@@ -362,10 +362,11 @@ const EN = {
   "视频 · 图生视频": "Video · image to video", "视频 · 对口型（图 + 人声）": "Video · lip-sync (image + vocals)",
   "参考图 1": "Reference 1", "参考图 2": "Reference 2", "参考图 3": "Reference 3", "首帧图": "First frame image",
   "人声片段": "Vocal clip", "提示词": "Prompt", "种子": "Seed", "宽": "Width", "高": "Height",
-  "输出文件名前缀": "Output filename prefix", "时长（秒）": "Length (seconds)", "帧数（与时长二选一）": "Frames (instead of length)",  // local LLM (Unsloth Studio)
-  "本地模型（Unsloth Studio）": "Local model (Unsloth Studio)", "本地模型": "Local model",
-  "可以把部分或全部任务交给本机 Unsloth Studio 里的模型。它和 ComfyUI / YuE2 共用显卡：需要时自动加载，生成画面或音乐前自动卸载。":
-    "Hand some or all tasks to a model running in Unsloth Studio on this PC. It shares the GPU with ComfyUI / YuE2: loaded when needed, unloaded before images or music are generated.",
+  "输出文件名前缀": "Output filename prefix", "时长（秒）": "Length (seconds)", "帧数（与时长二选一）": "Frames (instead of length)",  // local LLM (Unsloth Studio / Ollama)
+  "本地模型": "Local model",
+  "可以把部分或全部任务交给本机的模型（Windows 用 Unsloth Studio，Mac 用 Ollama）。它和 ComfyUI / YuE2 共用显卡：需要时自动加载，生成画面或音乐前自动卸载。":
+    "Hand some or all tasks to a model running on this computer (Unsloth Studio on Windows, Ollama on Mac). It shares the GPU with ComfyUI / YuE2: loaded when needed, unloaded before images or music are generated.",
+  "后端": "Backend", "留空用默认端口": "Empty = default port", "例如 qwen2.5vl:7b（先 ollama pull）": "e.g. qwen2.5vl:7b (ollama pull it first)",
   "地址": "Address", "模型": "Model", "量化": "Quant", "选项": "Options", "读取模型列表": "List models",
   "例如 unsloth/Qwen3-VL-8B-Instruct-GGUF": "e.g. unsloth/Qwen3-VL-8B-Instruct-GGUF", "可选，例如 UD-Q4_K_XL": "Optional, e.g. UD-Q4_K_XL",
   "思考模式（更慢）": "Thinking (slower)", "用显卡前自动卸载": "Unload before the GPU is needed",
@@ -373,12 +374,12 @@ const EN = {
   "写歌": "Song writing", "封面提示词": "Cover prompt", "MV 概念": "MV concept", "分镜设计": "Shot design",
   "挑参考图（看图）": "Reference pick (vision)", "质检（看图）": "QC (vision)",
   "已保存（留空不修改）": "Saved (leave empty to keep)", "在 Unsloth Studio 的 Settings → API 里创建": "Create one in Unsloth Studio: Settings → API",
-  "Unsloth Studio 没有运行（{0}）": "Unsloth Studio is not running ({0})",
-  "Unsloth Studio 已运行，还没有填 API Key": "Unsloth Studio is running; no API key entered yet",
-  "Unsloth Studio 已运行 · {0} 已加载": "Unsloth Studio running · {0} loaded",
-  "Unsloth Studio 已运行 · 当前加载：{0}": "Unsloth Studio running · loaded now: {0}", "无": "none",
+  "{0} 没有运行（{1}）": "{0} is not running ({1})",
+  "{0} 已运行，还没有填 API Key": "{0} is running; no API key entered yet",
+  "{0} 已运行 · {1} 已加载": "{0} running · {1} loaded",
+  "{0} 已运行 · 当前加载：{1}": "{0} running · loaded now: {1}", "无": "none",
   "处理中…": "Working…", "失败：{0}": "Failed: {0}", "已卸载": "Unloaded",
-  "Studio 里有 {0} 个模型（点模型输入框选择）": "{0} models in Studio (pick one in the model box)",
+  "找到 {0} 个模型（点模型输入框选择）": "{0} models found (pick one in the model box)",
   "测试通过（{0} 秒，含加载）：{1}": "Test passed ({0} s incl. loading): {1}",
   // cast library
   "角色库": "Cast", "角色": "Cast",

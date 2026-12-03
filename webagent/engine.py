@@ -177,7 +177,7 @@ class Engine:
         self.proc = None
         self.cancel_flag = False
         self.soft_stop = False       # "stop after this shot": the scripts see STOP_FILE, the engine stops after them
-        # the local LLM (Unsloth Studio) and ComfyUI / YuE2 share the 16GB GPU: loading one evicts the other
+        # the local LLM (Unsloth Studio / Ollama) and ComfyUI / YuE2 share the GPU: loading one evicts the other
         llm_local.BEFORE_LOAD = lambda: subprocess.run([PY, SCRIPTS / "comfy_server.py", "stop"],
                                                        capture_output=True, text=True)
         threading.Thread(target=self._loop, daemon=True).start()
@@ -1147,7 +1147,7 @@ class Engine:
                 checked_now = sum(1 for sid in pending if sid in p.load()["qc"][kind])
                 p.log(f"QC {kind}: stopped after {QC_GIVE_UP} errors in a row - the QC model is not available ({gave_up}). "
                       f"{len(pending) - checked_now} shots stay unchecked and are checked on the next run: start "
-                      "Unsloth Studio (local model) or add Claude API credit, then run this step again")
+                      f"{llm_local.name()} (local model) or add Claude API credit, then run this step again")
                 if not failed:
                     break
             else:
