@@ -336,7 +336,9 @@ def motion_prompt(r, members_info, vmode="stage"):
     if k in ("stage_wide", "back_view"):
         return m + (", the two people stay in place, no dancing" if vmode == "story"
                     else ", the performers stand still on the stage, no dancing")
-    return m + (", no people" if vmode != "stage" else ", no people on the stage")
+    # LTX runs at cfg=1 and ignores negations ("no people" tends to ADD people): say it positively
+    return m + (", only the scenery and the objects already in the first frame move" if vmode != "stage"
+                else ", the stage stays empty, only the light and the set move")
 
 
 def write_design(path, rows, locations, lights, members_info, vmode="stage"):

@@ -117,7 +117,7 @@ async function refresh() {
   const log = $("#log"); const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
   log.textContent = data.log.join("\n"); if (atBottom) log.scrollTop = log.scrollHeight;
   // only re-render the panel when something relevant changed (keeps edits in text areas)
-  const key = JSON.stringify([LANG, v, st.stages, st.music, st.qc, st.refs, st.final, st.animatic, st.board_proposal?.t, st.publish?.job, st.publish?.uploads?.length, st.publish?.assets?.t,
+  const key = JSON.stringify([LANG, v, st.stages, st.music, st.qc, st.refs, st.final, st.animatic, st.board_proposal?.t, st.publish?.job, st.publish?.uploads?.length, st.publish?.assets?.t, Object.entries(st.publish?.pf || {}).map(([k, x]) => [k, x.assets?.t, !!x.meta]),
     data.shots.map((s) => [s.id, s.bars, s.frame_file, s.clip_file])]);
   const typing = document.activeElement?.matches?.("input,textarea,select") && document.activeElement.closest("#panel");
   if (key !== lastPanelKey && !typing) { lastPanelKey = key; renderPanel(v); }
@@ -127,9 +127,18 @@ function actionsBar(stage, extra = "", noApprove = false) {
   const s = data.state.stages[stage];
   let h = `<div class="actions">`;
   if (s.status === "waiting" && !noApprove) h += `<button class="primary" data-approve="${stage}">${t("确认，进入下一步")}</button>`;
-  if (s.status === "error" || s.status === "pending") h += `<button data-run="${stage}">${s.status === "error" ? t("重试此步") : t("运行此步")}</button>`;
+  const stopped = s.status === "error" && s.msg === "cancelled";
+  if (s.status === "error" || s.status === "pending") {
+    let label = s.status === "error" ? t("重试此步") : t("运行此步");
+    const key = { frames: "frame_file", videos: "clip_file" }[stage];
+    if (key && s.status === "error") {   // frames / videos skip finished shots: say so, with the count
+      const done = data.shots.filter((x) => x[key]).length;
+      label = t("从断点继续（已完成 {0}/{1}）", done, data.shots.length);
+    } else if (stopped) label = t("重新运行此步");
+    h += `<button data-run="${stage}" ${stopped ? `class="primary"` : ""}>${label}</button>`;
+  }
   h += extra + `</div>`;
-  if (s.msg && s.status === "error") h = `<div class="issues">${esc(s.msg)}</div>` + h;
+  if (s.msg && s.status === "error") h = `<div class="${stopped ? "muted" : "issues"}">${stopped ? t("已停止。") : esc(s.msg)}</div>` + h;
   return h;
 }
 
@@ -138,7 +147,7 @@ function bindCommon() {
   $("#panel").querySelectorAll("[data-run]").forEach((b) => b.onclick = async () => { await api(`/api/projects/${cur}/run/${b.dataset.run}`, {}); refresh(); });
   $("#panel").querySelectorAll("[data-act]").forEach((b) => b.onclick = async () => {
     if (b.dataset.confirm && !window.confirm(b.dataset.confirm)) return;
-    await api(`/api/projects/${cur}/action`, { task: b.dataset.act }); refresh();
+    await api(`/api/projects/${cur}/action`, { task: b.dataset.act, ...(b.dataset.sid ? { sid: b.dataset.sid } : {}) }); refresh();
   });
 }
 
@@ -196,7 +205,9 @@ function renderPanel(stage) {
           : (s.frame_file ? `<img src="${F(s.frame_file)}" loading="lazy">` : `<img>`);
         return `<div class="card" data-shot="${s.id}">${media}${badge}<div class="meta">${s.id} · ${esc(s.shot)} · ${esc(s.members.join("+") || t("空镜"))}${s.lipsync ? " · 🎤" + esc(s.lipsync) : ""}</div></div>`;
       }).join("") + `</div>`;
-    h += actionsBar(stage);
+    const unchecked = data.shots.filter((s) => (vid ? s.clip_file : s.frame_file) && !(vid ? s.qc_clip : s.qc_frame)).length;
+    h += actionsBar(stage, data.state.stages[stage].status === "done" && unchecked
+      ? `<button data-act="qc" data-sid="${vid ? "clips" : "frames"}">${t("补做质检（{0} 个未查）", unchecked)}</button>` : "");
   } else if (stage === "assemble") {
     const portrait = data.opts?.aspect === "9:16";
     h += st.final ? `<video controls src="${F(st.final)}" style="${portrait ? "height:70vh" : "width:100%"};border-radius:8px;display:block"></video><p><a href="${F(st.final)}" download>${esc(t("下载 {0}", st.final))}</a></p>`
@@ -597,7 +608,11 @@ $("#create").onclick = async () => {
 };
 $("#setkey").onclick = async () => { await api("/api/key", { key: $("#key").value }); $("#key").value = ""; refreshStatus(); };
 $("#pmode").onchange = async () => { await api(`/api/projects/${cur}/mode`, { mode: $("#pmode").value }); refreshList(); };
-$("#cancel").onclick = async () => { if (confirm(t("停止当前正在运行的任务？"))) await api("/api/cancel", {}); };
+$("#cancel").onclick = async () => { if (confirm(t("立即停止当前任务？正在生成的这个镜头会作废（想不浪费请用「本镜头完成后停止」）。"))) await api("/api/cancel", {}); };
+$("#softstop").onclick = async () => {
+  await api("/api/cancel", { soft: true });
+  const b = $("#softstop"); b.textContent = t("将在本镜头完成后停止…"); setTimeout(() => { b.textContent = t("本镜头完成后停止"); }, 8000);
+};
 
 applyStatic();
 refreshStatus(); refreshList();

@@ -76,8 +76,8 @@ def set_key(key: str = Body(..., embed=True)):
 
 
 @app.post("/api/cancel")
-def cancel():
-    ENGINE.cancel()
+def cancel(soft: bool = Body(False, embed=True)):
+    ENGINE.cancel(soft)
     return {"ok": True}
 
 
@@ -220,7 +220,7 @@ def mode(pid: str, mode: str = Body(..., embed=True)):
 
 
 ACTIONS = {"regen_music", "regen_concept", "regen_refs", "regen_design", "regen_frame", "regen_clip", "assemble",
-           "suno_download", "use_song", "animatic"}
+           "suno_download", "use_song", "animatic", "qc"}
 
 
 # ---------- storyboard editor (board)
@@ -362,6 +362,8 @@ def action(pid: str, task: str = Body(...), sid: str | None = Body(None), prompt
         raise HTTPException(400, "bad clip id")
     kw = {k: v for k, v in {"sid": sid, "prompt": prompt, "motion": motion, "clip_id": clip_id,
                             "confirm": confirm, "song_id": song_id}.items() if v}
+    if task == "qc":
+        kw = {"kind": "frames" if sid == "frames" else "clips"}
     ENGINE.submit(pid, task, **kw)
     return {"ok": True}
 
@@ -680,24 +682,37 @@ def youtube_logout():
 def publish_get(pid: str):
     p = proj(pid)
     return {"publish": publish.state(p), "rights": publish.rights(p), "busy": publish.busy(pid),
-            "final": p.load().get("final"), "aspect": ENGINE.opts(p)["aspect"]}
+            "final": p.load().get("final"), "aspect": ENGINE.opts(p)["aspect"], "platforms": publish.public_specs()}
 
 
 @app.post("/api/projects/{pid}/publish/prepare")
-def publish_prepare(pid: str, regen_text: bool = Body(True, embed=True)):
+def publish_prepare(pid: str, regen_text: bool = Body(True), platform: str = Body("youtube")):
     p = proj(pid)
     if not p.load().get("final"):
         raise HTTPException(400, "no final cut yet: assemble the MV first")
+    if platform != "youtube" and platform not in publish.PLATFORMS:
+        raise HTTPException(400, "unknown platform")
     try:
-        publish.start(p, "prepare", lambda p: publish.prepare(ENGINE, p, regen_text))
+        if platform == "youtube":
+            publish.start(p, "prepare", lambda p: publish.prepare(ENGINE, p, regen_text))
+        else:
+            publish.start(p, "prepare_" + platform, lambda p: publish.prepare_platform(ENGINE, p, platform, regen_text))
     except RuntimeError as e:
         raise HTTPException(409, str(e))
     return {"ok": True}
 
 
 @app.post("/api/projects/{pid}/publish/meta")
-def publish_meta(pid: str, kind: str = Body(...), meta: dict = Body(...)):
+def publish_meta(pid: str, kind: str = Body("video"), meta: dict = Body(...), platform: str = Body("youtube")):
     p = proj(pid)
+    if platform != "youtube":
+        if platform not in publish.PLATFORMS:
+            raise HTTPException(400, "unknown platform")
+        clean = publish.clean_pf_meta(platform, meta)
+        if not clean["title"] and not clean["description"]:
+            raise HTTPException(400, "the text is empty")
+        publish._set_pf(p, platform, meta=clean)
+        return {"meta": clean}
     if kind not in ("video", "shorts"):
         raise HTTPException(400, "kind must be video or shorts")
     clean = {"title": str(meta.get("title") or "").strip()[:100],
@@ -714,9 +729,20 @@ def publish_meta(pid: str, kind: str = Body(...), meta: dict = Body(...)):
 
 
 @app.post("/api/projects/{pid}/publish/record")
-def publish_record(pid: str, kind: str = Body(...), url: str = Body(...)):
-    """Manual mode: the user uploaded in YouTube Studio themselves and pastes the link here."""
+def publish_record(pid: str, kind: str = Body("video"), url: str = Body(...), platform: str = Body("youtube")):
+    """Manual mode: the user uploaded on the platform themselves and pastes the link here."""
     p = proj(pid)
+    if platform != "youtube":
+        if platform not in publish.PLATFORMS or kind not in ("video", "vertical"):
+            raise HTTPException(400, "unknown platform or kind")
+        u = url.strip()
+        if not re.fullmatch(r"https?://\S{4,500}", u):
+            raise HTTPException(400, "paste the post link (starting with https://)")
+        meta = ((p.load().get("publish") or {}).get("pf") or {}).get(platform, {}).get("meta") or {}
+        rec = {"platform": platform, "kind": kind, "url": u, "manual": True, "title": meta.get("title"), "t": time.time()}
+        p.update(lambda st: st.setdefault("publish", {}).setdefault("uploads", []).append(rec))
+        p.log(f"publish: recorded {platform} post {u} ({kind})")
+        return rec
     if kind not in ("video", "shorts"):
         raise HTTPException(400, "kind must be video or shorts")
     m = re.fullmatch(r"https://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?v=|shorts/)|youtu\.be/)([\w-]{11})\S*", url.strip())

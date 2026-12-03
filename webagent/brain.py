@@ -365,6 +365,34 @@ def publish_meta(title, style, lyrics="", brief="", visuals="", instrumental=Fal
     return r
 
 
+# ---------------------------------------------------------------- publishing on other platforms (manual)
+PF_SCHEMA = _obj({"title": S, "description": S, "tags": {"type": "array", "items": S}})
+PF_SYSTEM = """You write the post text for an original AI-made music video (song and pictures were made with AI tools
+by the uploader) on one platform. Platform and its style:
+{style}
+Limits: title <= {tmax} characters; description <= {dmax} characters; {tn} tags.
+Write in Simplified Chinese (keep the song title as it is, even if it is English). Tags: Chinese where natural,
+each without the # sign; always include AI音乐 and 原创音乐.{hash}
+Say plainly that the music and visuals were made with AI tools (one short line). Never claim a real artist, label
+or brand; no links, no QR codes, no "全网同名", no mentions of other platforms; no clickbait or exaggeration."""
+
+
+def platform_meta(spec, ctx, allow_local=True):
+    """spec = publish.PLATFORMS[...]; ctx = publish._song_ctx(). allow_local=False: Claude only."""
+    hash_note = ("\nEnd the description with the same tags written as #话题 separated by spaces."
+                 if spec["tags"][2] == "hash" else
+                 "\nDo not put # tags in the description (tags go in a separate field).")
+    system = PF_SYSTEM.format(style=spec["style"], tmax=spec["title"][1], dmax=spec["description"][1],
+                              tn=f"{min(3, spec['tags'][1])}-{spec['tags'][1]}", hash=hash_note)
+    text = (f"Song title: {ctx['title'] or '(untitled)'}\nStyle: {ctx['style']}\n"
+            + (f"Creator's idea for the video: {ctx['brief']}\n" if ctx["brief"] else "")
+            + (f"What the video shows: {ctx['visuals']}\n" if ctx["visuals"] else "")
+            + ("Instrumental (no lyrics).\n" if ctx["instrumental"] or not ctx["lyrics"].strip()
+               else f"Lyrics:\n{ctx['lyrics'][:3000]}\n"))
+    return _call(system, [{"type": "text", "text": text}], PF_SCHEMA, effort="low", max_tokens=8000,
+                 task="publish" if allow_local else None)
+
+
 # ---------------------------------------------------------------- shot design
 SIZES =["close-up", "medium close-up", "medium", "wide"]
 KINDS = ["solo", "duo", "stage_wide", "back_view", "empty"]
@@ -572,7 +600,10 @@ QC_RULES = """Fail (ok=false) only for clear defects a viewer would notice:
 - (video) the camera drifts so far that the shot loses its subject, a member walks out of frame, the image
   blows out to white/black for most of the shot, sudden morphing
 Minor stylistic imperfections are fine. fix: a short phrase to ADD to the prompt that would avoid the defect
-(e.g. "static tripod shot, both stay in place"), or "" when ok."""
+(e.g. "static tripod shot, both stay in place"), or "" when ok. Write the fix in POSITIVE words (what should be
+seen): never "no people" / "without X" - the video model ignores negations and they put the thing in. For an
+unwanted person in a shot without members, describe the scene as it should be (e.g. "only the moonlit street and
+the trumpet, still camera")."""
 
 
 def _continuity(shot):

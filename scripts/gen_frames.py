@@ -96,6 +96,11 @@ def main():
     t_all = time.time()
 
     for i, s in enumerate(shots, 1):
+        stop = os.environ.get("MV_STOP_FILE")
+        if stop and os.path.exists(stop):
+            print(f"stop requested: {len(shots) - i + 1} shots left for later", flush=True)
+            shots = shots[:i - 1]
+            break
         f = s["frame"]
         base, b = bases[f["mode"]]
         prompt = f"{f['prompt']}. {KEEP.get(len(s['members']), '')} {STYLE}.".replace("..", ".")

@@ -6,9 +6,16 @@ local task needs it and unloaded again before ComfyUI / YuE2 start (engine calls
 /v1/load and /v1/unload routes do this without restarting Studio.
 
 Config: .llm/unsloth.json (local only, git-ignored; holds the Studio API key created under Settings -> API).
+
+Autostart: when Studio is not running, ensure_loaded() starts its backend headless the same way the desktop app
+does (`<studio>/bin/unsloth.cmd studio --api-only -H <host> -p <port>`), detached so it outlives the web server,
+output in logs/unsloth_studio.log. The launcher is cfg["launch"] or found under the usual install folders.
 """
 import json
+import os
 import re
+import socket
+import subprocess
 import threading
 import time
 import urllib.error
@@ -19,7 +26,12 @@ ROOT = Path(__file__).resolve().parents[1]
 CFG_FILE = ROOT / ".llm" / "unsloth.json"
 TASKS = ["song", "cover", "concept", "design", "pick", "qc", "publish"]
 DEFAULT = {"base_url": "http://127.0.0.1:8888", "api_key": "", "model": "", "gguf_variant": "",
-           "thinking": False, "unload_for_gpu": True, "context": 32768, "tasks": {t: "local" for t in TASKS}}   # local first (saves Claude tokens)
+           "thinking": False, "unload_for_gpu": True, "context": 32768, "tasks": {t: "local" for t in TASKS},   # local first (saves Claude tokens)
+           "autostart": True, "launch": ""}
+LAUNCH_CANDIDATES = [r"G:\Unsloth\studio\bin\unsloth.cmd",
+                     os.path.expandvars(r"%LOCALAPPDATA%\Unsloth\studio\bin\unsloth.cmd"),
+                     os.path.expanduser(r"~\.unsloth\studio\bin\unsloth.cmd")]
+STUDIO_LOG = ROOT / "logs" / "unsloth_studio.log"
 
 BEFORE_LOAD = None    # set by the engine: frees the GPU (stops ComfyUI) before a model is loaded
 LOG = print           # set by the engine to the running job's log
@@ -28,6 +40,10 @@ _lock = threading.RLock()
 
 class Unavailable(RuntimeError):
     """Studio not running / key rejected / model failed to load: brain falls back to Claude if it can."""
+
+
+class NotRunning(Unavailable):
+    """Nothing listens on the Studio port (autostart can fix this)."""
 
 
 # ---------------------------------------------------------------- config
@@ -56,7 +72,9 @@ def save_cfg(new):
             raise ValueError("the API key must be the key alone (letters, digits, - and _), with no spaces or "
                              "other text; copy it again from Unsloth Studio Settings -> API")
         cfg["api_key"] = key
-    for k in ("thinking", "unload_for_gpu"):
+    if "launch" in new:
+        cfg["launch"] = str(new["launch"] or "").strip().strip('"')
+    for k in ("thinking", "unload_for_gpu", "autostart"):
         if k in new:
             cfg[k] = bool(new[k])
     if new.get("context"):
@@ -103,8 +121,58 @@ def _req(path, body=None, timeout=30, method=None):
             raise Unavailable("Unsloth Studio rejected the API key (create one under Settings -> API)") from None
         raise RuntimeError(f"Unsloth Studio {path}: HTTP {e.code} {detail}") from None
     except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
-        raise Unavailable(f"Unsloth Studio not reachable at {cfg['base_url']} ({getattr(e, 'reason', e)}); "
-                           "start Unsloth Studio first") from None
+        raise NotRunning(f"Unsloth Studio not reachable at {cfg['base_url']} ({getattr(e, 'reason', e)}); "
+                         "start Unsloth Studio first") from None
+
+
+# ---------------------------------------------------------------- autostart
+def _hostport(cfg):
+    from urllib.parse import urlparse
+    u = urlparse(cfg["base_url"])
+    return u.hostname or "127.0.0.1", u.port or 8888
+
+
+def _listening(cfg):
+    try:
+        with socket.create_connection(_hostport(cfg), timeout=1):
+            return True
+    except OSError:
+        return False
+
+
+def launcher(cfg=None):
+    cfg = cfg or load_cfg()
+    for c in ([cfg.get("launch")] if cfg.get("launch") else []) + LAUNCH_CANDIDATES:
+        if c and Path(c).is_file():
+            return c
+    return None
+
+
+def start_studio(log=None, wait=180):
+    """Start Studio's API server if nothing listens on its port. Returns True when it is up."""
+    cfg, log = load_cfg(), log or LOG
+    if _listening(cfg):
+        return True
+    exe = launcher(cfg)
+    if not exe:
+        raise NotRunning("Unsloth Studio is not running and its launcher (studio\\bin\\unsloth.cmd) was not found; "
+                         "start it yourself or set its path in Settings")
+    host, port = _hostport(cfg)
+    log(f"local LLM: Unsloth Studio is not running - starting it ({exe} studio --api-only -p {port})")
+    STUDIO_LOG.parent.mkdir(exist_ok=True)
+    flags = 0x00000008 | 0x00000200 | 0x08000000   # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW
+    with open(STUDIO_LOG, "ab") as out:
+        subprocess.Popen(["cmd", "/c", exe, "studio", "--api-only", "-H", host, "-p", str(port)],
+                         stdout=out, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, creationflags=flags,
+                         cwd=str(Path(exe).parents[1]), close_fds=True)
+    t0 = time.time()
+    while time.time() - t0 < wait:
+        time.sleep(2)
+        if _listening(cfg):
+            time.sleep(3)      # the port opens a moment before the routes answer
+            log(f"local LLM: Unsloth Studio started ({time.time() - t0:.0f}s)")
+            return True
+    raise NotRunning(f"Unsloth Studio did not start within {wait}s (see {STUDIO_LOG})")
 
 
 def status():
@@ -150,7 +218,13 @@ def models():
 def ensure_loaded(log=None):
     cfg, log = load_cfg(), log or LOG
     with _lock:
-        st = _req("/v1/status", timeout=10)
+        try:
+            st = _req("/v1/status", timeout=10)
+        except NotRunning:
+            if not cfg.get("autostart", True):
+                raise
+            start_studio(log)
+            st = _req("/v1/status", timeout=10)
         loaded = _is_loaded(st, cfg["model"])
         if loaded and _ctx_ok(st, cfg):
             return

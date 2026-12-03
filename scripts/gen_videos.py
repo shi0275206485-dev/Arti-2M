@@ -18,6 +18,7 @@ clips/index.json records versions and the chosen one.
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -54,7 +55,10 @@ def video_prompt(s):
     elif s["members"]:
         lip = " " + " ".join(f"{WHO[m].capitalize()} keeps the mouth closed, silent, not singing or speaking."
                              for m in s["members"])
-    return f"{text}. Action: {motion}.{lip} {STYLE}"
+    style = STYLE
+    if not s["members"]:   # an empty shot: words like "hair" make the video model add a person
+        style = re.sub(r"\s*\b(gentle |flowing |moving )?hair( and| movement)?\b", "", style).replace("  ", " ")
+    return f"{text}. Action: {motion}.{lip} {style}"
 
 
 def cut_vocal(vocals, start, seconds, dest):
@@ -115,6 +119,11 @@ def main():
     t_all = time.time()
 
     for i, s in enumerate(shots, 1):
+        stop = os.environ.get("MV_STOP_FILE")
+        if stop and os.path.exists(stop):
+            print(f"stop requested: {len(shots) - i + 1} shots left for later", flush=True)
+            shots = shots[:i - 1]
+            break
         if s["id"] not in frames:
             print(f"[{i}/{len(shots)}] {s['id']}: no first frame yet, skipped")
             continue

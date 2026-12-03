@@ -248,3 +248,4 @@ button.danger:hover:not(:disabled) { background:var(--bad); color:#fff; }
 .manual{padding-left:20px;line-height:1.9}
 .manual li{margin:6px 0}
 .manual .row{display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:4px}
+.pubtabs .pfpick{flex-basis:100%;display:flex;flex-wrap:wrap;gap:4px 12px;padding:6px 0}

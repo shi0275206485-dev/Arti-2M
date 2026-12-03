@@ -13,7 +13,7 @@
   "hint": "Warm nostalgic 1980s film look: amber sunsets, faded colours, grain, vintage props."},
  {"id": "anime", "name": "动漫", "name_en": "Anime", "swatch": ["#ffb3d1", "#7cc7ff"],
   "frame_style": "high-quality anime illustration, cel shading, clean line art, vibrant colors, detailed background, soft bloom, no text, no watermark",
-  "video_style": "Smooth anime-style animation with gentle hair and light movement.",
+  "video_style": "Smooth anime-style animation with gentle wind and light movement.",
   "hint": "Japanese anime look: cel-shaded characters, bright skies or glowing city, expressive but simple poses."},
  {"id": "noir", "name": "黑白电影", "name_en": "Film noir", "swatch": ["#f2f2f2", "#222222"],
   "frame_style": "black and white film noir, high contrast, hard key light, deep shadows, venetian blind light patterns, 50mm lens, photorealistic, no text, no watermark",

@@ -34,6 +34,7 @@ LABELS = {"concept": "Concept & lyrics", "music": "Song", "analysis": "Beat / se
           "refs": "Member reference portraits", "design": "Shot design", "frames": "First frames + QC",
           "videos": "Video clips + QC", "assemble": "Final cut"}
 MAX_QC_RETRIES = 2
+QC_GIVE_UP = 3            # consecutive QC errors after which the round stops (the model is unavailable)
 # Free RAM (GB) wanted before a ComfyUI session starts (machine has 32GB; LTX leaves ~4GB free while rendering,
 # MiniMax H3 needs ~20GB: a library entry may set "min_free_ram_gb"). Below this the job pauses (needs user)
 # instead of running into Claude Code / Windows killing processes when memory runs out.
@@ -62,6 +63,16 @@ def mv_styles():
 
 
 CHUNK_BUDGET = 400   # seconds of estimated LTX time per ComfyUI session (it leaks RAM per clip)
+
+
+STOP_FILE = ".stop_after_shot"   # gen_frames / gen_videos finish the shot they are on, then exit (soft stop)
+
+
+def positive_fix(fix):
+    """Drop negated parts ("no people", "without hands") of a QC fix: LTX at cfg=1 ignores negations and
+    the word itself pulls the thing into the video."""
+    parts = [x.strip() for x in fix.split(",")]
+    return ", ".join(x for x in parts if x and not re.match(r"(no|not|without|never|avoid)\b", x, re.I))
 
 
 class Cancelled(Exception):
@@ -165,6 +176,7 @@ class Engine:
         self.current = None          # (pid, task name)
         self.proc = None
         self.cancel_flag = False
+        self.soft_stop = False       # "stop after this shot": the scripts see STOP_FILE, the engine stops after them
         # the local LLM (Unsloth Studio) and ComfyUI / YuE2 share the 16GB GPU: loading one evicts the other
         llm_local.BEFORE_LOAD = lambda: subprocess.run([PY, SCRIPTS / "comfy_server.py", "stop"],
                                                        capture_output=True, text=True)
@@ -177,7 +189,25 @@ class Engine:
     def queued(self):
         return [(p, t) for p, t, _ in list(self.q.queue)]
 
-    def cancel(self):
+    def stopping(self):
+        return self.cancel_flag or self.soft_stop
+
+    def _stop_file(self, on):
+        cur = self.current
+        if not cur or cur[0].startswith("song:"):
+            return
+        f = PROJECTS / cur[0] / STOP_FILE
+        if on:
+            f.write_text("stop", encoding="utf-8")
+        else:
+            f.unlink(missing_ok=True)
+
+    def cancel(self, soft=False):
+        """soft: let the running shot finish (no wasted render), then stop; resume later with the stage's button."""
+        if soft:
+            self.soft_stop = True
+            self._stop_file(True)
+            return
         self.cancel_flag = True
         if self.proc and self.proc.poll() is None:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.proc.pid)], capture_output=True)
@@ -188,6 +218,8 @@ class Engine:
             pid, task, kw = self.q.get()
             self.current = (pid, task)
             self.cancel_flag = False
+            self.soft_stop = False
+            self._stop_file(False)
             if pid.startswith("song:"):
                 llm_local.LOG = studio.Song(pid[5:]).log
                 self._song_job(pid[5:], task, kw)
@@ -204,7 +236,7 @@ class Engine:
                 if task in STAGES:
                     p.set_stage(task, "waiting", str(e))
             except Cancelled:
-                p.log(f"{task}: cancelled")
+                p.log(f"{task}: {'stopped after the current shot' if self.soft_stop else 'cancelled'}")
                 if task in STAGES:
                     p.set_stage(task, "error", "cancelled")
             except Exception as e:
@@ -212,6 +244,7 @@ class Engine:
                 if task in STAGES:
                     p.set_stage(task, "error", str(e)[:500])
             finally:
+                self._stop_file(False)
                 self.current = None
                 self.proc = None
 
@@ -271,11 +304,11 @@ class Engine:
 
     # -------- helpers
     def sh(self, p, args, env=None, check=True, capture=None):
-        if self.cancel_flag:
+        if self.stopping():
             raise Cancelled()
         cmd = [PY, "-u"] + [str(a) for a in args]
         p.log("$ " + Path(str(args[0])).name + " " + " ".join(str(a) for a in args[1:]))
-        e = dict(os.environ, PYTHONIOENCODING="utf-8", **(env or {}))
+        e = dict(os.environ, PYTHONIOENCODING="utf-8", MV_STOP_FILE=str(p.dir / STOP_FILE), **(env or {}))
         self.proc = subprocess.Popen(cmd, cwd=p.dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      env=e, text=True, encoding="utf-8", errors="replace")
         for line in self.proc.stdout:
@@ -287,7 +320,7 @@ class Engine:
                 p.log("  " + line)
         rc = self.proc.wait()
         self.proc = None
-        if self.cancel_flag:
+        if self.stopping():
             raise Cancelled()
         if check and rc != 0:
             raise RuntimeError(f"{Path(str(args[0])).name} exited with {rc}")
@@ -926,14 +959,33 @@ class Engine:
                 tot += e
             if chunk:
                 chunks.append(chunk)
+        def nver():
+            idx = p.jload("clips/index.json", {})
+            return {i: len(idx.get(i, {}).get("versions", [])) for i in ids}
+
         for n, c in enumerate(chunks, 1):
             p.log(f"videos: chunk {n}/{len(chunks)} ({len(c)} clips, {self.free_ram_gb():.1f} GB RAM free)")
-            self.comfy(p, "stop")
-            self.need_ram(p, ram[sh[c[0]]["video"]["mode"]], f"video chunk {n}/{len(chunks)}")
-            self.comfy(p, "start")
-            with self.ram_watch(p, f"video chunk {n}/{len(chunks)}"):
-                self.sh(p, [SCRIPTS / "gen_videos.py", "--only", ",".join(c), "--seed-offset", offset]
-                        + self.size_args(p, "video"), env=self.style_env(p))
+            before = nver()
+            for attempt in (1, 2):
+                self.comfy(p, "stop")
+                self.need_ram(p, ram[sh[c[0]]["video"]["mode"]], f"video chunk {n}/{len(chunks)}")
+                self.comfy(p, "start")
+                try:
+                    with self.ram_watch(p, f"video chunk {n}/{len(chunks)}"):
+                        self.sh(p, [SCRIPTS / "gen_videos.py", "--only", ",".join(c), "--seed-offset", offset]
+                                + self.size_args(p, "video"), env=self.style_env(p))
+                    break
+                except RuntimeError:
+                    # ComfyUI under memory pressure fails mid-chunk (e.g. "HostBuffer.read_file_slice failed"
+                    # while streaming LTX weights with <1 GB RAM free): restart it once and redo only the clips
+                    # this chunk has not rendered yet
+                    now = nver()
+                    left = [i for i in c if now[i] == before[i]]
+                    if attempt == 2 or not left or self.stopping():
+                        raise
+                    p.log(f"videos: chunk {n} failed ({self.free_ram_gb():.1f} GB RAM free); restarting ComfyUI "
+                          f"and retrying {', '.join(left)}")
+                    c = left
 
     # -------- QC
     def sample_clip(self, clip, seconds):
@@ -966,25 +1018,67 @@ class Engine:
         pending = [sid for sid in shots if sid not in checked]
         if len(pending) < len(shots):
             p.log(f"QC {kind}: {len(shots) - len(pending)} shots already checked, {len(pending)} to check")
-        for attempt in range(MAX_QC_RETRIES + 1):
-            failed = []
+        index = "shots/frames/index.json" if kind == "frames" else "clips/index.json"
+
+        def nver(sid):
+            return len(p.jload(index, {}).get(sid, {}).get("versions", []))
+
+        # failed shots queued for a re-render when the job was stopped: render them now (unless the new version
+        # was already made before the stop), then check them again. Their fix is already in the prompt.
+        redo = [sid for sid in shots if sid in checked and checked[sid].get("redo") is not None]
+        first = 0
+        if redo:
+            first = 0 if pending else min(MAX_QC_RETRIES, min(checked[sid].get("attempt", 0) for sid in redo) + 1)
+            need = [sid for sid in redo if nver(sid) <= checked[sid]["redo"]]
+            p.log(f"QC {kind}: resuming {len(redo)} failed shots ({len(need)} still to re-render)")
+            if need:
+                off = 10 * (first or 1)
+                if kind == "frames":
+                    self.gen_frames(p, need, off)
+                else:
+                    self.render_clips(p, need, off)
+            pending += redo
+        for attempt in range(first, MAX_QC_RETRIES + 1):
+            failed, errors, streak, gave_up = [], 0, 0, None
             for sid in pending:
-                if self.cancel_flag:
+                if self.stopping():
                     raise Cancelled()
                 try:
                     r = self.qc_one(p, kind, shots[sid])
                 except Exception as e:
                     p.log(f"QC {sid}: error {e}")
+                    errors += 1
+                    streak += 1
+                    if streak >= QC_GIVE_UP:
+                        # the model itself is unavailable (no local model running, no Claude credit, ...): trying
+                        # every remaining shot only repeats the same error
+                        gave_up = str(e)[:200]
+                        break
                     continue
+                streak = 0
                 p.update(lambda st: st["qc"][kind].__setitem__(sid, dict(r, attempt=attempt)))
                 if not r["ok"]:
                     p.log(f"QC {kind} {sid} FAIL: {'; '.join(r['issues'])} | fix: {r['fix']}")
                     failed.append((sid, r))
-            p.log(f"QC {kind} round {attempt + 1}: {len(pending) - len(failed)}/{len(pending)} passed")
+            if gave_up:
+                checked_now = sum(1 for sid in pending if sid in p.load()["qc"][kind])
+                p.log(f"QC {kind}: stopped after {QC_GIVE_UP} errors in a row - the QC model is not available ({gave_up}). "
+                      f"{len(pending) - checked_now} shots stay unchecked and are checked on the next run: start "
+                      "Unsloth Studio (local model) or add Claude API credit, then run this step again")
+                if not failed:
+                    break
+            else:
+                p.log(f"QC {kind} round {attempt + 1}: {len(pending) - len(failed) - errors}/{len(pending)} passed"
+                      + (f", {errors} not checked (QC error; they stay unchecked and are retried next run)" if errors else ""))
             if not failed or attempt == MAX_QC_RETRIES:
                 break
-            # add the suggested fix to the prompt and re-render with a new seed
+            # add the suggested fix to the prompt and re-render with a new seed; "redo" marks the shot so a stop
+            # during the re-render resumes it instead of treating the failed result as final
+            for sid, _ in failed:
+                n = nver(sid)
+                p.update(lambda st: st["qc"][kind][sid].__setitem__("redo", n))
             for sid, r in failed:
+                r["fix"] = positive_fix(r.get("fix") or "")
                 if r["fix"]:
                     key = "frame" if kind == "frames" else "motion"
                     base = shots[sid]["frame"]["prompt"] if kind == "frames" else shots[sid]["video"]["prompt"]
@@ -1229,6 +1323,25 @@ class Engine:
         n = len(p.jload("clips/index.json", {}).get(sid, {}).get("versions", []))
         self.render_clips(p, [sid], 100 + n)
         p.update(lambda st: st["qc"]["clips"].pop(sid, None))
+
+    def task_qc(self, p, kind="clips"):
+        """Check the shots that were never checked (e.g. the QC model was unavailable when the stage ran) on a stage
+        that is already done. Failed shots are re-rendered as usual; when clips changed, the final cut is rebuilt."""
+        if kind not in ("frames", "clips"):
+            raise RuntimeError("kind must be frames or clips")
+        index = "shots/frames/index.json" if kind == "frames" else "clips/index.json"
+        before = {k: v.get("chosen") for k, v in p.jload(index, {}).items()}
+        if kind == "clips":
+            self.need_ram(p, RAM_FRAMES_GB, "clip QC")
+        self.qc_loop(p, kind)
+        changed = [k for k, v in p.jload(index, {}).items() if v.get("chosen") != before.get(k)]
+        if not changed:
+            return
+        p.log(f"QC {kind}: {len(changed)} shots re-made ({', '.join(changed)})")
+        if kind == "frames":
+            p.log("QC frames: these shots have a new first frame; redo their video clips (shot popup) to use it")
+        elif p.load().get("final"):
+            self._rerun_from(p, "assemble")
 
     def task_assemble(self, p):
         self._rerun_from(p, "assemble")
