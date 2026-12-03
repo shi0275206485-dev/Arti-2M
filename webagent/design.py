@@ -189,6 +189,9 @@ def _short(text, r, members_info):
     return _motion(text, members_info)
 
 
+MAX_MODEL_BARS = 4   # longest shot a model-written design may have (the brief asks for 1-2 bars)
+
+
 def validate(rows, beats, members, rng=None, locations=None):
     """Return (fixed_rows, errors). Small problems are fixed, structural ones reported.
     rng = (first_bar, last_bar): the rows must cover exactly these bars (default: the whole song).
@@ -306,7 +309,8 @@ def frame_prompt(r, lights, members_info, vmode="stage"):
     action = _placeholders(r["action"], r["members"])
     one = r["members"][0] if r["members"] else None
     nat = nature(members_info.get(one)) if one else "person"
-    pron = "its" if nat != "person" else "his" if members_info[one].get("noun") == "man" else "her"
+    pron = "its" if nat != "person" else "his" if one and (members_info.get(one) or {}).get("noun") == "man" \
+        else "her"
     k = r["kind"]
     if k == "solo":
         close = r["size"] in ("close-up", "medium close-up")

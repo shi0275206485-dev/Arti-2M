@@ -713,6 +713,11 @@ class Engine:
             t0 = time.time()
             raw = brain.design(text, info, lights, feedback, ctx)
             rows, errors = design.validate(raw, beats, list(info), rng, list(locs) if len(locs) > 1 else None)
+            # the brief asks for 1-2 bar shots; a retry once came back as 15 shots of up to 14 bars (26 s, far
+            # past what LTX renders). Only here, not in validate: the board editor may merge shots on purpose.
+            errors += [f"row {r['first_bar']}-{r['last_bar']}: {r['last_bar'] - r['first_bar'] + 1} bars is too "
+                       f"long, split it into shots of 1-2 bars" for r in rows
+                       if r["last_bar"] - r["first_bar"] + 1 > design.MAX_MODEL_BARS]
             p.log(f"design: {len(raw)} rows in {time.time() - t0:.0f}s")
             if not errors:
                 # soft check (generic / repeated actions, stage props unused): one redesign, then accept
