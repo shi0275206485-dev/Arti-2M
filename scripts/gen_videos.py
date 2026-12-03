@@ -36,10 +36,15 @@ WHO = {"NOVA": "the woman with the silver-white bob and black techwear jacket",
 STYLE = "Cinematic cyberpunk K-pop music video shot, realistic motion, film grain."
 # Web-agent projects: per-project member descriptions (members.json "video_desc") and style (env)
 _mj = Path("shots/members.json")
+NOUN, NATURE = {}, {}   # members.json noun + cast category: animals / creatures / objects have no "woman" wording
 if _mj.exists():
     for _name, _m in json.loads(_mj.read_text(encoding="utf-8")).get("members", {}).items():
         if _m.get("video_desc"):
             WHO[_name] = _m["video_desc"]
+        NOUN[_name] = _m.get("noun") or "woman"
+        _cat = _m.get("category")
+        NATURE[_name] = ("object" if _cat == "object" else "creature" if _cat in ("animal", "creature", "other")
+                         else "person")
 STYLE = os.environ.get("MV_VIDEO_STYLE", STYLE)
 
 
@@ -47,6 +52,7 @@ def video_prompt(s):
     text = s["frame"]["prompt"]
     for i, m in enumerate(s["members"]):
         text = text.replace(f"the woman from image {i + 1}", WHO[m]).replace(f"the man from image {i + 1}", WHO[m])
+        text = text.replace(f"the {NOUN.get(m, 'woman')} from image {i + 1}", WHO[m])
     text = text[0].upper() + text[1:]
     motion = s["video"]["prompt"]
     lip = ""
@@ -54,7 +60,7 @@ def video_prompt(s):
         lip = f" {WHO[s['lipsync']].capitalize()} is singing along to the vocals with clear, accurate mouth movements."
     elif s["members"]:
         lip = " " + " ".join(f"{WHO[m].capitalize()} keeps the mouth closed, silent, not singing or speaking."
-                             for m in s["members"])
+                             for m in s["members"] if NATURE.get(m, "person") != "object").rstrip()
     style = STYLE
     if not s["members"]:   # an empty shot: words like "hair" make the video model add a person
         style = re.sub(r"\s*\b(gentle |flowing |moving )?hair( and| movement)?\b", "", style).replace("  ", " ")

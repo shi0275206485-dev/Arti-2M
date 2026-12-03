@@ -433,8 +433,78 @@ def llm_unload():
 # ---------- cast library (members reused across MVs)
 
 @app.get("/api/cast")
-def cast_list():
-    return cast.list_cast()
+def cast_list(drafts: bool = False):
+    return cast.list_cast(drafts)
+
+
+# ---- making a character on its own (no MV needed): describe -> the model writes the look -> 4 portraits -> pick
+def _draft(cid):
+    try:
+        c = cast.get(cid)
+    except ValueError:
+        raise HTTPException(400, "bad cast id")
+    if not c:
+        raise HTTPException(404, "no such character")
+    return c
+
+
+@app.post("/api/cast/new")
+def cast_new(desc: str = Body(""), category: str = Body("human"), render: str | None = Body(None),
+             name: str = Body("")):
+    if not desc.strip():
+        raise HTTPException(400, "describe the character first")
+    try:
+        c = cast.create_draft(desc[:2000], category, render, name[:40])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    ENGINE.submit(f"cast:{c['id']}", "gen")
+    return c
+
+
+@app.post("/api/cast/{cid}/regen")
+def cast_regen(cid: str, new_look: bool = Body(False), name: str | None = Body(None), look: str | None = Body(None),
+               render: str | None = Body(None), desc: str | None = Body(None)):
+    """Portraits again: with the edited look (look=...), or with a new look written from the description."""
+    c = _draft(cid)
+    if not c.get("status"):
+        raise HTTPException(400, "this character is already finished")
+    if jobs_for(f"cast:{cid}"):
+        raise HTTPException(409, "this character is already being made")
+    cast.edit_draft(cid, name=name, look=look, render=render, desc=desc)
+    cast.Draft(cid).set(status="queued", msg="")
+    ENGINE.submit(f"cast:{cid}", "gen", new_look=new_look)
+    return {"ok": True}
+
+
+@app.post("/api/cast/{cid}/pick")
+def cast_pick(cid: str, k: int = Body(..., embed=True), name: str | None = Body(None)):
+    c = _draft(cid)
+    if jobs_for(f"cast:{cid}"):
+        raise HTTPException(409, "wait until the portraits are ready")
+    if name is not None:
+        cast.edit_draft(cid, name=name)
+    if any(x["name"] == (name or c.get("name")) for x in cast.list_cast()):
+        raise HTTPException(400, "the cast already has a character with this name")
+    try:
+        return cast.pick(cid, k)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/castfiles/{cid}/cand/{k}.png")
+def cast_cand(cid: str, k: int):
+    try:
+        f = cast.cand_path(cid, k)
+    except ValueError:
+        raise HTTPException(400, "bad cast id")
+    if not f.exists():
+        raise HTTPException(404)
+    return FileResponse(f, headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/cast/categories")
+def cast_categories():
+    return list(cast.CATEGORIES)
 
 
 @app.post("/api/cast/save")
@@ -450,7 +520,15 @@ def cast_save(pid: str = Body(...), name: str = Body(...)):
     m.update({k: v for k, v in ((p.jload("shots/members.json") or {}).get("members", {}).get(name) or {}).items()
               if k in cast.FIELDS})   # the edited look in members.json wins
     m["name"] = name
-    return cast.save_from_project(pid, st["title"], m, ref)
+    return cast.save_from_project(pid, st["title"], m, ref, style=(st.get("opts") or {}).get("style"))
+
+
+@app.post("/api/cast/{cid}/category")
+def cast_category(cid: str, category: str = Body(..., embed=True)):
+    try:
+        return cast.set_category(cid, category)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.post("/api/cast/{cid}/delete")
@@ -461,6 +539,8 @@ def cast_delete(cid: str):
         raise HTTPException(400, "bad cast id")
     if not (d / "cast.json").exists():
         raise HTTPException(404, "no such cast member")
+    if jobs_for(f"cast:{cid}"):
+        raise HTTPException(409, "this character is being made; wait or stop the task first")
     return {"ok": True, "trash": to_trash("cast", d, cid)}
 
 

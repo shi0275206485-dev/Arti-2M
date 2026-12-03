@@ -53,15 +53,127 @@ async function refreshList() {
 // ---------- cast library: members (name, look, confirmed portrait) reused across MVs
 let castList = [];
 const castPicked = new Set();
+// categories (ids match cast.CATEGORIES); the filter is remembered per list
+const CAST_CATS = [["human", "人物"], ["cartoon", "卡通"], ["animal", "动物"], ["creature", "奇幻生物"], ["object", "物件拟人"], ["other", "其他"]];
+const castFilter = { lib: "all", pick: "all" };
+try { Object.assign(castFilter, JSON.parse(localStorage.getItem("mv_castfilter") || "{}")); } catch (_) { /* no storage */ }
+const catName = (id) => t((CAST_CATS.find((c) => c[0] === id) || [, "其他"])[1]);
+function castChips(where) {   // "全部 (n)" + every category that has members, as filter chips
+  const n = (id) => castList.filter((c) => c.category === id).length;
+  const cats = CAST_CATS.filter(([id]) => n(id));
+  if (castFilter[where] !== "all" && !cats.some(([id]) => id === castFilter[where])) castFilter[where] = "all";
+  return `<div class="chips castcats" data-where="${where}">` +
+    [["all", "全部", castList.length], ...cats.map(([id, label]) => [id, label, n(id)])]
+      .map(([id, label, k]) => `<button type="button" class="chip ${castFilter[where] === id ? "on" : ""}" data-cat="${id}">${esc(t(label))} ${k}</button>`).join("") + `</div>`;
+}
+function bindChips(box, where, redraw) {
+  box.querySelectorAll(".castcats [data-cat]").forEach((b) => b.onclick = () => {
+    castFilter[where] = b.dataset.cat;
+    try { localStorage.setItem("mv_castfilter", JSON.stringify(castFilter)); } catch (_) { /* no storage */ }
+    redraw();
+  });
+}
 const castImg = (c) => `/castfiles/${encodeURIComponent(c.id)}/ref.png?t=${c.t}`;
 
+// characters made on the cast page (not yet confirmed): status queued / running / pick / error
+let castDrafts = [], draftKey = "", castTimer = null;
+const draftSel = {};
+const CH_RENDERS = [["photo", "写实"], ["anime", "动漫"], ["3d", "3D 卡通"]];
+const CH_DEFAULT_RENDER = { cartoon: "anime" };
+
 async function refreshCast() {
-  castList = await api("/api/cast");
+  const all = await api("/api/cast?drafts=1");
+  castList = all.filter((c) => !c.status);
+  castDrafts = all.filter((c) => c.status);
+  renderDrafts();
+  clearTimeout(castTimer);
+  if (castDrafts.some((c) => c.status === "queued" || c.status === "running"))
+    castTimer = setTimeout(() => { if (page === "cast") refreshCast().catch(() => {}); }, 4000);
   for (const id of [...castPicked]) if (!castList.some((c) => c.id === id)) castPicked.delete(id);
-  $("#castlist").innerHTML = castList.map((c) => `<div class="ccard">
+  renderCastLib();
+  renderCastPick();
+}
+
+function initCharForm() {
+  const cat = $("#chcat"); if (!cat || cat.options.length) return;
+  cat.innerHTML = CAST_CATS.map(([id, label]) => `<option value="${id}">${esc(t(label))}</option>`).join("");
+  $("#chrender").innerHTML = CH_RENDERS.map(([id, label]) => `<option value="${id}">${esc(t(label))}</option>`).join("");
+  cat.onchange = () => { $("#chrender").value = CH_DEFAULT_RENDER[cat.value] || "photo"; };
+  $("#chgo").onclick = async () => {
+    const desc = $("#chdesc").value.trim();
+    if (!desc) return alert(t("先写一下角色的样子"));
+    try {
+      await api("/api/cast/new", { desc, category: cat.value, render: $("#chrender").value, name: $("#chname").value.trim() });
+      $("#chdesc").value = ""; $("#chname").value = "";
+    } catch (e) { alert(e.message); }
+    refreshCast();
+  };
+}
+
+function renderDrafts() {
+  initCharForm();
+  const box = $("#chdrafts"); if (!box) return;
+  // redraw only when something changed, so polling never wipes what is being typed
+  const key = JSON.stringify(castDrafts.map((c) => [c.id, c.status, c.msg, c.t, c.look, c.name, c.cands]));
+  if (key === draftKey) return;
+  draftKey = key;
+  const ST = { queued: "排队中（等显卡）…", running: "生成中…", pick: "点一张图，再存入角色库", error: "出错了" };
+  box.innerHTML = castDrafts.map((c) => {
+    const busy = c.status === "queued" || c.status === "running";
+    const sel = draftSel[c.id];
+    return `<div class="panel chdraft" data-cid="${esc(c.id)}">
+      <div class="row chhead"><b>${esc(c.name || t("新角色"))}</b>
+        <span class="muted small">${esc(catName(c.category))} · ${esc(t((CH_RENDERS.find((r) => r[0] === c.render) || [, ""])[1]))} · ${esc(t(ST[c.status] || c.status))}</span>
+        <span class="grow"></span>${busy ? "" : `<button class="small" data-chdel="${esc(c.id)}">${t("删除")}</button>`}</div>
+      ${c.status === "error" ? `<div class="issues">${esc(c.msg === "cancelled" ? t("已停止。") : c.msg)}</div>` : ""}
+      <div class="muted small">${esc(c.desc)}</div>
+      ${c.cands?.length ? `<div class="chcands">${c.cands.map((k) => `<img src="/castfiles/${encodeURIComponent(c.id)}/cand/${k}.png?t=${c.t}" data-k="${k}" class="${sel === k ? "on" : ""} ${busy ? "dim" : ""}" alt="">`).join("")}</div>` : ""}
+      ${c.look && !busy ? `<div class="kv">
+        <div>${t("名字")}</div><input class="chn" maxlength="40" value="${esc(c.name)}">
+        <div>${t("外形")}</div><textarea class="chl" rows="3">${esc(c.look)}</textarea>
+        <div>${t("画风")}</div><select class="chr">${CH_RENDERS.map(([id, label]) => `<option value="${id}" ${c.render === id ? "selected" : ""}>${esc(t(label))}</option>`).join("")}</select></div>
+      <div class="actions">
+        <button class="primary" data-chpick ${sel === undefined ? "disabled" : ""}>${t("存入角色库")}</button>
+        <button data-chregen>${t("按这个外形重新出图")}</button>
+        <button data-chnew>${t("按描述重新设计外形")}</button></div>` : ""}
+    </div>`;
+  }).join("");
+  box.querySelectorAll(".chdraft").forEach((el) => {
+    const cid = el.dataset.cid;
+    el.querySelectorAll(".chcands img:not(.dim)").forEach((img) => img.onclick = () => {
+      draftSel[cid] = +img.dataset.k; draftKey = ""; renderDrafts();
+    });
+    const val = (sel) => el.querySelector(sel)?.value;
+    const regen = async (new_look) => {
+      try { await api(`/api/cast/${encodeURIComponent(cid)}/regen`, { new_look, name: val(".chn"), look: new_look ? null : val(".chl"), render: val(".chr") }); }
+      catch (e) { alert(e.message); }
+      delete draftSel[cid]; refreshCast();
+    };
+    el.querySelector("[data-chregen]")?.addEventListener("click", () => regen(false));
+    el.querySelector("[data-chnew]")?.addEventListener("click", () => regen(true));
+    el.querySelector("[data-chpick]")?.addEventListener("click", async () => {
+      try { await api(`/api/cast/${encodeURIComponent(cid)}/pick`, { k: draftSel[cid], name: val(".chn") }); }
+      catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
+      delete draftSel[cid]; refreshCast();
+    });
+    el.querySelector("[data-chdel]")?.addEventListener("click", async () => {
+      if (!confirm(t("删除这个未完成的角色？文件夹会移到 trash/cast/。"))) return;
+      try { await api(`/api/cast/${encodeURIComponent(cid)}/delete`, {}); } catch (e) { alert(e.message); }
+      refreshCast();
+    });
+  });
+}
+
+function renderCastLib() {
+  const shown = castList.filter((c) => castFilter.lib === "all" || c.category === castFilter.lib);
+  $("#castcats").innerHTML = castList.length ? castChips("lib") : "";
+  bindChips($("#castcats"), "lib", renderCastLib);
+  $("#castlist").innerHTML = shown.map((c) => `<div class="ccard">
       <div class="cover" style="background-image:url('${castImg(c)}')">
         <button class="del" data-castdel="${esc(c.id)}" data-title="${esc(c.name)}" title="${esc(t("删除"))}" aria-label="Delete">🗑</button></div>
-      <div class="st">${esc(c.name)}</div>
+      <div class="st">${esc(c.name)}
+        <select class="catsel" data-castcat="${esc(c.id)}" aria-label="${esc(t("类型"))}">${CAST_CATS.map(([id, label]) =>
+          `<option value="${id}" ${c.category === id ? "selected" : ""}>${esc(t(label))}</option>`).join("")}</select></div>
       <div class="look">${esc(c.look)}</div>
       <div class="sub muted small">${c.from?.title ? esc(t("来自：{0}", c.from.title)) : ""}${c.used_in?.length ? " · " + esc(t("用于 {0} 个 MV", c.used_in.length)) : ""}</div></div>`).join("")
     || `<p class="muted">${t("角色库是空的：在 MV 的「成员参考图」步骤点「存入角色库」。")}</p>`;
@@ -71,13 +183,21 @@ async function refreshCast() {
     catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } alert(t("没有删除：{0}", m)); }
     refreshCast();
   });
-  renderCastPick();
+  $("#castlist").querySelectorAll("[data-castcat]").forEach((s) => s.onchange = async () => {
+    try { await api(`/api/cast/${encodeURIComponent(s.dataset.castcat)}/category`, { category: s.value }); }
+    catch (e) { alert(e.message); }
+    refreshCast();
+  });
 }
 
 function renderCastPick() {
   const box = $("#ncast"); if (!box) return;
-  box.innerHTML = castList.map((c) => `<button type="button" class="pick ${castPicked.has(c.id) ? "on" : ""}" data-pick="${esc(c.id)}" title="${esc(c.look)}">
-    <img src="${castImg(c)}" alt=""><span>${esc(c.name)}</span></button>`).join("");
+  // the picked ones stay visible whatever the filter is, so a choice is never hidden
+  const shown = castList.filter((c) => castFilter.pick === "all" || c.category === castFilter.pick || castPicked.has(c.id));
+  box.innerHTML = (castList.length > 1 ? castChips("pick") : "") + `<div class="castpicks">` +
+    shown.map((c) => `<button type="button" class="pick ${castPicked.has(c.id) ? "on" : ""}" data-pick="${esc(c.id)}" title="${esc(c.look)}">
+    <img src="${castImg(c)}" alt=""><span>${esc(c.name)}</span><small class="muted">${esc(catName(c.category))}</small></button>`).join("") + `</div>`;
+  bindChips(box, "pick", renderCastPick);
   $("#ncasthint").textContent = castList.length ? t("不选 = 由 Claude 设计新成员；最多选 2 个") : t("角色库是空的：在 MV 的「成员参考图」步骤点「存入角色库」。");
   box.querySelectorAll("[data-pick]").forEach((b) => b.onclick = () => {
     const id = b.dataset.pick;

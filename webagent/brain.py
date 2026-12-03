@@ -173,8 +173,12 @@ def concept(brief, song=None, cast=None, vmode="stage", style=None):
         text += ("\n\nThe members are FIXED: they come from the user's cast library and already have reference "
                  "portraits. Use exactly these members (same names, noun, look, signature_color, video_desc, in "
                  "this order) and no others; design the stage, lights and styles to suit them.\n"
-                 + json.dumps([{k: m[k] for k in ("name", "noun", "look", "signature_color", "video_desc")}
-                               for m in cast], ensure_ascii=False))
+                 + json.dumps([{k: m.get(k, "") for k in ("name", "category", "noun", "look", "signature_color",
+                                                          "video_desc")} for m in cast], ensure_ascii=False))
+        if any(m.get("category") not in (None, "", "human") for m in cast):
+            text += ("\ncategory tells what kind of character each member is (human / cartoon / animal / creature / "
+                     "object): keep that nature in every frame (an animal stays an animal, a cartoon stays drawn in "
+                     "that cartoon look) and give it poses and actions that suit it.")
     if song:
         text += ("\n\nThe song ALREADY EXISTS and must not change. Copy its title, style and lyrics into your answer "
                  "exactly as given and design the members, looks, stage and lights to fit it. Choose the number and "
@@ -506,8 +510,19 @@ def _design_brief(members, lights, ctx):
 
 
 def _design_brief_base(members, lights, ctx):
+    nonhuman = ""
     if isinstance(members, dict):
-        mem = "\n".join(f"- {n} ({m.get('noun', 'person')}): {m.get('look', '')}" for n, m in members.items())
+        mem = "\n".join(f"- {n} ({m.get('noun', 'person')}"
+                        + (f", {m['category']}" if m.get("category") not in (None, "", "human") else "")
+                        + f"): {m.get('look', '')}" for n, m in members.items())
+        nh = [n for n, m in members.items() if m.get("category") in ("animal", "creature", "object", "other")]
+        if nh:
+            nonhuman = (f"\n\nNON-HUMAN MEMBERS ({', '.join(nh)}): they stay what they are in every row. Give them "
+                        "actions that suit their body (an animal sits, hops, tilts its head, swishes its tail, "
+                        "perks its ears; a creature or robot uses its own features; an object bounces, spins, "
+                        "tilts, glows) - never hand gestures, holding things or human poses. Animals and creatures "
+                        "may lip-sync like an animated-film character; members that are objects never lip-sync "
+                        "(lipsync null) and get no gaze. end_state describes their position/pose the same way.")
     else:
         mem = ", ".join(members)
     lt = "\n".join(f"- {k}: {v}" for k, v in lights.items()) if isinstance(lights, dict) else ", ".join(lights)
@@ -517,7 +532,7 @@ def _design_brief_base(members, lights, ctx):
             + (f"\nStage (the set every shot happens on): {ctx['stage_plate']}" if ctx.get("stage_plate") else "")
             + ("\nSUBJECTS (show them in at least two thirds of the rows): " + "; ".join(ctx["subjects"])
                if ctx.get("subjects") else "")
-            + f"\n\nMembers (left to right on stage):\n{mem}\n\nLighting keys:\n{lt}")
+            + f"\n\nMembers (left to right on stage):\n{mem}{nonhuman}\n\nLighting keys:\n{lt}")
 
 
 def _design_call(system, content, ctx=None):
@@ -576,6 +591,41 @@ def design(bars_text, members, lights, feedback=None, context=None):
 PICK_SCHEMA = _obj({"best": {"type": "integer"}, "reason": S})
 
 
+CHAR_KINDS = {
+    "human": "a human person (realistic)",
+    "cartoon": "a cartoon / anime character (a drawn person or character)",
+    "animal": "an animal character",
+    "creature": "a fantasy creature, robot or other non-human being",
+    "object": "an object brought to life (an anthropomorphic thing)",
+    "other": "any kind of character",
+}
+
+
+def character(desc, category, render, name=""):
+    """Design one reusable character for the cast library from the user's description."""
+    human = category in ("human", "cartoon")
+    schema = _obj({"name": S, "noun": ({"type": "string", "enum": ["woman", "man"]} if human else S),
+                   "look": S, "signature_color": S, "video_desc": S})
+    system = """You design reusable characters for an AI music-video pipeline (Qwen Image for stills, LTX-2.3 video).
+The character's reference portrait is generated from `look`, and every later frame is edited from that portrait,
+so the look must be very distinctive and stable.
+- name: a short stage name (one word, Latin letters); keep the user's name if they gave one. No real artists' names.
+- noun: what the character is in one plain English word (woman / man for people; otherwise e.g. cat, fox, robot,
+  dragon, teapot).
+- look: one dense English sentence for the portrait: species/age, face, eyes, hair/fur/surface, colours, outfit or
+  accessories, one or two signature details. Only what can be seen; no background, no pose, no text or logos.
+- signature_color: one or two colour words.
+- video_desc: a short identifying phrase starting with "the", e.g. "the small orange fox with a blue scarf".
+Write the user's idea faithfully; fill in what they left open so the character is memorable."""
+    text = (f"Kind of character: {CHAR_KINDS.get(category, CHAR_KINDS['other'])}.\nRendering style of the "
+            f"portrait: {render}.\n" + (f"Name: {name}\n" if name else "") + f"Description from the user:\n{desc}")
+    r = _call(system, [{"type": "text", "text": text}], schema, effort="low", max_tokens=4000, task="concept")
+    if name:
+        r["name"] = name
+    r["name"] = re.sub(r"[^\w-]", "", r["name"].replace(" ", ""))[:24] or "Char"
+    return r
+
+
 def pick_reference(look, paths):
     content = []
     for i, p in enumerate(paths):
@@ -597,6 +647,8 @@ QC_RULES = """Fail (ok=false) only for clear defects a viewer would notice:
   or an extra unexplained person appears (crowd in the audience is fine)
 - members not standing ON the stage when the shot is supposed to be on stage
 - visible text/letters, faces or people shown on screens/LED walls, microphones
+- non-human members (animals, creatures, objects): judge them by shape, colours, markings and accessories
+  instead of face/hair/outfit; fail if one turns into a person or grows human hands
 - (video) the camera drifts so far that the shot loses its subject, a member walks out of frame, the image
   blows out to white/black for most of the shot, sudden morphing
 Minor stylistic imperfections are fine. fix: a short phrase to ADD to the prompt that would avoid the defect

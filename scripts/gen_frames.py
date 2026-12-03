@@ -38,6 +38,25 @@ STYLE = os.environ.get("MV_FRAME_STYLE", STYLE)
 if os.environ.get("MV_KEEP_NEUTRAL"):
     KEEP = {1: "Keep the face, hairstyle and outfit of the person in image 1 exactly the same.",
             2: "Keep both people's faces, hairstyles and outfits exactly the same as in images 1 and 2."}
+# members.json "category" (cast library): animals / creatures / objects keep their body, not a face and hairstyle
+MEMBERS = {}
+if Path("shots/members.json").exists():
+    MEMBERS = json.loads(Path("shots/members.json").read_text(encoding="utf-8")).get("members", {})
+
+
+def keep_text(names):
+    nh = [MEMBERS.get(n, {}).get("category") in ("animal", "creature", "object", "other") for n in names]
+    if not any(nh):
+        return KEEP.get(len(names), "")
+    out = []
+    for i, (n, other) in enumerate(zip(names, nh), 1):
+        if other:
+            noun = MEMBERS[n].get("noun") or "character"
+            out.append(f"Keep the {noun} in image {i} exactly the same: same species and body shape, proportions, "
+                       f"colours, markings and accessories.")
+        else:
+            out.append(f"Keep the face, hairstyle and outfit of the person in image {i} exactly the same.")
+    return " ".join(out)
 
 
 def make_plates(args, bases, client):
@@ -103,7 +122,7 @@ def main():
             break
         f = s["frame"]
         base, b = bases[f["mode"]]
-        prompt = f"{f['prompt']}. {KEEP.get(len(s['members']), '')} {STYLE}.".replace("..", ".")
+        prompt = f"{f['prompt']}. {keep_text(s['members'])} {STYLE}.".replace("..", ".")
         seed = 1000 + int(s["id"][1:]) + args.seed_offset
         values = {"prompt": prompt, "seed": seed, "width": args.width, "height": args.height,
                   "output": f"ai-mv/frame_{s['id']}"}

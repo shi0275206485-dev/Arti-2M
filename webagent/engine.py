@@ -194,7 +194,7 @@ class Engine:
 
     def _stop_file(self, on):
         cur = self.current
-        if not cur or cur[0].startswith("song:"):
+        if not cur or cur[0].startswith(("song:", "cast:")):
             return
         f = PROJECTS / cur[0] / STOP_FILE
         if on:
@@ -224,6 +224,9 @@ class Engine:
                 llm_local.LOG = studio.Song(pid[5:]).log
                 self._song_job(pid[5:], task, kw)
                 continue
+            if pid.startswith("cast:"):
+                self._cast_job(pid[5:], task, kw)
+                continue
             p = Project(pid)
             llm_local.LOG = p.log   # local-LLM load/unload messages go to this job's log
             try:
@@ -247,6 +250,56 @@ class Engine:
                 self._stop_file(False)
                 self.current = None
                 self.proc = None
+
+    def _cast_job(self, cid, task, kw):
+        try:
+            d = cast.Draft(cid)
+            if not d.load():
+                return   # deleted while queued
+        except ValueError:
+            return
+        llm_local.LOG = d.log
+        try:
+            getattr(self, "cast_" + task)(d, **kw)
+        except Cancelled:
+            d.log(f"{task}: cancelled")
+            d.set(status="error", msg="cancelled")
+        except Exception as e:
+            d.log(f"{task}: ERROR {e}\n{traceback.format_exc()}")
+            d.set(status="error", msg=str(e)[:500])
+        finally:
+            self.current = None
+            self.proc = None
+
+    def cast_gen(self, d, new_look=False):
+        """A character on its own: the model writes the look (unless the user wrote it), then 4 portraits."""
+        c = d.set(status="running", msg="")
+        if new_look or not c.get("look"):
+            try:
+                r = brain.character(c["desc"], c["category"], c["render"], c.get("name", ""))
+                c = d.set(**{k: r[k] for k in ("name", "noun", "look", "signature_color", "video_desc")})
+                d.log(f"character: {c['name']} - {c['look']}")
+            except Exception as e:   # no model available: the user's own words are the look
+                if not c["desc"]:
+                    raise
+                d.log(f"character: LLM unavailable ({str(e)[:150]}); using your description as the look")
+                c = d.set(look=c["desc"], name=c.get("name") or "Char", signature_color=c.get("signature_color") or "soft",
+                          video_desc=c.get("video_desc") or f"the {c['category']} character")
+        (d.dir / "members.json").write_text(json.dumps({
+            "members": {"char": {"look": c["look"], "signature_color": c.get("signature_color") or "neutral"}},
+            "reference_sheet_prompt": cast.sheet_prompt(c["category"], c["render"])}, indent=1, ensure_ascii=False),
+            encoding="utf-8")
+        was_running = subprocess.run([PY, SCRIPTS / "comfy_server.py", "status"], capture_output=True,
+                                     text=True).stdout.startswith("running")
+        self.ensure_comfy(d)
+        try:
+            self.sh(d, [SCRIPTS / "gen_refs.py", "--members", "members.json", "--n", "4", "--only", "char",
+                        "--workflow", ROOT / "workflows/qwen21_t2i_api.json", "--seed-base", 10 + 7 * c["gens"]])
+        finally:
+            if not was_running and not any(not j[0].startswith(("song:", "cast:")) for j in self.queued()):
+                self.comfy(d, "stop")   # give the GPU/RAM back unless an MV job is waiting for ComfyUI
+        d.set(status="pick", gens=c["gens"] + 1)
+        d.log("portraits ready: pick one")
 
     def _song_job(self, sid, task, kw):
         s = studio.Song(sid)
@@ -385,7 +438,8 @@ class Engine:
             env["MV_FRAME_STYLE"] = c["frame_style"]
         if c.get("video_style"):
             env["MV_VIDEO_STYLE"] = c["video_style"]
-        if any(m.get("noun") == "man" for m in c.get("members", [])):
+        if any(m.get("noun") == "man" or m.get("category") not in (None, "", "human", "cartoon")
+               for m in c.get("members", [])):
             env["MV_KEEP_NEUTRAL"] = "1"
         return env
 
@@ -419,6 +473,7 @@ class Engine:
         c = p.load()["concept"]
         (p.dir / "lyrics.txt").write_text(c["lyrics"], encoding="utf-8")
         members = {m["name"]: {"look": m["look"], "signature_color": m["signature_color"], "noun": m["noun"],
+                               "category": m.get("category") or "human",
                                "video_desc": m["video_desc"], "reference_image": f"shots/refs/{m['name']}.png",
                                **({"cast_id": m["cast_id"]} if m.get("cast_id") else {})}
                    for m in c["members"]}

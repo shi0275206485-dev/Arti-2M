@@ -105,7 +105,20 @@
   <!-- cast library: members reused across MVs -->
   <section id="pg-cast" class="page hidden">
     <header class="pagehead"><h1 data-i18n>角色库</h1></header>
-    <p class="muted" data-i18n>在 MV 的「成员参考图」步骤把选好的成员存进来，以后新建 MV 时选上，就是同一张脸、同一身造型。</p>
+    <p class="muted" data-i18n>在这里直接新建角色，或在 MV 的「成员参考图」步骤把选好的成员存进来。以后新建 MV 时选上，就是同一张脸、同一身造型。</p>
+    <div class="panel newchar">
+      <h2 data-i18n>新建角色</h2>
+      <div class="kv">
+        <div data-i18n>类型</div><select id="chcat"></select>
+        <div data-i18n>画风</div><select id="chrender"></select>
+        <div data-i18n>名字</div><input id="chname" maxlength="40" data-i18n-ph placeholder="可选，不填由模型取名">
+        <div data-i18n>描述</div><textarea id="chdesc" rows="3" data-i18n-ph placeholder="例如：一只戴蓝色围巾的小橘狐，大眼睛，尾巴尖是白色的"></textarea>
+      </div>
+      <div class="actions"><button id="chgo" class="primary" data-i18n>生成参考图</button>
+        <span class="muted small" data-i18n>模型写外形，再出 4 张候选图（用显卡，约 2 分钟），你挑一张存进角色库</span></div>
+    </div>
+    <div id="chdrafts"></div>
+    <div id="castcats"></div>
     <div id="castlist" class="songgrid"></div>
   </section>
 
