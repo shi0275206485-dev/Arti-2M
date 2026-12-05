@@ -301,12 +301,12 @@ STAGE_DUO = "both standing on the raised stage, the stage floor under their feet
 
 def frame_prompt(r, lights, members_info, vmode="stage"):
     names = list(members_info)
-    story = vmode == "story"
+    story = vmode in ("story", "visualizer")   # no stage: drop the stage wording (e.g. "from the stage edge")
     light = lights.get(r["light"], r["light"])
     action = _placeholders(r["action"], r["members"])
     one = r["members"][0] if r["members"] else None
     nat = nature(members_info.get(one)) if one else "person"
-    pron = "its" if nat != "person" else "his" if members_info[one].get("noun") == "man" else "her"
+    pron = "its" if nat != "person" else "his" if (members_info.get(one) or {}).get("noun") == "man" else "her"
     k = r["kind"]
     if k == "solo":
         close = r["size"] in ("close-up", "medium close-up")
