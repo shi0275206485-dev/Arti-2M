@@ -12,6 +12,7 @@ __pycache__/
 *.pyc
 logs/
 .comfy_server.json
+.comfy_model_paths.yaml
 .claude/settings.local.json
 
 # --- generated media and per-run outputs (large; regenerate with the pipeline) ---

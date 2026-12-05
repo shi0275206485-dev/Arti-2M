@@ -16,6 +16,8 @@ Without that file every script behaves exactly as before (the built-in Qwen 2.1 
 """
 import json
 import math
+import os
+import sys
 from pathlib import Path
 
 BINDINGS_FILE = "workflows/bindings.json"
@@ -79,7 +81,51 @@ def load_role(role, root="."):
         b = json.loads(f.read_text(encoding="utf-8")).get(role)
     b = b or DEFAULTS[role]
     wf = json.loads((root / b["file"]).read_text(encoding="utf-8"))
+    if sys.platform == "darwin" and not os.environ.get("MV_NO_GGUF"):
+        apple_gguf(wf)
     return wf, b
+
+
+# Apple Silicon has no fp8 / fp4 kernels: ComfyUI would upcast the 22B LTX fp8 checkpoint to 16-bit (~44 GB) and
+# the fp4 Gemma encoder too. On macOS the LTX loaders are swapped for unsloth's GGUF files (ComfyUI-GGUF +
+# ComfyUI-KJNodes); everything else (sampling, distilled LoRA, upscaler, node ids) stays as it is.
+MAC_LTX = {"unet": "ltx-2.3-22b-dev-Q4_K_M.gguf",
+           "video_vae": "ltx-2.3-22b-dev_video_vae.safetensors",
+           "audio_vae": "ltx-2.3-22b-dev_audio_vae.safetensors",
+           "gemma": "gemma-3-12b-it-qat-UD-Q4_K_XL.gguf",
+           "connectors": "ltx-2.3-22b-dev_embeddings_connectors.safetensors"}
+
+
+def _ltx_fp(name):
+    return isinstance(name, str) and name.startswith("ltx-2.3") and ("fp8" in name or "fp4" in name)
+
+
+def apple_gguf(wf):
+    """Rewrite an LTX-2.3 fp8/fp4 API workflow in place to the GGUF loaders. Returns the swapped node ids."""
+    def kj_vae(name):
+        return {"class_type": "VAELoaderKJ", "inputs": {"vae_name": name, "device": "main_device",
+                                                        "weight_dtype": "bf16"}}
+    swapped, remap = [], {}
+    for nid, n in list(wf.items()):
+        ct, ins = n.get("class_type"), n.get("inputs", {})
+        if ct == "CheckpointLoaderSimple" and _ltx_fp(ins.get("ckpt_name")):
+            wf[nid] = {"class_type": "UnetLoaderGGUF", "inputs": {"unet_name": MAC_LTX["unet"]}}
+            vae_id = f"{nid}.vae"
+            wf[vae_id] = kj_vae(MAC_LTX["video_vae"])
+            remap[(nid, 2)] = [vae_id, 0]          # the checkpoint's VAE output
+        elif ct == "LTXVAudioVAELoader" and _ltx_fp(ins.get("ckpt_name")):
+            wf[nid] = kj_vae(MAC_LTX["audio_vae"])
+        elif ct == "LTXAVTextEncoderLoader" and (_ltx_fp(ins.get("ckpt_name")) or "fp4" in str(ins.get("text_encoder"))):
+            wf[nid] = {"class_type": "DualCLIPLoaderGGUF", "inputs": {
+                "clip_name1": MAC_LTX["gemma"], "clip_name2": MAC_LTX["connectors"], "type": "ltxv"}}
+        else:
+            continue
+        swapped.append(nid)
+    for n in wf.values():
+        for k, v in n.get("inputs", {}).items():
+            if isinstance(v, list) and len(v) == 2 and (v[0], v[1]) in remap:
+                n["inputs"][k] = list(remap[(v[0], v[1])])
+    return swapped
 
 
 def validate(wf, b, role):

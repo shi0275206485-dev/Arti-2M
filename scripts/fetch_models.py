@@ -17,9 +17,7 @@ from pathlib import Path
 
 import requests
 
-TEMPLATES = Path(r"D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI\.venv\Lib\site-packages"
-                 r"\comfyui_workflow_templates_json\templates")
-MODELS = Path(r"E:\models")
+from comfy_server import MODELS, TEMPLATES   # per-platform install and models folder
 
 
 def template_models(name):

@@ -10,6 +10,7 @@ import os
 import queue
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -19,6 +20,7 @@ import traceback
 from pathlib import Path
 
 import psutil
+import requests
 
 from . import brain, cast, design, llm_local, studio
 
@@ -38,8 +40,9 @@ QC_GIVE_UP = 3            # consecutive QC errors after which the round stops (t
 # Free RAM (GB) wanted before a ComfyUI session starts (machine has 32GB; LTX leaves ~4GB free while rendering,
 # MiniMax H3 needs ~20GB: a library entry may set "min_free_ram_gb"). Below this the job pauses (needs user)
 # instead of running into Claude Code / Windows killing processes when memory runs out.
+MAC = sys.platform == "darwin"
 RAM_FRAMES_GB = 10
-RAM_VIDEOS_GB = 16
+RAM_VIDEOS_GB = 12 if MAC else 16   # macOS counts less as "available"; LTX GGUF bottoms out ~4 GB from 14.5
 RAM_LOW_GB = 2.5     # logged once per run when free RAM falls below this while a script runs
 # Creation options (project st["opts"]): video mode, style preset, aspect ratio, part of the song.
 VMODES = ("stage", "story", "visualizer", "lyric")   # lyric = stage visuals + karaoke captions on
@@ -63,6 +66,9 @@ def mv_styles():
 
 
 CHUNK_BUDGET = 400   # seconds of estimated LTX time per ComfyUI session (it leaks RAM per clip)
+# Apple Silicon (LTX-2.3 GGUF on MPS) is ~8x slower per clip than the RTX 5080: scale the per-shot estimate
+# and the chunk budget alike so a chunk still holds ~4-5 clips instead of one ComfyUI restart per clip
+EST_SCALE = 8 if MAC else 1
 
 
 STOP_FILE = ".stop_after_shot"   # gen_frames / gen_videos finish the shot they are on, then exit (soft stop)
@@ -210,7 +216,13 @@ class Engine:
             return
         self.cancel_flag = True
         if self.proc and self.proc.poll() is None:
-            subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.proc.pid)], capture_output=True)
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.proc.pid)], capture_output=True)
+            else:   # the script runs in its own session (see sh): kill it and anything it started
+                with contextlib.suppress(ProcessLookupError, PermissionError):
+                    os.killpg(self.proc.pid, signal.SIGTERM)
+            with contextlib.suppress(requests.RequestException):   # drop the clip ComfyUI is rendering for it
+                requests.post("http://127.0.0.1:8188/interrupt", timeout=3)
 
     # -------- loop
     def _loop(self):
@@ -385,7 +397,8 @@ class Engine:
         p.log("$ " + Path(str(args[0])).name + " " + " ".join(str(a) for a in args[1:]))
         e = dict(os.environ, PYTHONIOENCODING="utf-8", MV_STOP_FILE=str(p.dir / STOP_FILE), **(env or {}))
         self.proc = subprocess.Popen(cmd, cwd=p.dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     env=e, text=True, encoding="utf-8", errors="replace")
+                                     env=e, text=True, encoding="utf-8", errors="replace",
+                                     start_new_session=os.name != "nt")
         for line in self.proc.stdout:
             line = line.rstrip()
             if capture is not None:
@@ -1021,20 +1034,21 @@ class Engine:
         different workflows (e.g. MiniMax H3 + LTX) each model is loaded once per chunk instead of per shot."""
         if str(SCRIPTS) not in sys.path:
             sys.path.insert(0, str(SCRIPTS))
+        import mlx_video
         import wf_bindings as wb
         sh = {s["id"]: s for s in self.shots(p)}
         chunks, ram = [], {}
         for role in ("i2v", "lipsync"):
             bf = p.dir / wb.BINDINGS_FILE
             b = (json.loads(bf.read_text(encoding="utf-8")).get(role) if bf.exists() else None) or wb.DEFAULTS[role]
-            budget = b.get("chunk_budget", CHUNK_BUDGET)
+            budget = b.get("chunk_budget", CHUNK_BUDGET * EST_SCALE)
             ram[role] = b.get("min_free_ram_gb", RAM_VIDEOS_GB)
             chunk, tot = [], 0
             for i in ids:
                 if sh[i]["video"]["mode"] != role:
                     continue
                 g = sh[i]["gen_seconds"]
-                e = b.get("est_seconds") or (75 if g < 3 else (95 if g < 4.5 else 115))
+                e = b.get("est_seconds") or (75 if g < 3 else (95 if g < 4.5 else 115)) * EST_SCALE
                 if chunk and tot + e > budget:
                     chunks.append(chunk)
                     chunk, tot = [], 0
@@ -1046,16 +1060,20 @@ class Engine:
             idx = p.jload("clips/index.json", {})
             return {i: len(idx.get(i, {}).get("versions", [])) for i in ids}
 
+        backend = mlx_video.backend(p.dir)
+        p.log(f"videos: backend {'MLX (' + mlx_video.MODEL.name + ')' if backend == 'mlx' else 'ComfyUI'}")
         for n, c in enumerate(chunks, 1):
             p.log(f"videos: chunk {n}/{len(chunks)} ({len(c)} clips, {self.free_ram_gb():.1f} GB RAM free)")
             before = nver()
             for attempt in (1, 2):
-                self.comfy(p, "stop")
+                self.comfy(p, "stop")   # MLX renders in its own process: ComfyUI only holds RAM then
                 self.need_ram(p, ram[sh[c[0]]["video"]["mode"]], f"video chunk {n}/{len(chunks)}")
-                self.comfy(p, "start")
+                if backend == "comfy":
+                    self.comfy(p, "start")
                 try:
                     with self.ram_watch(p, f"video chunk {n}/{len(chunks)}"):
-                        self.sh(p, [SCRIPTS / "gen_videos.py", "--only", ",".join(c), "--seed-offset", offset]
+                        self.sh(p, [SCRIPTS / "gen_videos.py", "--only", ",".join(c), "--seed-offset", offset,
+                                    "--backend", backend]
                                 + self.size_args(p, "video"), env=self.style_env(p))
                     break
                 except RuntimeError:

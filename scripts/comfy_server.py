@@ -5,9 +5,13 @@ Usage:
     python scripts/comfy_server.py status
     python scripts/comfy_server.py stop          # frees the GPU (e.g. before running YuE2)
 
-Same model paths (E:\\models via the Desktop-generated YAML), input/output folders and
+Windows: same model paths (E:\\models via the Desktop-generated YAML), input/output folders and
 port as the Desktop app, so files and workflows are interchangeable. Refuses to start a
 second server if something already answers on the port (e.g. the Desktop app).
+
+macOS / Linux: a git install of ComfyUI in ~/AI-Music/ComfyUI (its own .venv), models in
+~/AI-Music/models (written to .comfy_model_paths.yaml at start), input/output in
+~/AI-Music/ComfyUI-Shared. Override with COMFY_DIR / COMFY_MODELS / COMFY_SHARED.
 """
 import argparse
 import json
@@ -20,11 +24,25 @@ from pathlib import Path
 
 import requests
 
-INSTALL = Path(r"D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI")
-PYTHON = INSTALL / ".venv" / "Scripts" / "python.exe"
-MODEL_PATHS = Path(os.environ.get("APPDATA", "")) / "Comfy Desktop"   # Windows only: stop/status still work elsewhere / "instance-model-paths" / "inst-1794813914203.yaml"
-SHARED = Path(r"D:\Comfy-Desktop\ComfyUI-Shared")
 ROOT = Path(__file__).resolve().parents[1]
+if os.name == "nt":   # Comfy Desktop install
+    INSTALL = Path(r"D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI")
+    PYTHON = INSTALL / ".venv" / "Scripts" / "python.exe"
+    MODEL_PATHS = Path(os.environ["APPDATA"]) / "Comfy Desktop" / "instance-model-paths" / "inst-1794813914203.yaml"
+    SHARED = Path(r"D:\Comfy-Desktop\ComfyUI-Shared")
+    MODELS = Path(r"E:\models")
+    SITE = INSTALL / ".venv" / "Lib" / "site-packages"
+else:                 # git install with its own venv
+    _base = Path("~/AI-Music").expanduser()
+    INSTALL = Path(os.environ.get("COMFY_DIR") or _base / "ComfyUI").expanduser()
+    PYTHON = INSTALL / ".venv" / "bin" / "python"
+    MODELS = Path(os.environ.get("COMFY_MODELS") or _base / "models").expanduser()
+    SHARED = Path(os.environ.get("COMFY_SHARED") or _base / "ComfyUI-Shared").expanduser()
+    MODEL_PATHS = ROOT / ".comfy_model_paths.yaml"
+    SITE = next(iter(sorted((INSTALL / ".venv" / "lib").glob("python3*/site-packages"))), INSTALL)
+TEMPLATES = SITE / "comfyui_workflow_templates_json" / "templates"
+MODEL_DIRS = ("checkpoints", "diffusion_models", "unet", "text_encoders", "clip", "vae", "loras",
+              "upscale_models", "latent_upscale_models", "model_patches", "controlnet", "clip_vision", "audio_encoders")
 STATE = ROOT / ".comfy_server.json"
 LOG = ROOT / "logs" / "comfy_server.log"
 
@@ -41,7 +59,10 @@ def start(args):
         print(f"ComfyUI already running at {args.host}")
         return
     if not PYTHON.exists():
-        sys.exit(f"ComfyUI Desktop install not found ({INSTALL}); this script only knows the Windows install")
+        sys.exit(f"ComfyUI install not found ({PYTHON})")
+    if os.name != "nt":   # point ComfyUI at the shared models folder (same sub-folder names as ComfyUI's own)
+        MODEL_PATHS.write_text("arti2m:\n  base_path: " + json.dumps(str(MODELS)) + "\n"
+                               + "".join(f"  {d}: {d}\n" for d in MODEL_DIRS), encoding="utf-8")
     port = args.host.split(":")[1]
     cmd = [str(PYTHON), "main.py", "--listen", "127.0.0.1", "--port", port,
            "--extra-model-paths-config", str(MODEL_PATHS),
