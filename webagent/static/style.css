@@ -274,3 +274,7 @@ button.danger:hover:not(:disabled) { background:var(--bad); color:#fff; }
 .vjtable .pal input[type=color] { width:28px; height:24px; padding:0; border:none; background:none; vertical-align:middle; }
 .vjtable .pal button, .vjtable td button { padding:2px 7px; min-width:0; }
 .vjtable input[type=range] { width:90px; vertical-align:middle; }
+.vjtable tr.vjcustom td { white-space:normal; padding-bottom:10px; }
+.vjtable tr.vjcustom .row { display:flex; gap:8px; align-items:center; margin:4px 0; }
+.vjstills { display:flex; gap:6px; flex-wrap:wrap; margin:6px 0; }
+.vjstills img { height:96px; border-radius:6px; border:1px solid #333; }

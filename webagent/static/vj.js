@@ -2,7 +2,10 @@
 // The plan is rows over the bar grid: template, palette, intensity, speed, camera. Saving re-writes shots/vj.json
 // on the server and marks preview / render / final cut as out of date.
 const VJ_TPL_LABEL = { particles: "粒子星云", orbit: "几何轨道", helix: "DNA 螺旋", terrain: "合成波山脉",
-  cubes: "漂浮方块", spectrum: "环形频谱", tunnel: "霓虹隧道", grid: "LED 方块阵列", lasers: "激光秀", warp: "超空间跃迁" };
+  cubes: "漂浮方块", spectrum: "环形频谱", tunnel: "霓虹隧道", grid: "LED 方块阵列", lasers: "激光秀", warp: "超空间跃迁",
+  custom: "自定义场景" };
+const VJ_EL_LABEL = { points: "光点", cubes: "方块", streaks: "光线", rings: "光环", wire: "线框体", beams: "激光",
+  terrain: "山脉", sun: "太阳", bars: "频谱条", image: "图片马赛克" };
 const VJ_CAM_LABEL = { orbit: "环绕", push: "推近", drift: "摇摆" };
 
 let vjEdit = null;   // {pid, plan (working copy), dirty, msg}
@@ -50,7 +53,7 @@ function initVj() {
 function renderVj() {
   const box = $("#vjplan");
   if (!box || !vjEdit) return;
-  const { plan } = vjEdit, tpls = Object.keys(data.vj.templates), cams = data.vj.cameras;
+  const { plan } = vjEdit, tpls = [...Object.keys(data.vj.templates), "custom"], cams = data.vj.cameras;
   const opt = (list, val, lab) => list.map((k) => `<option value="${k}" ${k === val ? "selected" : ""}>${esc(t(lab[k] || k))}</option>`).join("");
   let h = `<p class="muted">${esc(plan.idea || "")}</p>
     <div class="boardbar"><input id="vjchat" placeholder="${esc(t("一句话让模型改方案，例如：副歌更炸，整体换成红橙色"))}" style="flex:1;min-width:260px">
@@ -66,6 +69,7 @@ function renderVj() {
       <td><input type="range" min="0.4" max="2" step="0.1" data-k="speed" value="${r.speed}"> <span>${r.speed}</span></td>
       <td><select data-k="camera">${opt(cams, r.camera, VJ_CAM_LABEL)}</select></td>
       <td>${r.last_bar > r.first_bar ? `<button data-split title="${esc(t("从中间拆成两段"))}">✂</button>` : ""}${i > 0 ? `<button data-merge title="${esc(t("并入上一段"))}">⤒</button>` : ""}</td></tr>`;
+    if (r.template === "custom") h += vjCustomRow(r, i);
   });
   h += `</table></div><div class="actions"><button class="primary" id="vjsave" ${vjEdit.dirty ? "" : "disabled"}>${t("保存方案")}</button>
     ${vjEdit.dirty ? `<button id="vjundo">${t("放弃修改")}</button>` : ""}<span class="muted">${esc(vjEdit.msg)}</span></div>`;
@@ -86,8 +90,25 @@ function renderVj() {
       plan.rows.splice(i + 1, 0, { ...structuredClone(r), first_bar: mid });
       r.last_bar = mid - 1; touch(); renderVj();
     };
+    tr.querySelectorAll("[data-k=template]").forEach((el) => el.addEventListener("change", () => {
+      if (r.template === "custom" && !r.custom_idea) r.custom_idea = "";
+      renderVj();
+    }));
     const mg = tr.querySelector("[data-merge]"); if (mg) mg.onclick = () => {
       const i = +tr.dataset.i; plan.rows[i - 1].last_bar = r.last_bar; plan.rows.splice(i, 1); touch(); renderVj();
+    };
+  });
+  box.querySelectorAll("tr[data-c]").forEach((tr) => {
+    const r = plan.rows[+tr.dataset.c];
+    const idea = tr.querySelector("[data-idea]");
+    idea.oninput = () => { r.custom_idea = idea.value; delete r.scene; delete r.stills; touch(); $("#vjsave").disabled = false; };
+    const go = tr.querySelector("[data-rescene]");
+    if (go) go.onclick = async () => {
+      if (vjEdit.dirty) return alert(t("先保存方案，再重做场景。"));
+      const message = tr.querySelector("[data-scenemsg]").value.trim();
+      try { await api(`/api/projects/${cur}/vj/scene`, { idea: r.custom_idea, message }); }
+      catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
+      go.disabled = true; go.textContent = t("模型正在重做场景…（见下方日志）");
     };
   });
   $("#vjbg").oninput = (e) => { plan.background = e.target.value; touch(); $("#vjsave").disabled = false; };
@@ -105,4 +126,19 @@ function renderVj() {
     catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
     vjEdit = null; $("#vjchat").value = ""; box.insertAdjacentHTML("afterbegin", `<p class="muted">${t("模型正在改方案…（见下方日志）")}</p>`);
   };
+}
+
+// a custom row: the idea in words, what the model built (layers, base picture, test frames), rebuild / change it
+function vjCustomRow(r, i) {
+  const sc = r.scene, img = sc && sc.layers.find((L) => L.image);
+  const layers = sc ? sc.layers.map((L) => t(VJ_EL_LABEL[L.element] || L.element)).join(" + ") : "";
+  return `<tr class="vjcustom" data-c="${i}"><td></td><td colspan="8">
+    <div class="row"><span class="muted">${t("场景想法")}</span>
+      <input data-idea value="${esc(r.custom_idea || "")}" placeholder="${esc(t("例如：深海里发光的水母，随贝斯一张一合"))}" style="flex:1;min-width:300px"></div>
+    ${sc ? `<div class="muted">${esc(sc.desc || "")} <b>[${esc(layers)}]</b></div>
+      <div class="vjstills">${img ? `<img src="${F(img.image)}" title="${esc(t("生成的底图"))}">` : ""}${(r.stills || []).map((f) => `<img src="${F(f)}">`).join("")}</div>
+      <div class="row"><input data-scenemsg placeholder="${esc(t("一句话改这个场景（可空）"))}" style="flex:1;min-width:260px">
+      <button data-rescene>${t("重做场景")}</button></div>`
+    : `<div class="muted">${t("保存方案后由模型搭建场景、生成底图并出测试帧。")}</div>`}
+  </td></tr>`;
 }

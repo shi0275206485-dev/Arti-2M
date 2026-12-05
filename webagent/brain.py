@@ -608,12 +608,19 @@ Rules:
   most intense.
 - palette: 2-4 saturated neon hex colours (#rrggbb) per row. Build ONE colour story for the song (2-3 related
   palettes that come back, e.g. verses cool, choruses hot); avoid white and pastel. background: a very dark hex.
-- Follow the user's visual idea if there is one (colours, mood). idea: one sentence describing the plan."""
+- Follow the user's visual idea if there is one (colours, mood). idea: one sentence describing the plan.
+- template "custom": a scene built for this song from the user's idea, for what the templates can't show (e.g.
+  "jellyfish drifting in the deep sea", "a city skyline breathing with the bass", "a tiger made of light"). Write
+  custom_idea: one concrete visual sentence - what is in the picture, how it moves, what reacts to the music. Use
+  custom where the user's idea asks for it (their main subject should get a custom row in the key sections), at
+  most 4 different custom ideas per song; repeated sections reuse the exact same custom_idea text. Other rows:
+  custom_idea ""."""
 
 VJ_SCHEMA = _obj({"idea": S, "background": S, "rows": {"type": "array", "items": _obj({
     "first_bar": {"type": "integer"}, "last_bar": {"type": "integer"},
     "template": {"type": "string", "enum": ["particles", "orbit", "helix", "terrain", "cubes", "spectrum", "tunnel",
-                                           "grid", "lasers", "warp"]},
+                                           "grid", "lasers", "warp", "custom"]},
+    "custom_idea": S,
     "palette": {"type": "array", "items": S}, "intensity": {"type": "number"}, "speed": {"type": "number"},
     "camera": {"type": "string", "enum": ["orbit", "push", "drift"]}})}})
 
@@ -630,6 +637,65 @@ def vj_design(sections_text, context, templates, cameras, feedback=None):
         text += f"\n\nThe user asks for these changes to the previous plan:\n{feedback}"
     return _call(system, [{"type": "text", "text": text}], VJ_SCHEMA, effort="medium", max_tokens=16000,
                  task="design")
+
+
+VJ_SCENE_SYSTEM = """You are a VJ building one audio-reactive scene for a music video in Blender, from layers of
+procedural building blocks. Everything glows (emission) on a dark background with bloom; the colours come from the
+section's palette.
+
+{vocab}
+
+Write a scene that shows the idea as clearly as these blocks allow:
+- 1-4 layers. Usually one hero layer (the subject) plus 1-2 supporting layers (dust, stars, rings, a floor).
+- A concrete subject that geometry can't draw (an animal, a person's face, a city, a flower, a car) -> an "image"
+  layer: image_prompt describes ONLY that subject, glowing / luminous / neon, centered, on a pure black background,
+  no text (e.g. "a translucent glowing jellyfish with long trailing tentacles, bioluminescent cyan and magenta,
+  centered, pure black background"). At most one image layer; use camera front with it. Other layers:
+  image_prompt "".
+- Abstract ideas -> geometry only (points / rings / wire / streaks / bars ...).
+- Give every layer 1-3 react bindings that make sense (kick -> radius or size for punch, bass -> height or size,
+  vocal -> glow, high -> glow or jitter, level -> speed). amount 0-1.
+- Sizes: count within the element's range (more = denser, slower to render); size 0.2-3 (1 = normal); spread
+  0.3-3 (how far the layout extends, 1 = normal); motion_speed 0-2; glow 0-1.
+- Layers with layout "spiral" or "grid" are seen from above; "ring", "wave" and "line" face the camera.
+- desc: one sentence saying what the viewer sees."""
+
+VJ_LAYER = _obj({"element": S, "layout": S, "shape": S, "count": {"type": "integer"}, "size": {"type": "number"},
+                 "spread": {"type": "number"}, "motion": S, "motion_speed": {"type": "number"}, "color": S,
+                 "glow": {"type": "number"}, "image_prompt": S,
+                 "react": {"type": "array", "items": _obj({"curve": S, "target": S, "amount": {"type": "number"}})}})
+VJ_SCENE_SCHEMA = _obj({"desc": S, "camera": S, "layers": {"type": "array", "items": VJ_LAYER}})
+
+
+def vj_scene(idea, context, palette, vocab, feedback=None, current=None):
+    """One custom scene {desc, camera, layers} for a row's custom_idea."""
+    text = (f"Song: {context.get('title') or '(untitled)'}; style: {context.get('style') or '(unknown)'}\n"
+            f"User's overall idea: {context.get('brief') or '(none)'}\nThis scene: {idea}\n"
+            f"Palette: {', '.join(palette)}")
+    if current:
+        text += f"\n\nCurrent scene:\n{json.dumps(current, ensure_ascii=False)}"
+    if feedback:
+        text += f"\n\nChange it like this: {feedback}"
+    return _call(VJ_SCENE_SYSTEM.format(vocab=vocab), [{"type": "text", "text": text}], VJ_SCENE_SCHEMA,
+                 effort="medium", max_tokens=12000, task="design")
+
+
+VJ_CHECK_SCHEMA = _obj({"ok": {"type": "boolean"}, "problems": S, "scene": VJ_SCENE_SCHEMA})
+
+
+def vj_scene_check(idea, scene, stills, vocab, image=None):
+    """Look at test frames of a custom scene: does it show the idea? If not, return a corrected scene."""
+    system = (VJ_SCENE_SYSTEM.format(vocab=vocab) + "\n\nNow you check test frames rendered from the scene. ok = "
+              "the frames clearly show the idea and look good (subject visible and large enough, not a blown-out "
+              "white mess, not nearly empty or black, colours as intended). Abstract stylised looks are expected; "
+              "judge whether the idea reads. If not ok, write problems (one or two sentences) and a corrected "
+              "scene; if ok, return the scene unchanged and problems \"\".")
+    content = [{"type": "text", "text": f"Idea: {idea}\nScene: {json.dumps(scene, ensure_ascii=False)}"}]
+    if image:
+        content += [{"type": "text", "text": "Picture generated for the image layer:"}, _image_block(image, 512)]
+    for i, f in enumerate(stills):
+        content += [{"type": "text", "text": f"Test frame {i + 1}:"}, _image_block(f, 640)]
+    return _call(system, content, VJ_CHECK_SCHEMA, effort="medium", max_tokens=12000, task="qc")
 
 
 # ---------------------------------------------------------------- reference pick

@@ -42,6 +42,9 @@ def clear_scene():
         for x in list(coll):
             if x.users == 0:
                 coll.remove(x)
+    for im in list(bpy.data.images):
+        if im.users == 0 and im.filepath:
+            bpy.data.images.remove(im)
 
 
 def link(ob):
@@ -741,8 +744,529 @@ class Spectrum(Template):
         self.move_front(self.cam, t, v, 21, 0.0)
 
 
+# ---------------------------------------------------------------- custom scenes (layers written by the model)
+# A custom section has template "custom" and a "scene": {desc, camera, layers: [...]}; each layer is an element
+# (what), a layout (where), a motion and audio bindings (react: curve -> target). See webagent/vj.py SCENE_*.
+LIMITS = {"points": (300, 12000), "cubes": (20, 2500), "streaks": (200, 5000), "rings": (3, 48), "beams": (4, 24),
+          "bars": (24, 160), "image": (3000, 20000)}
+BASE_GLOW = {"points": 3.0, "cubes": 1.4, "streaks": 5.0, "rings": 5.0, "wire": 5.0, "beams": 9.0, "terrain": 3.0,
+             "bars": 3.0, "image": 0.8, "sun": 1.5}
+FLAT = ("ring", "wave", "line")   # layouts that face the camera
+
+
+def layout_points(kind, n, rng):
+    """n positions of a layout, unit scale (about -1..1; tunnel: radius 1, y from -1 to 0)."""
+    if kind in ("sphere", "shell"):
+        d = rng.normal(size=(n, 3))
+        d /= np.linalg.norm(d, axis=1, keepdims=True)
+        return d if kind == "shell" else d * (rng.random(n) ** (1 / 3))[:, None]
+    if kind == "helix":
+        z = rng.random(n) * 2 - 1
+        a = z * 3 * math.pi + rng.integers(0, 2, n) * math.pi
+        return np.stack([0.35 * np.cos(a), 0.35 * np.sin(a), z], 1) + rng.normal(0, 0.015, (n, 3))
+    if kind == "spiral":
+        r = rng.random(n) ** 0.7
+        a = rng.integers(0, 3, n) * 2 * math.pi / 3 + r * 4.5 + rng.normal(0, 0.25, n) * (1 - 0.5 * r)
+        return np.stack([r * np.cos(a), r * np.sin(a), rng.normal(0, 0.04, n)], 1)
+    if kind == "ring":
+        a = rng.random(n) * 2 * math.pi
+        r = 1 + rng.normal(0, 0.035, n)
+        return np.stack([r * np.cos(a), rng.normal(0, 0.03, n), r * np.sin(a)], 1)
+    if kind in ("grid", "wave"):
+        g = int(math.ceil(math.sqrt(n)))
+        u = np.linspace(-1, 1, g)
+        X, Y = np.meshgrid(u, u)
+        X, Y = X.ravel()[:n], Y.ravel()[:n]
+        return np.stack([X, Y, 0 * X], 1) if kind == "grid" else np.stack([X, 0 * X, Y * 0.6], 1)
+    if kind == "tunnel":
+        a = rng.random(n) * 2 * math.pi
+        r = 1 + rng.normal(0, 0.05, n)
+        return np.stack([r * np.cos(a), -rng.random(n), r * np.sin(a)], 1)
+    if kind == "line":
+        return np.stack([np.linspace(-1, 1, n), rng.normal(0, 0.02, n), rng.normal(0, 0.02, n)], 1)
+    return rng.normal(size=(n, 3)) * 0.45   # cloud
+
+
+def image_material(name):
+    m = bpy.data.materials.new(name)
+    if not m.node_tree:
+        m.use_nodes = True
+    nt = m.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    em = nt.nodes.new("ShaderNodeEmission")
+    a = nt.nodes.new("ShaderNodeAttribute")
+    a.attribute_name = "col"
+    strength = nt.nodes.new("ShaderNodeValue")
+    strength.name = "STR"
+    strength.outputs[0].default_value = 1.0
+    nt.links.new(a.outputs["Color"], em.inputs["Color"])
+    nt.links.new(strength.outputs[0], em.inputs["Strength"])
+    nt.links.new(em.outputs[0], out.inputs["Surface"])
+    return m
+
+
+def rot_z(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
+
+
+def rot_x(a):
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[1, 0, 0], [0, c, -s], [0, s, c]])
+
+
+class Custom(Template):
+    """A scene the model composed from layers (see the comment above LIMITS)."""
+
+    def __init__(self, sec, rng):
+        super().__init__(sec, rng)
+        sc = sec.get("scene") or {}
+        self.layers = [dict(L) for L in (sc.get("layers") or [])][:4] or [
+            {"element": "points", "layout": "sphere", "count": 5000, "size": 1, "spread": 1, "motion": "spin",
+             "motion_speed": 0.5, "color": "all", "glow": 0.6, "react": [{"curve": "kick", "target": "radius",
+                                                                          "amount": 0.6}]}]
+        self.cam_mode = sc.get("camera") or sec.get("camera") or "orbit"
+        self.spec_dir = sec.get("_dir")
+
+    def colors(self, L):
+        pal, c = self.pal, L.get("color", "all")
+        return {"first": pal[:1], "second": pal[1:2] or pal[:1], "last": pal[-1:]}.get(c, pal)
+
+    # -------- build
+    def build(self):
+        self.cam = camera(28)
+        self.kind_cam, self.frame_dist = None, None
+        ext = 4.0
+        for i, L in enumerate(self.layers):
+            el = L.get("element", "points")
+            lo, hi = LIMITS.get(el, (1, 1))
+            L["n"] = int(max(lo, min(hi, int(L.get("count") or lo))))
+            L["S"] = 6.0 * max(0.3, min(3.0, float(L.get("spread", 1))))
+            L["base"] = BASE_GLOW.get(el, 3.0) * (0.4 + 1.2 * max(0.0, min(1.0, float(L.get("glow", 0.6)))))
+            L["ms"] = max(0.0, min(2.0, float(L.get("motion_speed", 0.6))))
+            L["sz"] = max(0.2, min(3.0, float(L.get("size", 1))))
+            getattr(self, "b_" + el, self.b_points)(L, i)
+            ext = max(ext, L.get("ext", 0))
+            if el == "terrain":
+                self.kind_cam = "terrain"
+            elif el == "image" and self.kind_cam is None:
+                self.kind_cam = "front"
+            elif L.get("layout") == "tunnel" and L.get("motion") == "scroll" and self.kind_cam is None:
+                self.kind_cam = "fly"
+        if self.cam_mode == "fly" and self.kind_cam is None:
+            self.kind_cam = "fly"
+        self.R = max(8.0, min(40.0, 2.4 * ext + 3))
+        # flat layouts on the floor (spiral, grid) are seen from above at an angle, the rest from about eye level
+        self.high = any(L.get("layout") in ("spiral", "grid") and L.get("element") in ("points", "cubes", "streaks")
+                        for L in self.layers)
+
+    def pts_base(self, L, unit=None):
+        lay = L.get("layout", "cloud")
+        u = unit if unit is not None else layout_points(lay, L["n"], self.rng)
+        if lay == "tunnel":
+            P = u * np.array([0.5 * L["S"], 60.0, 0.5 * L["S"]])
+            L["ext"] = 0.5 * L["S"]
+        else:
+            P = u * L["S"]
+            L["ext"] = float(np.percentile(np.linalg.norm(P, axis=1), 90))
+        L["P0"] = P
+        L["dir"] = self.rng.normal(size=P.shape)
+        L["ph"] = self.rng.random(len(P)) * 6.283
+        return P
+
+    def b_points(self, L, i, child=None):
+        L["mat"] = emit_material(f"m{i}", self.colors(L), facet=L.get("element") == "cubes")
+        if child is None:
+            child = ico(f"dot{i}", 0.03 * L["sz"], 1, L["mat"])
+        L["child"], L["cs"] = child, tuple(child.scale)
+        self.pts_base(L)
+        L["ob"] = point_instancer(f"pts{i}", L["n"], child)
+
+    def b_cubes(self, L, i):
+        L["mat"] = emit_material(f"m{i}", self.colors(L), facet=True)
+        bpy.ops.mesh.primitive_cube_add(size=0.25 * L["sz"])
+        c = bpy.context.active_object
+        c.data.materials.append(L["mat"])
+        self.b_points(L, i, c)
+        L["mat"] = c.data.materials[0]
+
+    def b_streaks(self, L, i):
+        L["mat"] = emit_material(f"m{i}", self.colors(L), mode="depth" if L.get("layout") == "tunnel" else "random")
+        bpy.ops.mesh.primitive_cube_add(size=1)
+        c = bpy.context.active_object
+        c.data.materials.append(L["mat"])
+        c.scale = (0.03 * L["sz"], 0.9 * L["sz"], 0.03 * L["sz"])
+        self.b_points(L, i, c)
+        L["mat"] = c.data.materials[0]
+
+    def b_rings(self, L, i):
+        L["mat"] = emit_material(f"m{i}", self.colors(L), mode="depth" if L.get("layout") == "tunnel" else "random")
+        n, lay = L["n"], L.get("layout", "sphere")
+        if lay == "tunnel":
+            P = np.stack([0 * np.arange(n), -np.arange(n) * 60.0 / n, 0 * np.arange(n)], 1)
+            major = 0.5 * L["S"]
+            L["P0"], L["ext"] = P, major
+        else:
+            P = self.pts_base(L)
+            major = 0.18 * L["S"] * L["sz"]
+        L["dir"] = self.rng.normal(size=P.shape)
+        L["ph"] = self.rng.random(n) * 6.283
+        sides = int(self.rng.choice([4, 6, 64]))
+        L["obs"], L["rot0"] = [], []
+        for k in range(n):
+            bpy.ops.mesh.primitive_torus_add(major_radius=major, minor_radius=0.045 * L["sz"], major_segments=sides,
+                                             minor_segments=6)
+            ob = bpy.context.active_object
+            ob.data.materials.append(L["mat"])
+            L["obs"].append(ob)
+            L["rot0"].append((math.pi / 2, 0, 0) if lay in ("tunnel",) + FLAT else
+                             tuple(self.rng.random(3) * 6.283))
+
+    def b_wire(self, L, i):
+        L["mat"] = emit_material(f"m{i}", self.colors(L))
+        shape, r = L.get("shape", "icosa"), 1.4 * L["sz"] * L["S"] / 6
+        if shape == "cube":
+            bpy.ops.mesh.primitive_cube_add(size=1.6 * r)
+        elif shape == "torus":
+            bpy.ops.mesh.primitive_torus_add(major_radius=r, minor_radius=0.35 * r, major_segments=32,
+                                             minor_segments=12)
+        elif shape == "sphere":
+            bpy.ops.mesh.primitive_uv_sphere_add(radius=r, segments=24, ring_count=12)
+        else:
+            bpy.ops.mesh.primitive_ico_sphere_add(radius=r, subdivisions=1 if shape == "icosa" else 2)
+        ob = bpy.context.active_object
+        ob.data.materials.append(L["mat"])
+        wf = ob.modifiers.new("wf", "WIREFRAME")
+        wf.thickness = 0.04 * max(1.0, r / 2)
+        L["ob"], L["ext"] = ob, r * 1.2
+
+    def b_beams(self, L, i):
+        from mathutils import Matrix
+        L["mat"] = emit_material(f"m{i}", self.colors(L))
+        n = L["n"]
+        bpy.ops.mesh.primitive_cylinder_add(vertices=8, radius=0.035 * L["sz"], depth=80)
+        tmp = bpy.context.active_object
+        me = tmp.data
+        me.transform(Matrix.Translation((0, 0, 40)))
+        me.materials.append(L["mat"])
+        bpy.data.objects.remove(tmp, do_unlink=True)
+        L["xs"] = np.linspace(-13, 13, n) * L["S"] / 6
+        L["obs"] = []
+        for k, x in enumerate(L["xs"]):
+            ob = link(bpy.data.objects.new(f"beam{i}_{k}", me))
+            ob.location = (x, 0, -7)
+            L["obs"].append(ob)
+        L["ext"] = 10
+
+    def b_terrain(self, L, i):
+        t = Terrain(self.sec, self.rng)
+        t.pal = self.colors(L)
+        nx, ny, sp = t.NX, t.NY, t.SP
+        xs = (np.arange(nx) - (nx - 1) / 2) * sp
+        X, Y = np.meshgrid(xs, -np.arange(ny) * sp)
+        L["x"], L["y"] = X.ravel(), Y.ravel()
+        faces = [(j * nx + k, j * nx + k + 1, (j + 1) * nx + k + 1, (j + 1) * nx + k)
+                 for j in range(ny - 1) for k in range(nx - 1)]
+        L["mat"] = emit_material(f"m{i}", self.colors(L), mode="attr", attr="h", shade=False)
+        L["ob"] = mesh_object(f"terr{i}", np.stack([L["x"], L["y"], 0 * L["x"]], 1), faces, L["mat"])
+        L["ob"].modifiers.new("wf", "WIREFRAME").thickness = 0.05
+        L["attr"] = L["ob"].data.attributes.new("h", "FLOAT", "POINT")
+        solid = link(bpy.data.objects.new(f"terr_solid{i}", L["ob"].data))
+        solid.material_slots[0].link = "OBJECT"
+        solid.material_slots[0].material = emit_material(f"ground{i}", ["#000000"])
+        set_strength(solid.material_slots[0].material, 0.0)
+        L["solid"] = solid
+        r = self.rng
+        L["waves"] = [(r.uniform(0.1, 0.3) * r.choice([-1, 1]), r.uniform(0.06, 0.2), r.uniform(0, 6.283), a)
+                      for a in (1.0, 0.6, 0.35, 0.2)]
+        L["fade"] = np.clip((L["y"] + (ny - 1) * sp) / 26, 0, 1)
+        L["mask"] = np.clip((np.abs(L["x"]) - 3.5) / 9, 0, 1) ** 1.3
+        L["ext"] = 10
+
+    def b_sun(self, L, i):
+        far = any(x.get("element") == "terrain" for x in self.layers)
+        R = (17.0 if far else 4.5) * L["sz"]
+        cy, cz, nb = (-80.0, 4.0, 22) if far else (-6.0, 0.0, 16)
+        verts, faces, zs_all = [], [], []
+        band = 2 * R / nb
+        for j in range(nb):
+            z0 = -R + j * band + 1e-3
+            z1 = z0 + band
+            zm = (z0 + z1) / 2
+            if zm < R * 0.3:
+                z1 -= band * min(0.8, 0.15 + 0.6 * (R * 0.3 - zm) / R)
+            zs = np.linspace(z0, z1, 5)
+            w = np.sqrt(np.maximum(R * R - zs * zs, 0))
+            ring = [(w[k], zs[k]) for k in range(5)] + [(-w[k], zs[k]) for k in reversed(range(5))]
+            faces.append(tuple(range(len(verts), len(verts) + len(ring))))
+            verts += [(x, cy, z + cz) for x, z in ring]
+            zs_all += [z for _, z in ring]
+        L["mat"] = emit_material(f"m{i}", list(reversed(self.colors(L))), mode="attr", attr="h", shade=False)
+        L["ob"] = mesh_object(f"sun{i}", verts, faces, L["mat"])
+        a = L["ob"].data.attributes.new("h", "FLOAT", "POINT")
+        a.data.foreach_set("value", (0.45 + 0.55 * (np.array(zs_all) + R) / (2 * R)).astype(np.float32))
+        L["ext"] = 0 if far else R
+
+    def b_bars(self, L, i):
+        nb, radial = L["n"], L.get("layout", "ring") not in ("line", "grid", "wave")
+        L["radial"] = radial
+        L["mat"] = emit_material(f"m{i}", self.colors(L), mode="attr", attr="h", shade=False)
+        verts, faces = [], []
+        if radial:
+            L["R0"] = 0.55 * L["S"]
+            ang = np.arange(nb) / nb * 2 * math.pi
+            w = math.pi / nb * 0.55
+            for k, a in enumerate(ang):
+                for da in (-w, w, w, -w):
+                    verts.append((math.cos(a + da), 0.0, math.sin(a + da)))
+                faces.append(tuple(range(4 * k, 4 * k + 4)))
+            u = np.abs(((ang - math.pi / 2 + math.pi) % (2 * math.pi)) - math.pi) / math.pi
+        else:
+            W = 2.2 * L["S"]
+            xs = np.linspace(-W / 2, W / 2, nb)
+            hw = W / nb * 0.35
+            for k, x in enumerate(xs):
+                verts += [(x - hw, 0, 0), (x + hw, 0, 0), (x + hw, 0, 1), (x - hw, 0, 1)]
+                faces.append(tuple(range(4 * k, 4 * k + 4)))
+            u = np.abs(xs) / (W / 2)
+        L["unit"] = np.array(verts)
+        L["outer"] = np.tile([0, 0, 1, 1], nb).astype(bool)
+        L["wb"], L["wv"], L["wh"] = (np.exp(-(u / 0.3) ** 2), np.exp(-((u - 0.5) / 0.22) ** 2),
+                                     np.exp(-((u - 1) / 0.3) ** 2))
+        L["phb"] = self.rng.random(nb) * 6.283
+        L["ob"] = mesh_object(f"bars{i}", verts, faces, L["mat"])
+        L["attr"] = L["ob"].data.attributes.new("h", "FLOAT", "POINT")
+        L["ext"] = L["S"] * 1.2
+
+    def b_image(self, L, i):
+        path = L.get("image_abs")
+        if not path or not Path(path).exists():
+            print(f"vj: image layer without a picture ({path}); using points", flush=True)
+            L["element"] = "points"
+            return self.b_points(L, i)
+        img = bpy.data.images.load(path)
+        w, h = img.size
+        px = np.empty(w * h * 4, np.float32)
+        img.pixels.foreach_get(px)
+        px = px.reshape(h, w, 4)[:, :, :3]   # rows bottom to top
+        grid = max(16000, min(60000, 3 * L["n"]))   # samples over the whole picture; the black ones are dropped
+        cols = max(8, int(math.sqrt(grid * w / h)))
+        rows = max(8, int(grid / cols))
+        ys = ((np.arange(rows) + 0.5) / rows * h).astype(int)
+        xs = ((np.arange(cols) + 0.5) / cols * w).astype(int)
+        C = px[ys][:, xs].reshape(-1, 3)
+        lum = C @ np.array([0.2126, 0.7152, 0.0722])
+        Hd = 9.0 * L["S"] / 6
+        Wd = Hd * w / h
+        gx, gz = np.meshgrid((np.arange(cols) + 0.5) / cols - 0.5, (np.arange(rows) + 0.5) / rows - 0.5)
+        keep = lum > 0.03   # black pixels add nothing
+        L["C"], L["lum"] = C[keep], lum[keep]
+        P = np.stack([gx.ravel()[keep] * Wd, 0 * lum[keep], gz.ravel()[keep] * Hd], 1)
+        if len(P):   # centre the subject, not the canvas
+            wgt = lum[keep] / lum[keep].sum()
+            P[:, 0] -= float(wgt @ P[:, 0])
+            P[:, 2] -= 0.5 * float(wgt @ P[:, 2])
+        n = len(P)
+        q = 0.5 * Wd / cols * 0.9 * L["sz"]
+        L["corner"] = np.array([[-q, 0, -q], [q, 0, -q], [q, 0, q], [-q, 0, q]])
+        L["P0"], L["n"] = P, n
+        L["dir"] = self.rng.normal(size=(n, 3))
+        L["scatter"] = P + L["dir"] * 9
+        L["ph"] = self.rng.random(n) * 6.283
+        faces = [(4 * k, 4 * k + 1, 4 * k + 2, 4 * k + 3) for k in range(n)]
+        L["mat"] = image_material(f"img{i}")
+        L["ob"] = mesh_object(f"image{i}", np.repeat(P, 4, 0) + np.tile(L["corner"], (n, 1)), faces, L["mat"])
+        lin = np.where(L["C"] <= 0.04045, L["C"] / 12.92, ((L["C"] + 0.055) / 1.055) ** 2.4)
+        ca = L["ob"].data.color_attributes.new("col", "FLOAT_COLOR", "POINT")
+        ca.data.foreach_set("color", np.repeat(np.hstack([lin, np.ones((n, 1))]), 4, 0).astype(np.float32).ravel())
+        L["ext"] = max(Wd, Hd) * 0.6
+        self.frame_dist = max(Wd * 0.85, Hd * 1.45)   # the picture fills the frame (lens 28)
+        print(f"vj: image layer {Path(path).name}: {n} tiles ({cols}x{rows})", flush=True)
+
+    # -------- update
+    def react(self, L, v):
+        out = dict.fromkeys(("size", "glow", "radius", "speed", "height", "jitter"), 0.0)
+        for r in L.get("react") or []:
+            if r.get("target") in out and r.get("curve") in v:
+                out[r["target"]] += float(r.get("amount", 0.5)) * v[r["curve"]]
+        return out
+
+    def phase(self, L, t, v):
+        """Motion phase: time, plus how much the 'speed' bindings pushed it (running sums: stateless)."""
+        ph = t
+        for r in L.get("react") or []:
+            if r.get("target") == "speed" and r.get("curve") in v:
+                ph += 2.0 * float(r.get("amount", 0.5)) * v["c" + r["curve"]]
+        return ph * L["ms"] * self.speed
+
+    def move(self, L, P, t, v, rc, ph):
+        k, m = self.k, L.get("motion", "spin")
+        P = P * (1 + 0.5 * rc["radius"] + 0.25 * k * v["kick"])
+        if m == "spin":
+            P = P @ rot_z(ph * 0.3).T
+        elif m == "tumble":
+            P = P @ (rot_z(ph * 0.3) @ rot_x(ph * 0.17)).T
+        elif m == "breathe":
+            P = P * (1 + 0.15 * math.sin(ph * 2))
+        elif m == "scroll":
+            y0, y1 = (P[:, 1].min(), P[:, 1].max())
+            span = max(y1 - y0, 20.0)
+            P = P.copy()
+            P[:, 1] = y1 - ((y1 - P[:, 1] - ph * 8) % span)
+        if m == "float" or rc["height"]:
+            amp = (0.15 if m == "float" else 0) * L["S"] / 6 + 0.3 * rc["height"] * L["S"] / 6
+            P = P + np.stack([0 * P[:, 0], 0 * P[:, 0],
+                              amp * np.sin(L["ph"] + ph * 2 + 0.3 * P[:, 0])], 1) * (1 if m == "float" else 2)
+        if rc["jitter"]:
+            P = P + np.random.default_rng(int(t * 1000)).normal(size=P.shape) * 0.08 * rc["jitter"] * L["S"] / 6
+        return P
+
+    def update(self, t, v):
+        k = self.k
+        for L in self.layers:
+            rc = self.react(L, v)
+            ph = self.phase(L, t, v)
+            getattr(self, "u_" + L["element"], self.u_points)(L, t, v, rc, ph)
+            if L["element"] == "image":   # the picture's own colours: keep it from blowing out to white
+                base = L["base"] * (1 + 0.25 * v["level"] + 0.5 * rc["glow"] + 0.35 * k * v["kick"])
+            else:
+                base = L["base"] * (1 + 0.6 * v["level"] + 2.0 * rc["glow"] + k * v["kick"])
+            if L.get("mat"):
+                set_strength(L["mat"], base)
+        self.camera_update(t, v)
+
+    def u_points(self, L, t, v, rc, ph):
+        write_points(L["ob"], self.move(L, L["P0"], t, v, rc, ph))
+        s = 1 + 1.5 * rc["size"] + 0.3 * self.k * v["kick"]
+        L["child"].scale = tuple(c * s for c in L["cs"])
+
+    u_cubes = u_streaks = u_points
+
+    def u_rings(self, L, t, v, rc, ph):
+        P = self.move(L, L["P0"], t, v, rc, ph) if L.get("layout") != "tunnel" else None
+        if P is None:
+            n, P = len(L["obs"]), L["P0"].copy()
+            span = 60.0
+            P[:, 1] = -((-L["P0"][:, 1] - ph * 8) % span) - 2
+        s = 1 + 0.6 * rc["size"] + 0.15 * self.k * v["kick"]
+        for k, ob in enumerate(L["obs"]):
+            ob.location = P[k]
+            r0 = L["rot0"][k]
+            spin = ph * 0.4 * (1 if k % 2 else -1) if L.get("motion") in ("spin", "tumble") else 0.0
+            ob.rotation_euler = (r0[0], r0[1] + spin, r0[2] + (ph * 0.2 if L.get("motion") == "tumble" else 0))
+            ob.scale = (s, s, s)
+
+    def u_wire(self, L, t, v, rc, ph):
+        m, ob = L.get("motion", "spin"), L["ob"]
+        if m in ("spin", "tumble", "scroll", "float"):
+            ob.rotation_euler = (ph * (0.25 if m == "tumble" else 0.05), ph * 0.13, ph * 0.3)
+        s = (1 + 0.5 * rc["size"] + 0.3 * rc["radius"] + 0.2 * self.k * v["kick"]) * (
+            1 + 0.12 * math.sin(ph * 2) if m == "breathe" else 1)
+        ob.scale = (s, s, s)
+        ob.location = (0, 0, 0.3 * math.sin(ph) if m == "float" else 0)
+
+    def u_beams(self, L, t, v, rc, ph):
+        n, beat = len(L["obs"]), int(v["beatno"])
+        form = int(v["bar"]) % 4 if L.get("motion") != "still" else 0
+        sweep = math.sin(2 * math.pi * v["phase"])
+        for k, ob in enumerate(L["obs"]):
+            x, u = L["xs"][k], k / max(1, n - 1) - 0.5
+            ry = (u * 1.6 + 0.25 * sweep, 0.55 * math.sin(ph * 1.3 + k * 0.25),
+                  (0.45 + 0.15 * sweep) * (1 if k % 2 else -1), math.atan2(-x, 18 + 6 * sweep))[form]
+            on = v["level"] > 0.2 or (k + beat) % 2 == 0
+            sc = (1.0 + 1.2 * rc["size"] + 0.8 * self.k * v["kick"]) if on else 0.0
+            ob.rotation_euler = (0.35 * math.sin(ph * 0.6 + k * 0.7), ry, 0)
+            ob.scale = (sc, sc, 1.0 if on else 0.0)
+
+    def u_terrain(self, L, t, v, rc, ph):
+        k = self.k
+        d = ph * 5 + self.speed * (6 * v["clevel"] + 10 * k * v["ckick"])
+        off = d % 1.0
+        L["ob"].location.y = off
+        L["solid"].location = (0, off, -0.08)
+        u = L["y"] + off - d
+        h = sum(a * np.sin(fx * L["x"] + fy * u + p) for fx, fy, p, a in L["waves"]) / 2.15
+        h = ((h + 1) / 2) ** 2.2 * 8 * L["sz"] * L["mask"] * (0.6 + 0.9 * v["bass"] + 0.5 * k * v["kick"]
+                                                             + rc["height"])
+        L["ob"].data.vertices.foreach_set("co", np.stack([L["x"], L["y"], h], 1).astype(np.float32).ravel())
+        L["attr"].data.foreach_set("value", ((0.35 + 0.65 * np.clip(h / 6, 0, 1)) * L["fade"]).astype(np.float32))
+        L["ob"].data.update()
+
+    def u_sun(self, L, t, v, rc, ph):
+        s = 1 + 0.15 * rc["size"] + (0.05 * math.sin(ph) if L.get("motion") == "breathe" else 0)
+        L["ob"].scale = (s, 1, s)
+
+    def u_bars(self, L, t, v, rc, ph):
+        k, nb = self.k, L["n"]
+        val = (v["bass"] * L["wb"] + v["vocal"] * L["wv"] + 1.2 * v["high"] * L["wh"]
+               + 0.3 * v["level"] * (0.5 + 0.5 * np.sin(t * 7 * self.speed + L["phb"]))
+               + 0.5 * k * v["kick"] * L["wb"]) * (1 + rc["height"] + rc["size"])
+        ln = 0.15 + 0.7 * L["S"] * np.clip(val, 0, 1.4)
+        ln4 = np.repeat(ln, 4)
+        if L["radial"]:
+            rad = np.where(L["outer"], L["R0"] + ln4, L["R0"])
+            a = ph * 0.08 if L.get("motion") in ("spin", "tumble") else 0.0
+            c, s = math.cos(a), math.sin(a)
+            x = L["unit"][:, 0] * c - L["unit"][:, 2] * s
+            z = L["unit"][:, 0] * s + L["unit"][:, 2] * c
+            co = np.stack([x * rad, 0 * x, z * rad], 1)
+        else:
+            co = L["unit"].copy()
+            co[:, 2] = np.where(L["outer"], ln4, 0) - 0.35 * L["S"]
+        L["ob"].data.vertices.foreach_set("co", co.astype(np.float32).ravel())
+        L["attr"].data.foreach_set("value", np.where(L["outer"], np.clip(ln4 / (0.7 * L["S"]), 0.25, 1), 0.2)
+                                   .astype(np.float32))
+        L["ob"].data.update()
+
+    def u_image(self, L, t, v, rc, ph):
+        if L["element"] != "image" or "corner" not in L:
+            return self.u_points(L, t, v, rc, ph)
+        k, m = self.k, L.get("motion", "float")
+        P = L["P0"].copy()
+        depth = (0.6 + 2.5 * v["bass"] * 0.5 + 2 * rc["height"]) * L["S"] / 6
+        P[:, 1] = -L["lum"] * depth
+        if m == "float":
+            P[:, 1] += 0.35 * np.sin(0.45 * P[:, 0] + 0.3 * P[:, 2] + ph * 2) * L["S"] / 6
+        elif m == "breathe":
+            P *= 1 + 0.05 * math.sin(ph * 2)
+        elif m in ("spin", "tumble"):
+            P = P @ rot_z(0.25 * math.sin(ph * 0.4)).T
+        boom = 0.9 * rc["radius"] + 0.35 * k * v["kick"]
+        P = P + L["dir"] * boom * (0.4 + L["lum"])[:, None] * L["S"] / 6
+        if rc["jitter"]:
+            P = P + np.random.default_rng(int(t * 1000)).normal(size=P.shape) * 0.06 * rc["jitter"]
+        a = min(1.0, max(0.0, (t - self.sec["start"]) / 1.6))   # the picture assembles at the section start
+        a = a * a * (3 - 2 * a)
+        if a < 1:
+            P = L["scatter"] * (1 - a) + P * a
+        s = 1 + 0.8 * rc["size"]
+        verts = np.repeat(P, 4, 0) + np.tile(L["corner"] * s, (len(P), 1))
+        L["ob"].data.vertices.foreach_set("co", verts.astype(np.float32).ravel())
+        L["ob"].data.update()
+
+    def camera_update(self, t, v):
+        kc, cam = self.kind_cam, self.cam
+        if kc == "terrain":
+            s, k = self.speed, self.k
+            x = {"orbit": 3.0, "drift": 1.2, "push": 0.4}.get(self.cam_mode, 1.2) * math.sin(t * 0.13 * s)
+            shake = 0.06 * k * v["kick"]
+            cam.data.lens = 24
+            cam.location = (x + shake * math.sin(t * 40), 3.0, 2.2 + 0.8 * math.sin(t * 0.09 * s))
+            look_at(cam, (0.3 * x, -60, 4.0))
+        elif kc == "fly":
+            cam.data.lens = 22
+            cam.location = (0, 2, 0)
+            roll = 0.25 * math.sin(t * 0.21 * self.speed) + 0.06 * self.k * v["kick"] * math.sin(t * 31)
+            cam.rotation_euler = (math.pi / 2, roll, math.pi)
+        elif kc == "front" or self.cam_mode == "front":
+            self.move_front(cam, t, v, self.frame_dist or self.R * 1.25, 0.0)
+        else:
+            self.move_camera(cam, t, v, self.R * (0.8 if self.high else 1), (0.65 if self.high else 0.15) * self.R)
+
+
 CLASSES = {"particles": Particles, "tunnel": Tunnel, "grid": Grid, "orbit": Orbit, "terrain": Terrain,
-           "lasers": Lasers, "cubes": Cubes, "helix": Helix, "warp": Warp, "spectrum": Spectrum}
+           "lasers": Lasers, "cubes": Cubes, "helix": Helix, "warp": Warp, "spectrum": Spectrum, "custom": Custom}
 
 
 # ---------------------------------------------------------------- scene / render setup
@@ -800,6 +1324,41 @@ def setup_scene(spec, W, H, fps, samples):
     return sc, bg, gl
 
 
+def frame_handler(tpl, sec, si, curves, fps, n, bg, bg_base, glare):
+    intensity = float(sec.get("intensity", 0.6))
+
+    def frame_update(scene, depsgraph=None):
+        f = scene.frame_current
+        fi = min(max(f, 0), n - 1)
+        t = f / fps
+        v = {k: float(c[fi]) for k, c in curves.items()}
+        if isinstance(tpl, Grid):
+            tpl.update(t, v, {"kick": curves["kick"], "f": fi, "fps": fps, "n": n})
+        else:
+            tpl.update(t, v)
+        flash = max(0.0, 1 - (t - sec["start"]) / 0.35) if si > 0 else 0.0   # section change: brief flash
+        lift = 0.6 * intensity * v["kick"] + 6 * flash
+        bg.inputs[0].default_value = tuple(min(1, c * (1 + 3 * lift)) for c in bg_base[:3]) + (1,)
+        glare.inputs["Strength"].default_value = 0.7 + 0.6 * intensity * v["kick"] + 0.5 * flash
+    return frame_update
+
+
+def render_stills(spec, sc, bg, glare, curves, fps, n, frames_dir, rng):
+    """Test frames for checking a scene: each section renders its 'stills' times (seconds) only."""
+    bg_base = hex_rgb(spec.get("background") or "#040208")
+    for si, sec in enumerate(spec["sections"]):
+        clear_scene()
+        tpl = CLASSES.get(sec.get("template"), Particles)(sec, rng)
+        tpl.build()
+        bpy.app.handlers.frame_change_pre.clear()
+        bpy.app.handlers.frame_change_pre.append(frame_handler(tpl, sec, 0, curves, fps, n, bg, bg_base, glare))
+        for j, t in enumerate(sec.get("stills") or []):
+            sc.frame_set(round(t * fps))
+            sc.render.filepath = str(frames_dir / f"{sec.get('id', si)}_{j}.jpg")
+            bpy.ops.render.render(write_still=True)
+        print(f"vj: stills {sec.get('id', si)} ({len(sec.get('stills') or [])})", flush=True)
+
+
 def main():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     import argparse
@@ -813,17 +1372,24 @@ def main():
     ap.add_argument("--start", type=float)
     ap.add_argument("--end", type=float)
     ap.add_argument("--no-overwrite", action="store_true", help="skip frames whose file exists (resume)")
+    ap.add_argument("--stills", action="store_true",
+                    help="test stills: each section renders only its 'stills' times to <frames>/<id>_<k>.jpg")
     args = ap.parse_args(argv)
 
     spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    proj = Path(args.spec).resolve().parent.parent   # image paths in the spec are relative to the project
+    for sec in spec["sections"]:
+        for L in (sec.get("scene") or {}).get("layers") or []:
+            if L.get("image"):
+                L["image_abs"] = str(proj / L["image"])
     cv = json.loads(Path(args.curves).read_text(encoding="utf-8"))
     fps, n = cv["fps"], cv["frames"]
     curves = {k: np.array(cv[k], dtype=float) for k in ("kick", "beat", "bass", "vocal", "high", "level", "phase")}
     ph = curves["phase"]   # bar / beat counters and running sums: templates stay stateless (resume-safe)
     curves["bar"] = np.concatenate([[0], np.cumsum(np.diff(ph) < -0.5)]).astype(float)
     curves["beatno"] = curves["bar"] * 4 + np.floor(np.clip(ph, 0, 0.999) * 4)
-    curves["clevel"] = np.cumsum(curves["level"]) / fps
-    curves["ckick"] = np.cumsum(curves["kick"]) / fps
+    for k in ("kick", "beat", "bass", "vocal", "high", "level"):
+        curves["c" + k] = np.cumsum(curves[k]) / fps
     frames_dir = Path(args.frames)
     frames_dir.mkdir(parents=True, exist_ok=True)
     sc, bg, glare = setup_scene(spec, args.width, args.height, fps, args.samples)
@@ -839,6 +1405,8 @@ def main():
         sc.render.use_overwrite = False
         done = sum(1 for f in range(f_from, f_to) if (frames_dir / f"f_{f:05d}.jpg").exists())
     skipped = done
+    if args.stills:
+        return render_stills(spec, sc, bg, glare, curves, fps, n, frames_dir, rng)
     print(f"vj: {len(spec['sections'])} sections, frames {f_from}-{f_to - 1} ({total}), {args.width}x{args.height}, "
           f"{args.samples} samples", flush=True)
 
@@ -849,25 +1417,8 @@ def main():
         clear_scene()
         tpl = CLASSES.get(sec.get("template"), Particles)(sec, rng)
         tpl.build()
-        intensity = float(sec.get("intensity", 0.6))
-        state = {"start": sec["start"]}
-
-        def frame_update(scene, depsgraph=None, tpl=tpl, state=state):
-            f = scene.frame_current
-            fi = min(max(f, 0), n - 1)
-            t = f / fps
-            v = {k: float(c[fi]) for k, c in curves.items()}
-            if isinstance(tpl, Grid):
-                tpl.update(t, v, {"kick": curves["kick"], "f": fi, "fps": fps, "n": n})
-            else:
-                tpl.update(t, v)
-            flash = max(0.0, 1 - (t - state["start"]) / 0.35) if si > 0 else 0.0   # section change: brief flash
-            lift = 0.6 * intensity * v["kick"] + 6 * flash
-            bg.inputs[0].default_value = tuple(min(1, c * (1 + 3 * lift)) for c in bg_base[:3]) + (1,)
-            glare.inputs["Strength"].default_value = 0.7 + 0.6 * intensity * v["kick"] + 0.5 * flash
-
         bpy.app.handlers.frame_change_pre.clear()
-        bpy.app.handlers.frame_change_pre.append(frame_update)
+        bpy.app.handlers.frame_change_pre.append(frame_handler(tpl, sec, si, curves, fps, n, bg, bg_base, glare))
         sc.frame_start, sc.frame_end = a, b - 1
         sc.render.filepath = str(frames_dir / "f_#####")
         ts = time.time()

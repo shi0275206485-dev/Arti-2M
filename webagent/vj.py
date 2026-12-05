@@ -1,8 +1,10 @@
 """VJ mode (Blender EEVEE abstract visuals): the plan the model writes, its validation, and the spec file that
 scripts/blender_vj.py renders.
 
-A plan is rows over the bar grid: {first_bar, last_bar, template, palette [hex], intensity, speed, camera}. It is
-turned into shots/vj.json: sections in seconds covering the whole song (the intro before bar 1 joins the first
+A plan is rows over the bar grid: {first_bar, last_bar, template, palette [hex], intensity, speed, camera}. The
+template "custom" is a scene the model composed for the user's idea ({custom_idea, scene: {desc, camera, layers}},
+see SCENE_*; an "image" layer is a picture made from its image_prompt with the t2i workflow). It is turned into
+shots/vj.json: sections in seconds covering the whole song (the intro before bar 1 joins the first
 row, the tail after the last bar joins the last one), so the render has no gaps.
 """
 import re
@@ -24,6 +26,85 @@ TEMPLATES = {   # name: what it looks like (energy it suits)
               "(high; drops, EDM)",
     "warp": "hyperspace jump: light streaks rushing at the camera, bursts forward on kicks (high; builds and drops)",
 }
+CUSTOM = "custom"   # template of a row whose scene the model composed from layers
+
+# ---- custom scenes: layers of elements (what), laid out (where), moving (how), bound to the music (react)
+ELEMENTS = {
+    "points": "thousands of small glowing dots (count 300-12000)",
+    "cubes": "small glowing solid cubes (count 20-2500)",
+    "streaks": "short light streaks pointing along the depth axis, like stars at warp speed (count 200-5000)",
+    "rings": "neon rings / tori (count 3-48); with layout tunnel they line a tunnel the camera flies through",
+    "wire": "one big wireframe object (shape icosa / sphere / cube / torus; count ignored), size scales it",
+    "beams": "laser beams fanning up from the bottom of the frame, a new formation every bar (count 4-24)",
+    "terrain": "synthwave wireframe mountains rolling toward the camera (layout / count ignored; camera is fixed "
+               "low over the ground)",
+    "sun": "big striped retro sun: at the horizon behind a terrain, else a glowing disc behind the scene",
+    "bars": "equalizer bars (count 24-160): layout ring = radial around the centre, line = a row of bars",
+    "image": "a picture made from image_prompt, shown as a mosaic of thousands of glowing tiles with depth from "
+             "brightness; it assembles at the section start, explodes on kicks, ripples (count = tiles "
+             "3000-20000). Use it for concrete subjects geometry can't draw: an animal, a city, a face, a flower",
+}
+LAYOUTS = {"sphere": "filled ball", "shell": "hollow sphere surface", "cloud": "soft gaussian cloud",
+           "helix": "double helix", "spiral": "spiral galaxy, flat (seen from above)", "ring": "circle facing the "
+           "camera", "grid": "flat square floor", "wave": "wall of points facing the camera",
+           "tunnel": "long tube along the view axis", "line": "horizontal line"}
+MOTIONS = {"spin": "turns around the vertical axis", "tumble": "turns on two axes", "scroll": "flows toward the "
+           "camera (endless)", "float": "gentle wave / drift", "breathe": "slowly grows and shrinks", "still": "static"}
+CURVES = {"kick": "kick drum hits", "beat": "every beat", "bass": "bass energy", "vocal": "singing",
+          "high": "hi-hats / cymbals", "level": "overall loudness"}
+TARGETS = {"size": "item size", "glow": "brightness", "radius": "pushes items outward (burst)",
+           "speed": "speeds the motion up", "height": "vertical waves / terrain height / image depth",
+           "jitter": "random shaking"}
+SHAPES = ("icosa", "sphere", "cube", "torus")
+COLORS = ("all", "first", "second", "last")
+SCENE_CAMERAS = ("orbit", "push", "drift", "front", "fly")   # front: flat things / images; fly: through a tunnel
+IMG_PATH = re.compile(r"^shots/vj_images/[0-9a-f]{12}\.png$")
+
+
+def _num(x, lo, hi, d):
+    try:
+        return round(max(lo, min(hi, float(x))), 3)
+    except (TypeError, ValueError):
+        return d
+
+
+def clean_scene(sc):
+    """A valid scene from what the model (or the page) sent; raises ValueError when no layer is usable."""
+    layers, has_img = [], False
+    for L in (sc.get("layers") or [])[:4]:
+        el = L.get("element")
+        if el not in ELEMENTS or (el == "image" and (has_img or not str(L.get("image_prompt") or "").strip())):
+            continue
+        has_img |= el == "image"
+        react = [{"curve": r["curve"], "target": r["target"], "amount": _num(r.get("amount"), 0, 1, 0.5)}
+                 for r in (L.get("react") or [])[:3] if isinstance(r, dict)
+                 and r.get("curve") in CURVES and r.get("target") in TARGETS]
+        x = {"element": el, "layout": L.get("layout") if L.get("layout") in LAYOUTS else "cloud",
+             "shape": L.get("shape") if L.get("shape") in SHAPES else "icosa",
+             "count": int(_num(L.get("count"), 1, 20000, 3000)), "size": _num(L.get("size"), 0.2, 3, 1),
+             "spread": _num(L.get("spread"), 0.3, 3, 1),
+             "motion": L.get("motion") if L.get("motion") in MOTIONS else "spin",
+             "motion_speed": _num(L.get("motion_speed"), 0, 2, 0.6),
+             "color": L.get("color") if L.get("color") in COLORS else "all", "glow": _num(L.get("glow"), 0, 1, 0.6),
+             "react": react, "image_prompt": str(L.get("image_prompt") or "").strip()[:500] if el == "image" else ""}
+        if el == "image" and IMG_PATH.match(str(L.get("image") or "")):
+            x["image"] = L["image"]
+        layers.append(x)
+    if not layers:
+        raise ValueError("the scene has no usable layer")
+    return {"desc": str(sc.get("desc") or "")[:400],
+            "camera": sc.get("camera") if sc.get("camera") in SCENE_CAMERAS else "orbit", "layers": layers}
+
+
+def scene_vocab():
+    """The building blocks as text for the model."""
+    d = lambda m: "\n".join(f"  - {k}: {v}" for k, v in m.items())   # noqa: E731
+    return (f"Elements:\n{d(ELEMENTS)}\nLayouts:\n{d(LAYOUTS)}\nMotions:\n{d(MOTIONS)}\n"
+            f"Curves (music):\n{d(CURVES)}\nTargets:\n{d(TARGETS)}\nWire shapes: {', '.join(SHAPES)}\n"
+            f"Layer colour: all (the row's whole palette), first, second, last\nScene cameras: orbit (circles), "
+            f"push (moves closer), drift (sways), front (faces flat things and images), fly (through a tunnel)")
+
+
 CALM, MID, LOUD = ("particles", "orbit", "helix"), ("terrain", "cubes", "spectrum"), ("tunnel", "grid", "lasers", "warp")
 CAMERAS = {"orbit": "circles the scene", "push": "slowly moves closer", "drift": "sways gently"}
 PALETTES = [["#ff2bd6", "#00e5ff", "#ffd400"], ["#00e5ff", "#7a00ff", "#ff2bd6"],
@@ -76,12 +157,25 @@ def clip_rows(rows, beats, rng):
 
 def clean_row(r):
     pal = [c for c in (r.get("palette") or []) if isinstance(c, str) and HEX.match(c.strip())][:4]
-    return {"first_bar": int(r["first_bar"]), "last_bar": int(r["last_bar"]),
-            "template": r.get("template") if r.get("template") in TEMPLATES else "particles",
+    row = {"first_bar": int(r["first_bar"]), "last_bar": int(r["last_bar"]),
+            "template": r.get("template") if r.get("template") in TEMPLATES or r.get("template") == CUSTOM
+            else "particles",
             "palette": [c.strip().lower() for c in pal] if len(pal) >= 2 else PALETTES[0],
             "intensity": round(max(0.1, min(1.0, float(r.get("intensity", 0.6)))), 2),
             "speed": round(max(0.4, min(2.0, float(r.get("speed", 1.0)))), 2),
             "camera": r.get("camera") if r.get("camera") in CAMERAS else "orbit"}
+    if row["template"] == CUSTOM:
+        row["custom_idea"] = str(r.get("custom_idea") or "").strip()[:400]
+        if isinstance(r.get("scene"), dict):
+            try:
+                row["scene"] = clean_scene(r["scene"])
+            except ValueError:
+                pass
+        row["stills"] = [x for x in (r.get("stills") or []) if isinstance(x, str)
+                         and re.match(r"^shots/vj_stills/[\w.-]+\.jpg$", x)][:3]
+        if not row["custom_idea"] and not row.get("scene"):
+            row["template"] = "particles"   # nothing to build the scene from
+    return row
 
 
 def normalize(plan, beats, rng=None):
@@ -145,6 +239,16 @@ def spec(plan, beats, seed=7):
         b = bars[r["last_bar"]]["end"] if i < len(plan["rows"]) - 1 else beats["duration"]
         secs.append({"start": round(a, 3), "end": round(b, 3), "name": f"bars {r['first_bar']}-{r['last_bar']}",
                      **{k: r[k] for k in ("template", "palette", "intensity", "speed", "camera")}})
+        if r["template"] == CUSTOM:
+            if r.get("scene"):
+                secs[-1]["scene"] = scene_for_render(r["scene"], r["camera"])
+            else:
+                secs[-1]["template"] = "particles"
     for x, y in zip(secs, secs[1:]):   # contiguous
         y["start"] = x["end"]
     return {"seed": seed, "background": plan["background"], "sections": secs}
+
+
+def scene_for_render(scene, row_camera):
+    """The row's camera menu wins, except where the scene needs its own (front for images, fly for tunnels)."""
+    return dict(scene, camera=scene["camera"] if scene["camera"] in ("front", "fly") else row_camera)

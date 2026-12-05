@@ -202,9 +202,40 @@ def assemble_shots(args):
           f"{t_from:.2f}-{t_to:.2f}s -> {out}")
 
 
+MIRROR_CHAINS = {   # {p}: label prefix
+    "lr": "crop=iw/2:ih:0:0,split[{p}a][{p}b];[{p}b]hflip[{p}c];[{p}a][{p}c]hstack",
+    "quad": ("crop=iw/2:ih/2:0:0,split[{p}a][{p}b];[{p}b]hflip[{p}c];[{p}a][{p}c]hstack,split[{p}d][{p}e];"
+             "[{p}e]vflip[{p}f];[{p}d][{p}f]vstack"),
+}
+
+
+def mirror_filter(path, t0):
+    """Mirror (left half + its reflection) / kaleidoscope (top-left quarter reflected four ways) for the time
+    ranges of the spec [[start, end, lr|quad], ...] (song timeline; the cut starts at t0)."""
+    rs = [r for r in json.loads(Path(path).read_text(encoding="utf-8"))["ranges"] if r[2] in MIRROR_CHAINS]
+    modes = sorted({r[2] for r in rs})
+    if not modes:
+        return None
+    if len(rs) == 1 and rs[0][0] <= t0:
+        return MIRROR_CHAINS[rs[0][2]].format(p="m")
+    g = f"split={len(modes) + 1}[mbase]" + "".join(f"[min{m}]" for m in modes)
+    for m in modes:
+        g += f";[min{m}]" + MIRROR_CHAINS[m].format(p="m" + m) + f"[mout{m}]"
+    cur = "mbase"
+    for i, m in enumerate(modes):
+        en = "+".join(f"between(t,{a - t0:.3f},{b - t0:.3f})" for a, b, mm in rs if mm == m)
+        g += f";[{cur}][mout{m}]overlay=enable='{en}'" + (f"[mov{i}]" if i < len(modes) - 1 else "")
+        cur = f"mov{i}"
+    return g
+
+
 def finishing(args):
-    """Finishing filters (one re-encode): colour grade -> upscale -> burned-in lyric captions."""
+    """Finishing filters (one re-encode): mirror -> colour grade -> upscale -> burned-in lyric captions."""
     post = []
+    if getattr(args, "mirror", None) and Path(args.mirror).exists():
+        m = mirror_filter(args.mirror, args.start or 0.0)
+        if m:
+            post.append(m)
     if args.grade in GRADES:
         post.append(GRADES[args.grade])
     if args.upscale:
@@ -275,6 +306,7 @@ def main():
     ap.add_argument("--fx", help="music-driven effects JSON {times, pulse, punch, ranges} (scripts/beat_fx.py)")
     ap.add_argument("--captions", help="ASS subtitle file to burn in (scripts/captions.py)")
     ap.add_argument("--grade", choices=sorted(GRADES), help="colour grade preset")
+    ap.add_argument("--mirror", help="mirror / kaleidoscope spec {ranges: [[start, end, lr|quad]]} (song timeline)")
     ap.add_argument("--upscale", help="scale the finished cut, e.g. 1920x1080 (plain lanczos, not AI)")
     ap.add_argument("--beats")
     ap.add_argument("--clips")

@@ -318,6 +318,21 @@ def vj_chat(pid: str, message: str = Body(..., embed=True)):
     return {"ok": True}
 
 
+@app.post("/api/projects/{pid}/vj/scene")
+def vj_scene(pid: str, idea: str = Body(...), message: str = Body("")):
+    """Rebuild one custom scene (the model composes it again, optionally changed as asked) with new test frames."""
+    p = proj(pid)
+    plan = p.jload("shots/vj_plan.json")
+    if not ENGINE.is_vj(p) or not plan:
+        raise HTTPException(400, "no VJ plan yet")
+    if not any(r.get("custom_idea") == idea for r in plan.get("rows") or []):
+        raise HTTPException(400, "no custom row with this idea: save the plan first")
+    if not brain.ready("design"):
+        raise HTTPException(400, "no model for the design task (settings)")
+    ENGINE.submit(pid, "vj_scene", idea=idea, message=(message or "").strip()[:1000] or None)
+    return {"ok": True}
+
+
 @app.post("/api/projects/{pid}/board/chat")
 def board_chat(pid: str, message: str = Body(..., embed=True)):
     p = proj(pid)
@@ -375,10 +390,12 @@ def set_post(pid: str, post: dict = Body(..., embed=True)):
     clean = {"captions": {"on": bool(cap.get("on")), "style": cap.get("style", "classic")},
              "fx": {"pulse": max(0.0, min(float(fx.get("pulse") or 0), 1.0)),
                     "punch": max(0.0, min(float(fx.get("punch") or 0), 1.0)), "where": fx.get("where", "all")},
-             "grade": post.get("grade", "none"), "upscale": bool(post.get("upscale"))}
+             "grade": post.get("grade", "none"), "upscale": bool(post.get("upscale")),
+             "mirror": post.get("mirror", "off")}
     if clean["captions"]["style"] not in ("classic", "bold", "minimal") or clean["fx"]["where"] not in \
             ("all", "chorus", "high") or clean["grade"] not in ("none", "warm", "cool", "tealorange", "bw",
-                                                                 "vintage", "contrast"):
+                                                                 "vintage", "contrast") \
+            or clean["mirror"] not in engine.MIRRORS:
         raise HTTPException(400, "unknown post-production option")
     p.update(lambda s: s.__setitem__("post", clean))
     return {"post": clean}

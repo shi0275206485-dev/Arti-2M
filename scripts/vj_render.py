@@ -12,6 +12,9 @@ Frames go to clips/vj/frames_<key>/ (key = spec + size + range) and are kept unt
 that was stopped resumes from the frames already there. The stop file named by MV_STOP_FILE stops the render
 (the frames done so far are kept).
 
+--stills <dir>: test frames only. Each section of the spec renders its "stills" times (seconds) to
+<dir>/<id>_<k>.jpg at preview size (used to check custom scenes); --out is ignored.
+
 Blender is found from --blender, the BLENDER_EXE environment variable, .blender/config.json {"exe": ...},
 common install folders, or PATH.
 """
@@ -67,6 +70,7 @@ def main():
     ap.add_argument("--preview", action="store_true")
     ap.add_argument("--audio", default="audio/song.wav", help="muxed into --preview renders")
     ap.add_argument("--blender")
+    ap.add_argument("--stills", help="directory for test stills (see above)")
     args = ap.parse_args()
 
     exe = find_blender(args.blender)
@@ -74,6 +78,8 @@ def main():
         raise SystemExit("Blender not found: install it or set BLENDER_EXE / .blender/config.json {\"exe\": ...}")
     if not Path(args.curves).exists():
         subprocess.run([sys.executable, str(HERE / "vj_curves.py"), "--out", args.curves], check=True)
+    if args.stills:
+        return stills(exe, args)
     spec_text = Path(args.spec).read_text(encoding="utf-8")
     cv = json.loads(Path(args.curves).read_text(encoding="utf-8"))
     fps = cv["fps"]
@@ -148,6 +154,25 @@ def main():
     subprocess.run(enc, check=True)
     shutil.rmtree(frames, ignore_errors=True)
     print(f"vj: {f_to - f_from} frames, {W}x{H}, in {time.time() - t0:.0f}s -> {out}", flush=True)
+
+
+def stills(exe, args):
+    W, H = preview_size(args.width, args.height)
+    out = Path(args.stills)
+    out.mkdir(parents=True, exist_ok=True)
+    cmd = [exe, "-b", "--factory-startup", "-P", str(HERE / "blender_vj.py"), "--",
+           "--spec", str(Path(args.spec).resolve()), "--curves", str(Path(args.curves).resolve()),
+           "--frames", str(out.resolve()), "--width", str(W), "--height", str(H), "--samples", "8", "--stills"]
+    t0 = time.time()
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    lines = (r.stdout + r.stderr).splitlines()
+    for line in lines:
+        if line.startswith("vj:") or "Error" in line:
+            print(line, flush=True)
+    if r.returncode != 0:
+        print(chr(10).join(lines[-30:]), flush=True)
+        raise SystemExit(f"Blender exited with {r.returncode}")
+    print(f"vj: stills in {time.time() - t0:.0f}s -> {out.as_posix()}", flush=True)
 
 
 if __name__ == "__main__":

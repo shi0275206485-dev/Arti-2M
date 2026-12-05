@@ -5,6 +5,7 @@ shots/, clips/, output/, workflows/); the repo's scripts/ are run with that fold
 Only one job runs at a time (YuE2 and ComfyUI share the GPU, and two gen processes clobber index.json).
 """
 import contextlib
+import hashlib
 import json
 import os
 import queue
@@ -56,7 +57,8 @@ STYLES_FILE = ROOT / "data" / "mv_styles.json"
 # post-production (st["post"]): captions, music-driven effects, colour grade, upscale; per-shot offset/transition
 # live in st["overrides"][sid] next to the prompt overrides
 DEFAULT_POST = {"captions": {"on": False, "style": "classic"}, "fx": {"pulse": 0.0, "punch": 0.0, "where": "all"},
-                "grade": "none", "upscale": False}
+                "grade": "none", "upscale": False, "mirror": "off"}
+MIRRORS = ("off", "lr", "quad", "auto")   # mirror / kaleidoscope in the cut; auto: lr in verses, quad in choruses
 UPSCALE = {"16:9": "1920x1080", "9:16": "1080x1920", "1:1": None}   # 1:1 is already 1080x1080
 SHOT_EDIT_KEYS = ("offset", "trans")
 
@@ -138,6 +140,11 @@ class Project:
         p = self.dir / rel
         return json.loads(p.read_text(encoding="utf-8")) if p.exists() else default
 
+    def jsave(self, rel, data):
+        p = self.dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+
 
 def create_project(title, brief, mode, music_source="yue2", song_id=None, cast_ids=None, opts=None):
     slug = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_")[:24] or "mv"
@@ -153,6 +160,14 @@ def create_project(title, brief, mode, music_source="yue2", song_id=None, cast_i
           "post": json.loads(json.dumps(DEFAULT_POST))}
     if st["opts"]["vmode"] == "lyric":
         st["post"]["captions"]["on"] = True
+    if st["opts"]["vmode"] == "vj":   # Blender VJ: image style presets do not apply (picture comes from the plan)
+        st["opts"]["style"] = None
+    style = next((x for x in mv_styles() if x["id"] == st["opts"].get("style")), None)
+    for k, v in ((style or {}).get("post") or {}).items():   # a style can bring its own finishing (VJ: mirror)
+        if isinstance(v, dict) and isinstance(st["post"].get(k), dict):
+            st["post"][k].update(v)
+        else:
+            st["post"][k] = v
     p = Project(pid)
     p.dir.mkdir(parents=True, exist_ok=True)
     p.save(st)
@@ -183,7 +198,27 @@ class Engine:
         # the local LLM (Unsloth Studio) and ComfyUI / YuE2 share the 16GB GPU: loading one evicts the other
         llm_local.BEFORE_LOAD = lambda: subprocess.run([PY, SCRIPTS / "comfy_server.py", "stop"],
                                                        capture_output=True, text=True)
+        self._reset_interrupted()
         threading.Thread(target=self._loop, daemon=True).start()
+
+    @staticmethod
+    def _reset_interrupted():
+        """A stage still marked running when the server starts was cut off by the restart (its process died with
+        the old server): show it as interrupted so the page offers to run / resume it, instead of spinning forever."""
+        for f in PROJECTS.glob("*/project.json"):
+            try:
+                p = Project(f.parent.name)
+                running = [k for k, v in p.load()["stages"].items() if v.get("status") == "running"]
+                if not running:
+                    continue
+
+                def fix(st):
+                    for k in running:
+                        st["stages"][k].update(status="error", msg="interrupted: the server was restarted")
+                p.update(fix)
+                p.log(f"server restarted: {', '.join(running)} was interrupted (run it again to continue)")
+            except Exception:
+                pass
 
     # -------- public
     def submit(self, pid, task, **kw):
@@ -793,9 +828,7 @@ class Engine:
         beats = p.jload("analysis/beats.json")
         self.sh(p, [SCRIPTS / "vj_curves.py"])
         rng = self.bar_range(p, beats)
-        st, song = p.load(), self.library_song(p)
-        ctx = {"title": (st["concept"] or {}).get("title"), "style": (st["concept"] or {}).get("style"),
-               "brief": st.get("brief"), "instrumental": bool(song and song.get("instrumental"))}
+        ctx = self.vj_context(p)
         try:
             p.log(f"asking {brain.who('design')} for the VJ plan...")
             plan = brain.vj_design(vj.bars_text(beats, rng), ctx, vj.TEMPLATES, vj.CAMERAS, feedback)
@@ -806,18 +839,160 @@ class Engine:
             plan = vj.default_plan(beats, rng)
         self.vj_write(p, plan, beats)
 
-    def vj_write(self, p, plan, beats=None):
+    def vj_context(self, p):
+        st, song = p.load(), self.library_song(p)
+        return {"title": (st["concept"] or {}).get("title"), "style": (st["concept"] or {}).get("style"),
+                "brief": st.get("brief"), "instrumental": bool(song and song.get("instrumental"))}
+
+    def vj_write(self, p, plan, beats=None, redo=None, feedback=None):
         beats = beats or p.jload("analysis/beats.json")
         plan, notes = vj.normalize(plan, beats, self.bar_range(p, beats))
         for n in notes:
             p.log(f"  vj plan: {n}")
+        self.vj_scenes(p, plan, beats, redo, feedback)
         (p.dir / "shots").mkdir(exist_ok=True)
         (p.dir / "shots/vj_plan.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False), encoding="utf-8")
         (p.dir / "shots/vj.json").write_text(json.dumps(vj.spec(plan, beats), indent=1), encoding="utf-8")
         p.log(f"vj plan: {len(plan['rows'])} parts - " + ", ".join(
             f"{r['first_bar']}-{r['last_bar']} {r['template']}" for r in plan["rows"]))
+        for r in plan["rows"]:
+            if r["template"] == vj.CUSTOM:
+                p.log(f"  custom {r['first_bar']}-{r['last_bar']}: {r.get('custom_idea', '')[:100]}")
         if plan.get("idea"):
             p.log(f"  idea: {plan['idea']}")
+
+    # custom scenes: the model composes layers for a row's custom_idea; image layers get a t2i picture; test
+    # stills are rendered and the model looks at them once (and may correct the scene)
+    def vj_scenes(self, p, plan, beats, redo=None, feedback=None):
+        rows = [r for r in plan["rows"] if r["template"] == vj.CUSTOM]
+        if not rows:
+            return
+        cache = p.jload("shots/vj_scenes.json") or {}   # custom_idea -> {scene, stills}
+        vocab, ctx = vj.scene_vocab(), self.vj_context(p)
+        for r in rows:
+            r["custom_idea"] = r.get("custom_idea") or (r.get("scene") or {}).get("desc") or "abstract glowing shapes"
+            if r.get("scene") and r["custom_idea"] not in cache:   # saved from the page: keep it
+                cache[r["custom_idea"]] = {"scene": r["scene"], "stills": r.get("stills") or []}
+        new = []
+        for idea in dict.fromkeys(r["custom_idea"] for r in rows):
+            if idea in cache and idea != redo:
+                continue
+            pal = next(r["palette"] for r in rows if r["custom_idea"] == idea)
+            cur = (cache.get(idea) or {}).get("scene") if idea == redo else None
+            try:
+                p.log(f"vj scene: {brain.who('design')} builds '{idea[:90]}'...")
+                sc = vj.clean_scene(brain.vj_scene(idea, ctx, pal, vocab, feedback if idea == redo else None, cur))
+            except Exception as e:
+                p.log(f"vj scene: failed ({str(e)[:200]})")
+                continue
+            cache[idea] = {"scene": sc, "stills": []}
+            new.append(idea)
+            p.log(f"  scene: {sc['desc']} [{', '.join(L['element'] for L in sc['layers'])}]")
+        new += [i for i in dict.fromkeys(r["custom_idea"] for r in rows)   # kept scenes without test frames
+                if i in cache and i not in new and not cache[i].get("stills")]
+        if new:
+            self.vj_images(p, [cache[i]["scene"] for i in new])
+            self.vj_stills(p, plan, beats, cache, new)
+            fixed = []
+            for idea in new:
+                c = cache[idea]
+                stills = [p.dir / f for f in c["stills"] if (p.dir / f).exists()]
+                img = next((p.dir / L["image"] for L in c["scene"]["layers"] if L.get("image")), None)
+                if not stills:
+                    continue
+                try:
+                    p.log(f"vj scene check: {brain.who('qc')} looks at the test frames of '{idea[:60]}'...")
+                    r = brain.vj_scene_check(idea, c["scene"], stills, vocab, img)
+                except Exception as e:
+                    p.log(f"vj scene check: failed ({str(e)[:200]}); keeping the scene")
+                    continue
+                if r.get("ok"):
+                    p.log("  looks right")
+                    continue
+                p.log(f"  problems: {r.get('problems')} -> corrected scene")
+                try:
+                    c["scene"] = vj.clean_scene(r["scene"])
+                    fixed.append(idea)
+                except (ValueError, KeyError, TypeError):
+                    p.log("  the corrected scene was unusable; keeping the first one")
+            if fixed:
+                self.vj_images(p, [cache[i]["scene"] for i in fixed])
+                self.vj_stills(p, plan, beats, cache, fixed)
+        p.jsave("shots/vj_scenes.json", cache)
+        for r in rows:
+            c = cache.get(r["custom_idea"])
+            if c:
+                r["scene"], r["stills"] = c["scene"], c["stills"]
+            else:
+                p.log(f"  bars {r['first_bar']}-{r['last_bar']}: no scene for the custom idea, using particles")
+                r["template"] = "particles"
+
+    def vj_images(self, p, scenes):
+        """Pictures for image layers (t2i, one per prompt and aspect, reused when they exist)."""
+        aspect = self.opts(p)["aspect"]
+        w, h = {"9:16": (768, 1344), "1:1": (1024, 1024)}.get(aspect, (1344, 768))
+        todo = []
+        for sc in scenes:
+            for L in sc["layers"]:
+                if L["element"] != "image":
+                    continue
+                rel = f"shots/vj_images/{hashlib.sha1((L['image_prompt'] + aspect).encode()).hexdigest()[:12]}.png"
+                if (p.dir / rel).exists():
+                    L["image"] = rel
+                else:
+                    L.pop("image", None)
+                    todo.append((L, rel))
+        if not todo:
+            return
+        self.ensure_comfy(p)
+        for L, rel in todo:
+            try:
+                self.sh(p, [SCRIPTS / "vj_image.py", "--prompt", L["image_prompt"], "--out", rel,
+                            "--width", w, "--height", h])
+                L["image"] = rel
+            except (Cancelled, NeedsUser):
+                raise
+            except Exception as e:
+                p.log(f"vj image: failed ({str(e)[:200]}); the layer falls back to points")
+        self.comfy(p, "stop")
+
+    def vj_stills(self, p, plan, beats, cache, ideas):
+        """3 test frames per scene, at the first row that uses it: assembled, on the strongest kick, near the end."""
+        bars = {b["index"]: b for b in beats["bars"]}
+        cv = p.jload("analysis/vj_curves.json")
+        fps, kick, secs = cv["fps"], cv["kick"], []
+        for idea in ideas:
+            r = next(x for x in plan["rows"] if x.get("custom_idea") == idea)
+            a, b = bars[r["first_bar"]]["start"], bars[r["last_bar"]]["end"]
+            f0, f1 = int((a + 2) * fps), int(b * fps)
+            tk = (f0 + max(range(f1 - f0), key=lambda i: kick[f0 + i])) / fps if f1 - f0 > 12 else (a + b) / 2
+            times = sorted({round(min(b - 0.05, a + 2.0), 3), round(tk, 3), round(a + 0.85 * (b - a), 3)})
+            sc = cache[idea]["scene"]
+            sid = hashlib.sha1(json.dumps([sc, r["palette"], r["camera"]]).encode()).hexdigest()[:10]
+            secs.append({"start": a, "end": b, "id": sid, "template": vj.CUSTOM,
+                         "scene": vj.scene_for_render(sc, r["camera"]), "stills": times,
+                         **{k: r[k] for k in ("palette", "intensity", "speed", "camera")}})
+            cache[idea]["stills"] = [f"shots/vj_stills/{sid}_{k}.jpg" for k in range(len(times))]
+        p.jsave("shots/vj_test.json", {"seed": 7, "background": plan.get("background"), "sections": secs})
+        self.comfy(p, "stop")   # the GPU for Blender
+        w, h = vj.VJ_SIZES[self.opts(p)["aspect"]]
+        try:
+            self.sh(p, [SCRIPTS / "vj_render.py", "--spec", "shots/vj_test.json", "--stills", "shots/vj_stills",
+                        "--width", w, "--height", h])
+        except (Cancelled, NeedsUser):
+            raise
+        except Exception as e:
+            p.log(f"vj stills: failed ({str(e)[:200]})")
+        for idea in ideas:
+            cache[idea]["stills"] = [f for f in cache[idea]["stills"] if (p.dir / f).exists()]
+
+    def task_vj_scene(self, p, idea, message=None):
+        """Rebuild one custom scene (optionally changed as the user asks), with new test stills."""
+        plan = p.jload("shots/vj_plan.json")
+        if not plan:
+            raise NeedsUser("no VJ plan yet")
+        self.vj_write(p, plan, redo=idea, feedback=message)
+        self._vj_invalidate(p)
 
     def vj_render(self, p, preview):
         """Blender render of shots/vj.json: a low-res preview with the song, or the full-size picture."""
@@ -843,6 +1018,8 @@ class Engine:
     def task_vj_revise(self, p, message):
         """'Change the plan' in words: the model rewrites the whole plan; the user then previews it."""
         cur = p.jload("shots/vj_plan.json") or {}
+        cur = dict(cur, rows=[{k: v for k, v in r.items() if k not in ("scene", "stills")}
+                              for r in cur.get("rows") or []])
         self.vj_design(p, f"{message}\n\nCurrent plan:\n{json.dumps(cur, ensure_ascii=False)}")
         self._vj_invalidate(p)
 
@@ -893,6 +1070,8 @@ class Engine:
             args += ["--upscale", up]
         if post.get("grade") and post["grade"] != "none":
             args += ["--grade", post["grade"]]
+        if post.get("mirror") in MIRRORS[1:]:
+            args += ["--mirror", self.mirror_spec(p, post["mirror"])]
         if post["captions"].get("on"):
             if (p.dir / "lyrics.txt").exists() and (p.dir / "lyrics.txt").read_text(encoding="utf-8").strip():
                 w, h = (int(x) for x in up.split("x")) if up else vj.VJ_SIZES[o["aspect"]] if o["vmode"] == "vj" \
@@ -903,6 +1082,21 @@ class Engine:
             elif log:
                 p.log("captions: the song has no lyrics, skipped")
         return args
+
+    def mirror_spec(self, p, mode):
+        """analysis/mirror.json: [start, end, lr|quad] on the song timeline; auto = quad (kaleidoscope) in choruses
+        and high-energy sections, lr (mirror) elsewhere."""
+        beats = p.jload("analysis/beats.json")
+        if mode == "auto":
+            def loud(s):
+                n = s["name"].lower().replace("-", "")
+                return ("chorus" in n and "pre" not in n) or s.get("mean_energy", 0) >= 0.6
+            ranges = [[s["start"], s["end"], "quad" if loud(s) else "lr"] for s in beats["sections"]]
+            ranges[0][0], ranges[-1][1] = 0.0, max(ranges[-1][1], beats["duration"])
+        else:
+            ranges = [[0.0, beats["duration"], mode]]
+        p.jsave("analysis/mirror.json", {"ranges": ranges})
+        return "analysis/mirror.json"
 
     def size_args(self, p, kind, scale=1.0):
         """--width/--height for frames ("frame"), videos ("video") or the cut ("out"); 16:9 full size = defaults."""

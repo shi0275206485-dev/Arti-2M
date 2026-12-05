@@ -265,7 +265,10 @@ async function refresh() {
   // only re-render the panel when something relevant changed (keeps edits in text areas)
   const key = JSON.stringify([LANG, v, st.stages, st.music, st.qc, st.refs, st.final, st.animatic, st.board_proposal?.t, st.publish?.job, st.publish?.uploads?.length, st.publish?.assets?.t, st.vj, data.vj?.plan, Object.entries(st.publish?.pf || {}).map(([k, x]) => [k, x.assets?.t, !!x.meta]),
     data.shots.map((s) => [s.id, s.bars, s.frame_file, s.clip_file])]);
-  const typing = document.activeElement?.matches?.("input,textarea,select") && document.activeElement.closest("#panel");
+  // hold the re-render only while text is being typed: a select / slider / checkbox keeps the focus after use and
+  // used to freeze the panel (a new final cut did not show up)
+  const typing = document.activeElement?.matches?.("textarea,input:not([type]),input[type=text],input[type=number],input[type=search]")
+    && document.activeElement.closest("#panel");
   if (key !== lastPanelKey && !typing) { lastPanelKey = key; renderPanel(v); }
 }
 
@@ -406,6 +409,7 @@ function postPanel(post) {
     <div>${t("鼓点闪光")}</div><div class="row"><input type="range" id="ppulse" min="0" max="1" step="0.1" value="${fx.pulse}"><span class="muted" id="ppulsev">${fx.pulse}</span></div>
     <div>${t("鼓点推镜")}</div><div class="row"><input type="range" id="ppunch" min="0" max="1" step="0.1" value="${fx.punch}"><span class="muted" id="ppunchv">${fx.punch}</span></div>
     <div>${t("效果范围")}</div>${sel("pwhere", [["all", "整首"], ["chorus", "只在副歌"], ["high", "只在高能量段落"]], fx.where)}
+    <div>${t("镜像")}</div>${sel("pmirror", [["off", "关"], ["lr", "左右镜像（对称）"], ["quad", "万花筒（四向）"], ["auto", "自动：主歌镜像，副歌万花筒"]], post.mirror || "off")}
     <div>${t("调色")}</div>${sel("pgrade", GRADE_OPTS, post.grade)}
     <div>${t("导出")}</div><label class="chk"><input type="checkbox" id="pup" ${post.upscale ? "checked" : ""}>${t("放大到 1080p（普通插值，不是 AI 超分）")}</label>
   </div><p class="muted">${t("鼓点效果用 Demucs 分出的鼓轨找底鼓；字幕按小节显示歌词，逐字高亮是均匀分配的。")}</p>`;
@@ -418,7 +422,7 @@ function bindPost() {
   const save = async () => {
     const post = { captions: { on: $("#pcap").checked, style: $("#pcapst").value },
       fx: { pulse: +$("#ppulse").value, punch: +$("#ppunch").value, where: $("#pwhere").value },
-      grade: $("#pgrade").value, upscale: $("#pup").checked };
+      grade: $("#pgrade").value, upscale: $("#pup").checked, mirror: $("#pmirror").value };
     await api(`/api/projects/${cur}/post`, { post });
   };
   go.onclick = async () => { await save(); await api(`/api/projects/${cur}/action`, { task: "assemble" }); lastPanelKey = ""; refresh(); };
@@ -738,6 +742,10 @@ async function renderNewOpts() {
   document.querySelectorAll("[data-ns]").forEach((b) => b.onclick = () => { newOpts.style = b.dataset.ns || null; renderNewOpts(); });
   document.querySelectorAll("input[name=naspect]").forEach((r) => r.onchange = () => { newOpts.aspect = r.value; });
   $("#ncast").closest("div").parentElement.style.opacity = ["visualizer", "vj"].includes(newOpts.vmode) ? ".4" : "";
+  // Blender VJ builds its own picture from the plan: an image style preset does not apply there
+  const vjm = newOpts.vmode === "vj";
+  $("#nstyle").style.display = vjm ? "none" : "";
+  $("#nstyle").previousElementSibling.style.display = vjm ? "none" : "";
 }
 renderNewOpts();
 
@@ -749,7 +757,7 @@ $("#create").onclick = async () => {
   if (!title || (!brief && !song_id)) return alert(t(song_id ? "请填写名称" : "请填写名称和描述"));
   const mode = document.querySelector("input[name=nmode]:checked").value;
   const cast_ids = ["visualizer", "vj"].includes(newOpts.vmode) ? [] : [...castPicked];
-  const o = { vmode: newOpts.vmode, style: newOpts.style, aspect: newOpts.aspect, range: $("#nrange").value };
+  const o = { vmode: newOpts.vmode, style: newOpts.vmode === "vj" ? null : newOpts.style, aspect: newOpts.aspect, range: $("#nrange").value };
   let r;
   try { r = await api("/api/projects", song_id ? { title, brief, mode, song_id, cast_ids, ...o } : { title, brief, mode, music_source: "yue2", cast_ids, ...o }); }
   catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
