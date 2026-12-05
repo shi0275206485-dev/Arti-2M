@@ -417,6 +417,26 @@ const EN = {
   "先只做一段副歌试效果，满意后再做整首。": "Try one chorus first; make the whole song once you like it.",
   "舞台表演": "Stage performance", "成员在一个舞台上演唱，靠灯光推进": "Members perform on one stage; lighting carries the progression",
   "故事": "Story", "2–4 个场景，跟着歌曲讲一个简单的故事": "2–4 locations telling a simple story along the song",
+  "VJ 视觉（Blender）": "VJ visuals (Blender)", "抽象几何与粒子跟着鼓点、低音律动；Blender 渲染，不用 AI 生成视频，快": "Abstract geometry and particles pulsing with the kick and bass; rendered by Blender, no AI video, fast",
+  "粒子星云": "Particle nebula", "霓虹隧道": "Neon tunnel", "LED 方块阵列": "LED block grid", "几何轨道": "Geometric orbit",
+  "DNA 螺旋": "DNA helix", "合成波山脉": "Synthwave terrain", "漂浮方块": "Floating cubes", "环形频谱": "Radial spectrum",
+  "激光秀": "Laser show", "超空间跃迁": "Hyperspace warp",
+  "环绕": "Orbit", "推近": "Push in", "摇摆": "Drift", "小节": "Bars", "时间": "Time", "段落": "Section", "模板": "Template",
+  "配色": "Palette", "强度": "Intensity", "速度": "Speed", "镜头": "Camera", "背景": "Background",
+  "加一种颜色": "Add a colour", "去掉最后一种颜色": "Remove the last colour", "从中间拆成两段": "Split in the middle",
+  "并入上一段": "Merge into the part above", "保存方案": "Save plan", "放弃修改": "Discard changes",
+  "有未保存的修改": "Unsaved changes", "已保存，预览和渲染需要重做": "Saved: preview and render need to be redone",
+  "一句话让模型改方案，例如：副歌更炸，整体换成红橙色": "Ask the model to change the plan, e.g. bigger choruses, red-orange colours throughout",
+  "让模型改": "Ask the model", "未保存的修改会被模型的新方案覆盖，继续？": "Unsaved changes will be replaced by the model's new plan. Continue?",
+  "模型正在改方案…（见下方日志）": "The model is rewriting the plan… (see the log below)",
+  "重新让模型设计整个 VJ 方案？当前修改会丢失。": "Let the model design the whole VJ plan again? Current edits are lost.",
+  "重新设计方案": "Redesign plan", "还没有方案：先运行这一步。": "No plan yet: run this step first.",
+  "低清预览（带音乐）：确认画面和节奏后再渲染高清。想改就回到「VJ 方案」改完保存，再重新预览。": "Low-res preview with the song: check the look and timing before the full render. To change it, edit the VJ plan, save, and preview again.",
+  "用 Blender 按方案渲染一版低清预览（带音乐），整首歌通常 1–3 分钟。": "Blender renders a low-res preview of the plan with the song; a whole song usually takes 1–3 minutes.",
+  "重新渲染预览": "Render preview again", "高清渲染（无声）：下一步成片会配上歌曲、字幕和调色。": "Full render (silent): the final cut adds the song, captions and grade.",
+  "用 Blender EEVEE 按成片尺寸渲染整首歌。": "Blender EEVEE renders the whole song at the final size.", "重新渲染": "Render again",
+  "VJ 模式没有成员，这一步自动跳过。": "VJ mode has no members: this step is skipped.",
+  "VJ 模式：没有成员和舞台，画面方案在分析完节拍后按段落设计。": "VJ mode: no members or stage; the visual plan is designed per section after the beat analysis.",
   "视觉化": "Visualizer", "没有人物，抽象画面跟随音乐": "No people: abstract imagery following the music",
   "自动": "Auto", "按歌曲和想法": "From the song and your idea",
   "横屏 16:9": "Landscape 16:9", "竖屏 9:16": "Vertical 9:16", "方形 1:1": "Square 1:1",
@@ -454,7 +474,11 @@ function t(zh, ...a) {
   return s.replace(/\{(\d+)\}/g, (_, i) => a[+i] ?? "");
 }
 
-function stageLabel(key, serverLabel) { return LANG === "zh" ? (STAGE_ZH[key] || serverLabel) : serverLabel; }
+const STAGE_ZH_VJ = { ...STAGE_ZH, refs: "成员（VJ 无）", design: "VJ 方案", frames: "低清预览", videos: "Blender 渲染" };
+function stageLabel(key, serverLabel) {
+  const vjm = typeof data !== "undefined" && data?.opts?.vmode === "vj";
+  return LANG === "zh" ? ((vjm ? STAGE_ZH_VJ : STAGE_ZH)[key] || serverLabel) : serverLabel;
+}
 
 // Free-form Chinese text produced by the server (workflow names, validation errors) -> English, best effort.
 const DYN = [

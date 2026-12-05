@@ -263,7 +263,7 @@ async function refresh() {
   const log = $("#log"); const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
   log.textContent = data.log.join("\n"); if (atBottom) log.scrollTop = log.scrollHeight;
   // only re-render the panel when something relevant changed (keeps edits in text areas)
-  const key = JSON.stringify([LANG, v, st.stages, st.music, st.qc, st.refs, st.final, st.animatic, st.board_proposal?.t, st.publish?.job, st.publish?.uploads?.length, st.publish?.assets?.t, Object.entries(st.publish?.pf || {}).map(([k, x]) => [k, x.assets?.t, !!x.meta]),
+  const key = JSON.stringify([LANG, v, st.stages, st.music, st.qc, st.refs, st.final, st.animatic, st.board_proposal?.t, st.publish?.job, st.publish?.uploads?.length, st.publish?.assets?.t, st.vj, data.vj?.plan, Object.entries(st.publish?.pf || {}).map(([k, x]) => [k, x.assets?.t, !!x.meta]),
     data.shots.map((s) => [s.id, s.bars, s.frame_file, s.clip_file])]);
   const typing = document.activeElement?.matches?.("input,textarea,select") && document.activeElement.closest("#panel");
   if (key !== lastPanelKey && !typing) { lastPanelKey = key; renderPanel(v); }
@@ -303,18 +303,21 @@ function renderPanel(stage) {
   const st = data.state, P = $("#panel");
   const c = st.concept;
   let h = `<h2>${esc(stageLabel(stage, data.labels[stage]))}</h2>`;
-  if (stage === "concept") {
+  const isVj = data.opts?.vmode === "vj";
+  if (isVj && ["refs", "design", "frames", "videos"].includes(stage)) {
+    h += vjPanel(stage);
+  } else if (stage === "concept") {
     if (!c) h += `<p class="muted">${t("Claude 正在根据你的描述写概念、歌词和成员形象…")}</p>` + actionsBar(stage);
     else {
       h += `<div class="kv"><div>${t("标题")}</div><input id="c_title" value="${esc(c.title)}">
         <div>${t("曲风")}</div><textarea id="c_style" rows="2">${esc(c.style)}</textarea>
-        <div>${t("舞台底图")}</div><textarea id="c_plate" rows="3">${esc(c.stage_plate)}</textarea>
-        <div>${t("画面风格")}</div><textarea id="c_fstyle" rows="2">${esc(c.frame_style)}</textarea></div>
-        <div class="label">${t("成员")}</div>` + c.members.map((m, i) => `<div class="kv"><div>${esc(m.name)}</div>
+        ${c.vj ? "" : `<div>${t("舞台底图")}</div><textarea id="c_plate" rows="3">${esc(c.stage_plate)}</textarea>
+        <div>${t("画面风格")}</div><textarea id="c_fstyle" rows="2">${esc(c.frame_style)}</textarea>`}</div>
+        ${c.vj ? `<p class="muted">${t("VJ 模式：没有成员和舞台，画面方案在分析完节拍后按段落设计。")}</p>` : `<div class="label">${t("成员")}</div>`}` + c.members.map((m, i) => `<div class="kv"><div>${esc(m.name)}</div>
         <textarea data-m="${i}" rows="3">${esc(m.look)}</textarea></div>`).join("") +
         (c.locations?.length ? `<div class="label">${t("场景（故事模式）")}</div>` + c.locations.map((l, i) => `<div class="kv"><div>${esc(l.key)}</div>
         <textarea data-loc="${i}" rows="2">${esc(l.description)}</textarea></div>`).join("") : "") +
-        `<div class="label">${t("灯光状态")}</div><div class="muted">${c.lights.map((l) => `<b>${esc(l.key)}</b>: ${esc(l.description)}`).join("<br>")}</div>
+        (c.vj ? "" : `<div class="label">${t("灯光状态")}</div>`) + `<div class="muted">${c.lights.map((l) => `<b>${esc(l.key)}</b>: ${esc(l.description)}`).join("<br>")}</div>
         <div class="label">${t("歌词")}</div><textarea id="c_lyrics" rows="18">${esc(c.lyrics)}</textarea>` +
         actionsBar(stage, `<button id="savec">${t("保存修改")}</button><button data-act="regen_concept" data-confirm="${esc(t("重新让 Claude 写概念？当前修改会丢失。"))}">${t("重新生成概念")}</button>`);
     }
@@ -365,13 +368,13 @@ function renderPanel(stage) {
   P.innerHTML = h;
   bindCommon();
   if (stage === "music") bindMusic(st);
-  if (stage === "design") initBoard();
+  if (stage === "design") { if (isVj) initVj(); else initBoard(); }
   if (stage === "assemble") { bindPost(); initPublish(); }
   const save = $("#savec");
   if (save) save.onclick = async () => {
     const nc = structuredClone(c);
-    nc.title = $("#c_title").value; nc.style = $("#c_style").value; nc.stage_plate = $("#c_plate").value;
-    nc.frame_style = $("#c_fstyle").value; nc.lyrics = $("#c_lyrics").value;
+    nc.title = $("#c_title").value; nc.style = $("#c_style").value; nc.stage_plate = $("#c_plate")?.value ?? nc.stage_plate;
+    nc.frame_style = $("#c_fstyle")?.value ?? nc.frame_style; nc.lyrics = $("#c_lyrics").value;
     P.querySelectorAll("[data-m]").forEach((x) => nc.members[+x.dataset.m].look = x.value);
     P.querySelectorAll("[data-loc]").forEach((x) => nc.locations[+x.dataset.loc].description = x.value);
     if (nc.locations?.length) nc.stage_plate = nc.locations[0].description;
@@ -715,6 +718,7 @@ const VMODE_OPTS = [
   { id: "story", name: "故事", desc: "2–4 个场景，跟着歌曲讲一个简单的故事" },
   { id: "visualizer", name: "视觉化", desc: "没有人物，抽象画面跟随音乐" },
   { id: "lyric", name: "歌词视频", desc: "舞台画面 + 卡拉 OK 歌词字幕" },
+  { id: "vj", name: "VJ 视觉（Blender）", desc: "抽象几何与粒子跟着鼓点、低音律动；Blender 渲染，不用 AI 生成视频，快" },
 ];
 const ASPECT_OPTS = [["16:9", "横屏 16:9"], ["9:16", "竖屏 9:16"], ["1:1", "方形 1:1"]];
 const RANGE_OPTS = [["full", "整首歌"], ["chorus", "只做第一段副歌"], ["first45", "前 45 秒"]];
@@ -733,7 +737,7 @@ async function renderNewOpts() {
   document.querySelectorAll("[data-nv]").forEach((b) => b.onclick = () => { newOpts.vmode = b.dataset.nv; renderNewOpts(); });
   document.querySelectorAll("[data-ns]").forEach((b) => b.onclick = () => { newOpts.style = b.dataset.ns || null; renderNewOpts(); });
   document.querySelectorAll("input[name=naspect]").forEach((r) => r.onchange = () => { newOpts.aspect = r.value; });
-  $("#ncast").closest("div").parentElement.style.opacity = newOpts.vmode === "visualizer" ? ".4" : "";
+  $("#ncast").closest("div").parentElement.style.opacity = ["visualizer", "vj"].includes(newOpts.vmode) ? ".4" : "";
 }
 renderNewOpts();
 
@@ -744,7 +748,7 @@ $("#create").onclick = async () => {
   const title = $("#ntitle").value.trim(), brief = $("#nbrief").value.trim(), song_id = $("#nsong").value;
   if (!title || (!brief && !song_id)) return alert(t(song_id ? "请填写名称" : "请填写名称和描述"));
   const mode = document.querySelector("input[name=nmode]:checked").value;
-  const cast_ids = newOpts.vmode === "visualizer" ? [] : [...castPicked];
+  const cast_ids = ["visualizer", "vj"].includes(newOpts.vmode) ? [] : [...castPicked];
   const o = { vmode: newOpts.vmode, style: newOpts.style, aspect: newOpts.aspect, range: $("#nrange").value };
   let r;
   try { r = await api("/api/projects", song_id ? { title, brief, mode, song_id, cast_ids, ...o } : { title, brief, mode, music_source: "yue2", cast_ids, ...o }); }

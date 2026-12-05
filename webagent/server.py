@@ -9,7 +9,7 @@ from pathlib import Path
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 
-from . import brain, cast, design, engine, llm_local, publish, studio, workflows
+from . import brain, cast, design, engine, llm_local, publish, studio, vj, workflows
 
 sys.path.insert(0, str(engine.SCRIPTS))
 import spotify_genres  # noqa: E402
@@ -93,7 +93,7 @@ def create(title: str = Body(...), brief: str = Body(""), mode: str = Body("revi
     if mode not in ("review", "auto"):
         raise HTTPException(400, "mode must be review or auto")
     opts = _check_opts({"vmode": vmode, "style": style or None, "aspect": aspect, "range": rng})
-    if vmode == "visualizer" and cast_ids:
+    if vmode in ("visualizer", "vj") and cast_ids:
         raise HTTPException(400, "a visualizer has no people: don't pick cast members")
     if song_id:
         if not song_obj(song_id).has_audio():
@@ -177,7 +177,14 @@ def project(pid: str, log_lines: int = 200):
         s["prev_state"], s["end_state"] = r.get("prev_state"), r.get("end_state")
     log = (p.dir / "agent.log")
     tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-log_lines:] if log.exists() else []
-    return {"state": st, "shots": shots, "refs": refs, "log": tail, "labels": engine.LABELS,
+    is_vj = ENGINE.is_vj(p)
+    return {"state": st, "shots": shots, "refs": refs, "log": tail,
+            "labels": engine.VJ_LABELS if is_vj else engine.LABELS,
+            "vj": {"plan": p.jload("shots/vj_plan.json"), "templates": vj.TEMPLATES, "cameras": list(vj.CAMERAS),
+                   "sections": [{k: x.get(k) for k in ("index", "name", "start", "end")}
+                                for x in (p.jload("analysis/beats.json") or {}).get("sections", [])],
+                   "bars": [[b["index"], b["start"], b["section_index"]]
+                            for b in (p.jload("analysis/beats.json") or {}).get("bars", [])]} if is_vj else None,
             "stages": engine.STAGES,
             "has_audio": (p.dir / "audio/song.wav").exists(),
             "plate": (p.dir / "shots/plates/stage.png").exists(),
@@ -274,6 +281,41 @@ def board_save(pid: str, rows: list[dict] = Body(..., embed=True)):
         raise HTTPException(400, "; ".join(errors[:8]))
     ENGINE.submit(pid, "apply_board", rows=clean)
     return {"ok": True, "changed": len(design.diff_rows(p.jload("shots/design_rows.json", []), fixed))}
+
+
+@app.post("/api/projects/{pid}/vj")
+def vj_save(pid: str, plan: dict = Body(..., embed=True)):
+    """VJ mode: save the edited plan (rows over the bar grid); preview / render / cut become out of date."""
+    p = proj(pid)
+    if not ENGINE.is_vj(p):
+        raise HTTPException(400, "not a VJ project")
+    beats = p.jload("analysis/beats.json")
+    if not beats:
+        raise HTTPException(400, "analyse the song first")
+    rows = plan.get("rows")
+    if not isinstance(rows, list) or not rows or len(rows) > 200:
+        raise HTTPException(400, "the plan needs rows")
+    try:
+        rows = [vj.clean_row(r) for r in rows]
+    except (KeyError, TypeError, ValueError) as e:
+        raise HTTPException(400, f"bad row: {e}")
+    ENGINE.submit(pid, "vj_save", plan={"idea": str(plan.get("idea") or "")[:500],
+                                        "background": plan.get("background"), "rows": rows})
+    return {"ok": True}
+
+
+@app.post("/api/projects/{pid}/vj/chat")
+def vj_chat(pid: str, message: str = Body(..., embed=True)):
+    p = proj(pid)
+    if not ENGINE.is_vj(p) or not p.jload("shots/vj_plan.json"):
+        raise HTTPException(400, "no VJ plan yet")
+    message = message.strip()[:2000]
+    if not message:
+        raise HTTPException(400, "empty request")
+    if not brain.ready("design"):
+        raise HTTPException(400, "no model for the design task (settings)")
+    ENGINE.submit(pid, "vj_revise", message=message)
+    return {"ok": True}
 
 
 @app.post("/api/projects/{pid}/board/chat")

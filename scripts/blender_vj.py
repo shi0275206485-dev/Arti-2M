@@ -1,0 +1,891 @@
+"""Audio-reactive abstract VJ visuals rendered with Blender EEVEE. Runs INSIDE Blender:
+
+    blender -b --factory-startup -P scripts/blender_vj.py -- --spec shots/vj.json \
+        --curves analysis/vj_curves.json --frames <dir> [--width 1280 --height 720] [--samples 16] \
+        [--start 0 --end 20]
+
+Use scripts/vj_render.py (normal Python) to run this: it finds Blender, encodes the frames and handles stopping.
+
+The spec lists sections [{start, end, template, palette: [hex, ...], intensity 0..1, speed, camera}]; every
+section builds its template scene from code (no .blend files) and is driven frame by frame from the curves of
+scripts/vj_curves.py (kick, beat, bass, vocal, high, level, phase). Frames are numbered on the song's timeline
+(frame = round(t * fps)) so the encoded video lines up with the audio exactly.
+
+Templates: particles (nebula of glowing points), tunnel (neon rings flying past), grid (LED block field with
+kick ripples), orbit (wireframe core with orbiting rings), terrain (synthwave wireframe landscape and striped sun),
+lasers (beam fans switching pattern every bar), cubes (spinning wire / solid cubes), helix (DNA double helix),
+warp (hyperspace streaks), spectrum (radial equalizer).
+"""
+import json
+import math
+import sys
+import time
+from pathlib import Path
+
+import bpy
+import numpy as np
+
+TEMPLATES = ("particles", "tunnel", "grid", "orbit", "terrain", "lasers", "cubes", "helix", "warp", "spectrum")
+
+
+# ---------------------------------------------------------------- helpers
+def hex_rgb(h):
+    h = h.lstrip("#")
+    srgb = [int(h[i:i + 2], 16) / 255 for i in (0, 2, 4)]
+    return tuple((c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4) for c in srgb) + (1.0,)
+
+
+def clear_scene():
+    for ob in list(bpy.data.objects):
+        bpy.data.objects.remove(ob, do_unlink=True)
+    for coll in (bpy.data.meshes, bpy.data.materials, bpy.data.cameras, bpy.data.curves):
+        for x in list(coll):
+            if x.users == 0:
+                coll.remove(x)
+
+
+def link(ob):
+    bpy.context.scene.collection.objects.link(ob)
+    return ob
+
+
+def emit_material(name, palette, mode="random", attr=None, shade=True, facet=False):
+    """Emission material whose colour comes from the palette (a constant colour ramp) picked by the instance's
+    random id ("random"), by a mesh attribute 0..1 ("attr"), or by the object's distance to the camera along -Y
+    ("depth", which also fades far objects). Strength is the node named STR, set every frame.
+    shade (attr mode): dim faces that do not point up. facet (random mode): faces turned away from the camera are
+    dimmer, so flat-lit solids still read as 3D."""
+    m = bpy.data.materials.new(name)
+    nt = m.node_tree if m.node_tree else None
+    if nt is None:
+        m.use_nodes = True
+        nt = m.node_tree
+    nt.nodes.clear()
+    out = nt.nodes.new("ShaderNodeOutputMaterial")
+    em = nt.nodes.new("ShaderNodeEmission")
+    ramp = nt.nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.interpolation = "CONSTANT" if mode != "attr" else "LINEAR"
+    els = ramp.color_ramp.elements
+    cols = [hex_rgb(c) for c in palette] or [(1, 1, 1, 1)]
+    if mode == "attr":   # low values dark, high values through the palette
+        cols = [(0.004, 0.004, 0.01, 1.0)] + cols
+    while len(els) < len(cols):
+        els.new(0.5)
+    for i, c in enumerate(cols):
+        els[i].position = i / len(cols)
+        els[i].color = c
+    strength = nt.nodes.new("ShaderNodeValue")
+    strength.name = "STR"
+    strength.outputs[0].default_value = 3.0
+    mul = nt.nodes.new("ShaderNodeMath")
+    mul.operation = "MULTIPLY"
+    if mode == "attr":
+        a = nt.nodes.new("ShaderNodeAttribute")
+        a.attribute_name = attr
+        nt.links.new(a.outputs["Fac"], ramp.inputs[0])
+        boost = nt.nodes.new("ShaderNodeMath")
+        boost.operation = "MULTIPLY_ADD"
+        boost.inputs[1].default_value = 1.0
+        boost.inputs[2].default_value = 0.05
+        nt.links.new(a.outputs["Fac"], boost.inputs[0])
+        if not shade:
+            nt.links.new(boost.outputs[0], mul.inputs[0])
+    if mode == "attr" and shade:
+        geo = nt.nodes.new("ShaderNodeNewGeometry")   # lit tops, dim sides: the blocks read as blocks
+        nz = nt.nodes.new("ShaderNodeSeparateXYZ")
+        nt.links.new(geo.outputs["Normal"], nz.inputs[0])
+        side = nt.nodes.new("ShaderNodeMapRange")
+        side.inputs["To Min"].default_value = 0.18
+        nt.links.new(nz.outputs["Z"], side.inputs["Value"])
+        both = nt.nodes.new("ShaderNodeMath")
+        both.operation = "MULTIPLY"
+        nt.links.new(boost.outputs[0], both.inputs[0])
+        nt.links.new(side.outputs[0], both.inputs[1])
+        nt.links.new(both.outputs[0], mul.inputs[0])
+    elif mode != "attr":
+        info = nt.nodes.new("ShaderNodeObjectInfo")
+        nt.links.new(info.outputs["Random"], ramp.inputs[0])
+        if mode == "depth":
+            sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+            nt.links.new(info.outputs["Location"], sep.inputs[0])
+            mr = nt.nodes.new("ShaderNodeMapRange")
+            mr.inputs["From Min"].default_value = -60
+            mr.inputs["From Max"].default_value = -4
+            nt.links.new(sep.outputs["Y"], mr.inputs["Value"])
+            nt.links.new(mr.outputs[0], mul.inputs[0])
+        elif facet:
+            lw = nt.nodes.new("ShaderNodeLayerWeight")
+            fr = nt.nodes.new("ShaderNodeMapRange")
+            fr.inputs["To Min"].default_value = 1.0
+            fr.inputs["To Max"].default_value = 0.25
+            nt.links.new(lw.outputs["Facing"], fr.inputs["Value"])
+            nt.links.new(fr.outputs[0], mul.inputs[0])
+        else:
+            mul.inputs[0].default_value = 1.0
+    nt.links.new(strength.outputs[0], mul.inputs[1])
+    nt.links.new(ramp.outputs["Color"], em.inputs["Color"])
+    nt.links.new(mul.outputs[0], em.inputs["Strength"])
+    nt.links.new(em.outputs[0], out.inputs["Surface"])
+    return m
+
+
+def set_strength(mat, v):
+    mat.node_tree.nodes["STR"].outputs[0].default_value = v
+
+
+def mesh_object(name, verts, faces=(), mat=None):
+    me = bpy.data.meshes.new(name)
+    me.from_pydata([tuple(v) for v in verts], [], [tuple(f) for f in faces])
+    ob = link(bpy.data.objects.new(name, me))
+    if mat:
+        me.materials.append(mat)
+    return ob
+
+
+def ico(name, radius, subdiv, mat):
+    bpy.ops.mesh.primitive_ico_sphere_add(radius=radius, subdivisions=subdiv)
+    ob = bpy.context.active_object
+    ob.name = name
+    ob.data.materials.append(mat)
+    return ob
+
+
+def point_instancer(name, n, child):
+    """A vertex cloud whose every vertex shows a copy of `child` (classic vertex instancing): moving thousands of
+    points is one numpy write per frame."""
+    ob = mesh_object(name, np.zeros((n, 3)))
+    ob.instance_type = "VERTS"
+    child.parent = ob
+    child.hide_render = False
+    return ob
+
+
+def write_points(ob, pts):
+    ob.data.vertices.foreach_set("co", pts.astype(np.float32).ravel())
+    ob.data.update()
+
+
+def camera(lens=32):
+    cam = link(bpy.data.objects.new("cam", bpy.data.cameras.new("cam")))
+    cam.data.lens = lens
+    cam.data.clip_end = 400
+    bpy.context.scene.camera = cam
+    return cam
+
+
+def look_at(ob, target):
+    d = (np.array(target) - np.array(ob.location))
+    from mathutils import Vector
+    ob.rotation_euler = Vector(d).to_track_quat("-Z", "Y").to_euler()
+
+
+# ---------------------------------------------------------------- templates
+class Template:
+    def __init__(self, sec, rng):
+        self.sec, self.rng = sec, rng
+        self.pal = sec.get("palette") or ["#ff2bd6", "#00e5ff", "#ffd400"]
+        self.k = float(sec.get("intensity", 0.6))
+        self.speed = float(sec.get("speed", 1.0))
+        self.cam_mode = sec.get("camera") or "orbit"
+
+    def move_camera(self, cam, t, v, radius, height, target=(0, 0, 0)):
+        s = self.speed
+        if self.cam_mode == "push":
+            r = radius * (1.0 - 0.35 * ((t - self.sec["start"]) / max(1, self.sec["end"] - self.sec["start"])))
+            a = 0.15 * math.sin(t * 0.2 * s)
+        elif self.cam_mode == "drift":
+            r, a = radius, 0.35 * math.sin(t * 0.12 * s)
+        else:   # orbit
+            r, a = radius, t * 0.12 * s
+        shake = 0.08 * self.k * v["kick"]
+        cam.location = (r * math.sin(a) + shake * math.sin(t * 40), -r * math.cos(a),
+                        height + 0.6 * math.sin(t * 0.17) + shake * math.cos(t * 37))
+        look_at(cam, target)
+
+    def move_front(self, cam, t, v, dist, height, target=(0, 0, 0)):
+        """Camera in front of a flat scene (on -Y, looking +Y): orbit swings side to side, drift sways a little,
+        push moves closer over the section."""
+        s = self.speed
+        if self.cam_mode == "push":
+            d = dist * (1.0 - 0.3 * ((t - self.sec["start"]) / max(1, self.sec["end"] - self.sec["start"])))
+            a = 0.08 * math.sin(t * 0.2 * s)
+        elif self.cam_mode == "drift":
+            d, a = dist, 0.15 * math.sin(t * 0.15 * s)
+        else:
+            d, a = dist, 0.45 * math.sin(t * 0.1 * s)
+        shake = 0.08 * self.k * v["kick"]
+        cam.location = (target[0] + d * math.sin(a) + shake * math.sin(t * 40), target[1] - d * math.cos(a),
+                        height + 0.5 * math.sin(t * 0.17) + shake * math.cos(t * 37))
+        look_at(cam, target)
+
+
+class Particles(Template):
+    """Nebula: a shell of glowing points breathing with the bass, bursting outward on kicks, drifting in noise."""
+
+    def build(self):
+        n = int(4500 + 3500 * self.k)
+        r = self.rng
+        d = r.normal(size=(n, 3))
+        d /= np.linalg.norm(d, axis=1, keepdims=True)
+        self.dir = d
+        self.rad = 2.5 + 5.5 * r.random(n) ** 0.8
+        self.ph = r.random((n, 3)) * 6.283
+        self.fr = 0.3 + r.random((n, 3)) * 0.7
+        self.mat = emit_material("p", self.pal)
+        self.dot = ico("dot", 0.022, 1, self.mat)
+        self.cloud = point_instancer("cloud", n, self.dot)
+        self.core_mat = emit_material("core", self.pal[:1])
+        self.core = ico("core", 0.6, 3, self.core_mat)
+        self.cam = camera(30)
+
+    def update(self, t, v):
+        s, k = self.speed, self.k
+        wob = 0.35 * np.sin(self.ph + t * self.fr * s)
+        expand = 1 + 0.35 * k * v["kick"] + 0.25 * v["bass"]
+        pts = self.dir * (self.rad * expand)[:, None] + wob * (0.5 + v["level"])
+        a = t * 0.08 * s
+        ca, sa = math.cos(a), math.sin(a)
+        pts = pts @ np.array([[ca, -sa, 0], [sa, ca, 0], [0, 0, 1]])
+        write_points(self.cloud, pts)
+        sc = 0.85 + 0.6 * v["high"] + 0.5 * v["kick"]
+        self.dot.scale = (sc, sc, sc)
+        c = 0.4 + 0.7 * v["bass"] + 0.5 * k * v["kick"]
+        self.core.scale = (c, c, c)
+        set_strength(self.mat, 3 + 4 * v["level"] + 5 * k * v["kick"])
+        set_strength(self.core_mat, 2 + 10 * v["vocal"] + 6 * v["kick"])
+        self.move_camera(self.cam, t, v, 19, 2.5)
+
+
+class Tunnel(Template):
+    """Neon rings rushing past the camera; the flight speeds up on kicks, rings twist with the bar phase."""
+    N, L = 40, 64.0
+
+    def build(self):
+        self.mat = emit_material("ring", self.pal, mode="depth")
+        sides = int(self.rng.choice([4, 6, 64]))
+        self.rings = []
+        for i in range(self.N):
+            bpy.ops.mesh.primitive_torus_add(major_radius=4.0, minor_radius=0.05, major_segments=sides,
+                                             minor_segments=6)
+            ob = bpy.context.active_object
+            ob.rotation_euler = (math.pi / 2, 0, 0)
+            ob.data.materials.append(self.mat)
+            self.rings.append(ob)
+        self.dust_mat = emit_material("dust", self.pal)
+        self.mote = ico("mote", 0.025, 1, self.dust_mat)
+        n = 2500
+        self.dust = point_instancer("dust", n, self.mote)
+        r = self.rng
+        a = r.random(n) * 6.283
+        rad = 1.0 + 2.6 * r.random(n)
+        self.dxz = np.stack([np.cos(a) * rad, np.sin(a) * rad], 1)
+        self.dy = r.random(n) * self.L
+        self.cam = camera(22)
+        self.cam.location = (0, 0, 0)
+        self.cam.rotation_euler = (math.pi / 2, 0, math.pi)   # looking down -Y, into the tunnel
+
+    def update(self, t, v):
+        self.dist = self.speed * (6 * t + 10 * v["clevel"] + 22 * self.k * v["ckick"])
+        sp = self.L / self.N
+        tw = 0.6 * math.sin(t * 0.3) + 0.8 * v["phase"]
+        for i, ob in enumerate(self.rings):
+            y = -((i * sp - self.dist) % self.L) - 2
+            ob.location = (0.25 * math.sin(i * 0.4 + t), y, 0.25 * math.cos(i * 0.3 + t))
+            ob.rotation_euler = (math.pi / 2, i * 0.08 + tw, 0)
+            s = 1 + 0.18 * v["bass"] * (1 if i % 2 else -0.5)
+            ob.scale = (s, s, s)
+        y = -((self.dy - self.dist * 1.3) % self.L) - 1
+        write_points(self.dust, np.stack([self.dxz[:, 0], y, self.dxz[:, 1]], 1))
+        set_strength(self.mat, 6 + 14 * v["level"] + 20 * self.k * v["kick"])
+        set_strength(self.dust_mat, 3 + 8 * v["high"])
+        roll = 0.25 * math.sin(t * 0.21 * self.speed) + 0.06 * self.k * v["kick"] * math.sin(t * 31)
+        self.cam.rotation_euler = (math.pi / 2, roll, math.pi)
+
+
+class Grid(Template):
+    """A floor of LED blocks: heights follow a slow wave plus ripples that leave the centre on every kick."""
+    G = 44
+
+    def build(self):
+        g, sp = self.G, 0.5
+        xs = (np.arange(g) - (g - 1) / 2) * sp
+        cx, cy = np.meshgrid(xs, xs)
+        self.cx, self.cy = cx.ravel(), cy.ravel()
+        self.dist = np.hypot(self.cx, self.cy)
+        w = sp * 0.38
+        corners = np.array([[-w, -w, 0], [w, -w, 0], [w, w, 0], [-w, w, 0],
+                            [-w, -w, 1], [w, -w, 1], [w, w, 1], [-w, w, 1]])
+        faces = [(0, 1, 2, 3), (4, 5, 6, 7), (0, 1, 5, 4), (1, 2, 6, 5), (2, 3, 7, 6), (3, 0, 4, 7)]
+        n = len(self.cx)
+        verts = np.repeat(np.stack([self.cx, self.cy, np.zeros(n)], 1), 8, 0) + np.tile(corners, (n, 1))
+        verts[:, 2] = 0
+        self.top = np.tile([0, 0, 0, 0, 1, 1, 1, 1], n).astype(bool)
+        self.base = verts
+        allf = [tuple(c + 8 * i for c in f) for i in range(n) for f in faces]
+        self.mat = emit_material("led", self.pal, mode="attr", attr="h")
+        self.ob = mesh_object("grid", verts, allf, self.mat)
+        self.attr = self.ob.data.attributes.new("h", "FLOAT", "POINT")
+        self.cam = camera(28)
+        self.fps = None
+
+    def update(self, t, v, hist=None):
+        k = self.k
+        h = 0.15 + 0.5 * v["level"] * (0.5 + 0.5 * np.sin(self.cx * 0.7 + t * 1.3 * self.speed)
+                                        * np.cos(self.cy * 0.6 - t * self.speed))
+        if hist is not None:   # ripple: each block sees the kick envelope from dist/speed seconds ago
+            lag = np.minimum((self.dist / 9.0 * hist["fps"]).astype(int), hist["n"] - 1)
+            h = h + (0.4 + 0.6 * k) * hist["kick"][np.clip(hist["f"] - lag, 0, None)]
+        h = h + 0.8 * v["bass"] * np.exp(-self.dist / 3)
+        hh = np.repeat(h, 8)
+        verts = self.base.copy()
+        verts[self.top, 2] = hh[self.top]
+        self.ob.data.vertices.foreach_set("co", verts.astype(np.float32).ravel())
+        self.attr.data.foreach_set("value", np.clip(hh / 1.6, 0, 1).astype(np.float32))
+        self.ob.data.update()
+        set_strength(self.mat, 1.2 + 2 * v["level"] + 3 * k * v["kick"])
+        self.move_camera(self.cam, t, v, 17, 8.5, (0, 0, -1.5))
+
+
+class Orbit(Template):
+    """A wireframe core that throbs on kicks inside three tilted rings spinning with the music, plus satellites."""
+
+    def build(self):
+        self.core_mat = emit_material("core", self.pal[:2])
+        self.core = ico("core", 1.6, 2, self.core_mat)
+        wf = self.core.modifiers.new("wf", "WIREFRAME")
+        wf.thickness = 0.04
+        self.inner_mat = emit_material("inner", self.pal[-1:])
+        self.inner = ico("inner", 0.7, 3, self.inner_mat)
+        self.ring_mat = emit_material("ring", self.pal)
+        self.rings = []
+        for i in range(3):
+            bpy.ops.mesh.primitive_torus_add(major_radius=2.6 + i * 0.9, minor_radius=0.035,
+                                             major_segments=96, minor_segments=6)
+            ob = bpy.context.active_object
+            ob.data.materials.append(self.ring_mat)
+            self.rings.append(ob)
+        self.sat_mat = emit_material("sat", self.pal)
+        self.sat = ico("sat", 0.05, 1, self.sat_mat)
+        n = 1800
+        self.sats = point_instancer("sats", n, self.sat)
+        r = self.rng
+        self.orb_r = 3.0 + 5.0 * r.random(n)
+        self.orb_a = r.random(n) * 6.283
+        self.orb_w = (0.2 + r.random(n)) * np.where(r.random(n) > 0.5, 1, -1)
+        self.orb_z = r.normal(size=n) * 0.6
+        self.cam = camera(30)
+
+    def update(self, t, v):
+        k, s = self.k, self.speed
+        c = 1 + 0.22 * k * v["kick"] + 0.1 * v["bass"]
+        self.core.scale = (c, c, c)
+        self.core.rotation_euler = (t * 0.2 * s, t * 0.13 * s, t * 0.07 * s)
+        ci = 0.8 + 0.6 * v["vocal"] + 0.3 * v["kick"]
+        self.inner.scale = (ci, ci, ci)
+        for i, ob in enumerate(self.rings):
+            sp = (0.3 + 0.25 * i) * s * (1 + v["level"])
+            ob.rotation_euler = (0.9 + i * 0.6 + t * sp * 0.4, t * sp * 0.3 * (-1) ** i, t * sp)
+        a = self.orb_a + t * self.orb_w * s * (0.6 + v["level"])
+        rr = self.orb_r * (1 + 0.15 * v["bass"])
+        write_points(self.sats, np.stack([np.cos(a) * rr, np.sin(a) * rr,
+                                          self.orb_z + 0.3 * np.sin(a * 3 + t)], 1))
+        set_strength(self.core_mat, 5 + 12 * v["level"] + 14 * k * v["kick"])
+        set_strength(self.inner_mat, 3 + 25 * v["vocal"])
+        set_strength(self.ring_mat, 4 + 10 * v["level"])
+        set_strength(self.sat_mat, 3 + 8 * v["high"])
+        self.move_camera(self.cam, t, v, 14, 3.0)
+
+
+class Terrain(Template):
+    """Synthwave: a wireframe landscape rolling toward the camera (mountains on both sides of a flat valley, rising
+    with the bass and jumping on kicks) under a striped sun that glows with the vocals."""
+    NX, NY, SP = 64, 72, 1.0
+
+    def build(self):
+        nx, ny, sp, r = self.NX, self.NY, self.SP, self.rng
+        xs = (np.arange(nx) - (nx - 1) / 2) * sp
+        ys = -np.arange(ny) * sp
+        X, Y = np.meshgrid(xs, ys)
+        self.x, self.y = X.ravel(), Y.ravel()
+        faces = [(j * nx + i, j * nx + i + 1, (j + 1) * nx + i + 1, (j + 1) * nx + i)
+                 for j in range(ny - 1) for i in range(nx - 1)]
+        self.mat = emit_material("terr", self.pal, mode="attr", attr="h", shade=False)
+        self.ob = mesh_object("terrain", np.stack([self.x, self.y, 0 * self.x], 1), faces, self.mat)
+        wf = self.ob.modifiers.new("wf", "WIREFRAME")
+        wf.thickness = 0.05
+        self.attr = self.ob.data.attributes.new("h", "FLOAT", "POINT")
+        # a dark solid copy just under the wires hides the sun behind the mountains
+        self.solid = link(bpy.data.objects.new("terrain_solid", self.ob.data))
+        self.solid.material_slots[0].link = "OBJECT"
+        self.solid.material_slots[0].material = emit_material("ground", ["#000000"])
+        set_strength(self.solid.material_slots[0].material, 0.0)
+        self.waves = [(r.uniform(0.1, 0.3) * r.choice([-1, 1]), r.uniform(0.06, 0.2), r.uniform(0, 6.283), a)
+                      for a in (1.0, 0.6, 0.35, 0.2)]
+        self.fade = np.clip((self.y + (ny - 1) * sp) / 26, 0, 1)
+        self.mask = np.clip((np.abs(self.x) - 3.5) / 9, 0, 1) ** 1.3
+        # sun: horizontal bands cut out of a disc, the gaps widening toward the horizon
+        R, cy, cz, nb = 17.0, -80.0, 4.0, 22
+        verts, sfaces, zs_all = [], [], []
+        band = 2 * R / nb
+        for j in range(nb):
+            z0 = -R + j * band + 1e-3
+            z1 = z0 + band
+            zm = (z0 + z1) / 2
+            if zm < R * 0.3:
+                z1 -= band * min(0.8, 0.15 + 0.6 * (R * 0.3 - zm) / R)
+            zs = np.linspace(z0, z1, 5)
+            w = np.sqrt(np.maximum(R * R - zs * zs, 0))
+            ring = [(w[i], zs[i]) for i in range(5)] + [(-w[i], zs[i]) for i in reversed(range(5))]
+            sfaces.append(tuple(range(len(verts), len(verts) + len(ring))))
+            verts += [(x, cy, z + cz) for x, z in ring]
+            zs_all += [z for _, z in ring]
+        self.sun_mat = emit_material("sun", list(reversed(self.pal)), mode="attr", attr="h", shade=False)
+        self.sun = mesh_object("sun", verts, sfaces, self.sun_mat)
+        sa = self.sun.data.attributes.new("h", "FLOAT", "POINT")
+        sa.data.foreach_set("value", (0.45 + 0.55 * (np.array(zs_all) + R) / (2 * R)).astype(np.float32))
+        self.cam = camera(24)
+
+    def update(self, t, v):
+        k, s, sp = self.k, self.speed, self.SP
+        d = s * (5 * t + 6 * v["clevel"] + 10 * k * v["ckick"])
+        off = d % sp
+        self.ob.location.y = off
+        self.solid.location = (0, off, -0.08)
+        u = self.y + off - d   # land coordinate: the landscape moves toward +Y
+        h = sum(a * np.sin(fx * self.x + fy * u + p) for fx, fy, p, a in self.waves) / 2.15
+        h = ((h + 1) / 2) ** 2.2 * 8 * self.mask * (0.6 + 0.9 * v["bass"] + 0.5 * k * v["kick"])
+        h += 0.12 * v["level"] * np.sin(0.5 * self.x + 2 * u) * (1 - self.mask)
+        co = np.stack([self.x, self.y, h], 1)
+        self.ob.data.vertices.foreach_set("co", co.astype(np.float32).ravel())
+        self.attr.data.foreach_set("value", ((0.35 + 0.65 * np.clip(h / 6, 0, 1)) * self.fade).astype(np.float32))
+        self.ob.data.update()
+        set_strength(self.mat, 2.5 + 4 * v["level"] + 6 * k * v["kick"])
+        set_strength(self.sun_mat, 1.4 + 1.5 * v["vocal"] + 0.8 * v["level"])
+        sway = {"orbit": 3.0, "drift": 1.2, "push": 0.4}.get(self.cam_mode, 1.2)
+        x = sway * math.sin(t * 0.13 * s)
+        shake = 0.06 * k * v["kick"]
+        hgt = 2.2 + (0.8 * math.sin(t * 0.09 * s) if self.cam_mode != "push" else
+                     1.6 - 1.2 * (t - self.sec["start"]) / max(1, self.sec["end"] - self.sec["start"]))
+        self.cam.location = (x + shake * math.sin(t * 40), 3.0, hgt + shake * math.cos(t * 37))
+        look_at(self.cam, (0.3 * x, -60, 4.0))
+
+
+class Lasers(Template):
+    """A laser show: beams fan out from a row of emitters at the bottom, sweep in the bar, switch formation every
+    bar and blink on the beats; kicks make them flare."""
+
+    def build(self):
+        from mathutils import Matrix
+        n = 2 * int(5 + 5 * self.k)
+        self.mat = emit_material("beam", self.pal)
+        bpy.ops.mesh.primitive_cylinder_add(vertices=8, radius=0.035, depth=80)
+        tmp = bpy.context.active_object
+        me = tmp.data
+        me.transform(Matrix.Translation((0, 0, 40)))   # the beam starts at its origin and points up (+Z)
+        me.materials.append(self.mat)
+        bpy.data.objects.remove(tmp, do_unlink=True)
+        self.xs = np.linspace(-13, 13, n)
+        self.beams = []
+        for i, x in enumerate(self.xs):
+            ob = link(bpy.data.objects.new(f"beam{i}", me))
+            ob.location = (x, 0, -7)
+            self.beams.append(ob)
+        self.src_mat = emit_material("src", self.pal)
+        self.src = ico("src", 0.22, 2, self.src_mat)
+        self.srcs = point_instancer("srcs", n, self.src)
+        write_points(self.srcs, np.stack([self.xs, 0 * self.xs, 0 * self.xs - 7], 1))
+        self.dust_mat = emit_material("dust", self.pal)
+        self.mote = ico("mote", 0.02, 1, self.dust_mat)
+        m = 1500
+        self.dust = point_instancer("dust", m, self.mote)
+        r = self.rng
+        self.dp = np.stack([r.uniform(-25, 25, m), r.uniform(-12, 20, m), r.uniform(-8, 22, m)], 1)
+        self.dph = r.random(m) * 6.283
+        self.cam = camera(26)
+        self.seed = int(r.integers(0, 4))
+
+    def update(self, t, v):
+        k, s, n = self.k, self.speed, len(self.beams)
+        bar, beat = int(v["bar"]), int(v["beatno"])
+        form = (bar + self.seed) % 4
+        sweep = math.sin(2 * math.pi * v["phase"] * (1 if s < 1.2 else 2))
+        for i, ob in enumerate(self.beams):
+            x, u = self.xs[i], i / (n - 1) - 0.5
+            if form == 0:     # fan
+                ry = u * 1.6 + 0.25 * sweep
+            elif form == 1:   # parallel sweep
+                ry = 0.55 * math.sin(t * 1.3 * s + i * 0.25)
+            elif form == 2:   # criss-cross
+                ry = (0.45 + 0.15 * sweep) * (1 if i % 2 else -1)
+            else:             # converge on a point above the stage
+                ry = math.atan2(-x, 18 + 6 * sweep)
+            rx = 0.35 * math.sin(t * 0.6 * s + i * 0.7) * (0.5 + v["level"])
+            on = v["level"] > 0.2 or (i + beat) % 2 == 0
+            if k > 0.5 and form != 3 and (i + beat) % 4 == 0:
+                on = False   # loud parts blink: a different quarter is dark on every beat
+            sc = 1.0 + 1.2 * k * v["kick"] if on else 0.0
+            ob.rotation_euler = (rx, ry, 0)
+            ob.scale = (sc, sc, 1.0 if on else 0.0)
+        wob = 0.4 * np.sin(self.dph + t * 0.5)
+        write_points(self.dust, self.dp + np.stack([wob, 0 * wob, wob], 1))
+        set_strength(self.mat, 8 + 18 * v["level"] + 30 * k * v["kick"])
+        set_strength(self.src_mat, 10 + 30 * v["kick"])
+        set_strength(self.dust_mat, 0.6 + 2 * v["high"])
+        self.move_front(self.cam, t, v, 30, 2.0, (0, 0, 5))
+
+
+class Cubes(Template):
+    """Floating cubes: a cloud of spinning solid and wireframe cubes circling slowly; random cubes pop on every
+    beat and all of them jump on kicks."""
+
+    def build(self):
+        n = int(110 + 130 * self.k)
+        r = self.rng
+        bpy.ops.mesh.primitive_cube_add(size=1)
+        tmp = bpy.context.active_object
+        solid = tmp.data
+        wf = tmp.modifiers.new("wf", "WIREFRAME")
+        wf.thickness = 0.035
+        wire = bpy.data.meshes.new_from_object(tmp.evaluated_get(bpy.context.evaluated_depsgraph_get()))
+        bpy.data.objects.remove(tmp, do_unlink=True)
+        self.solid_mat = emit_material("cube", self.pal, facet=True)
+        self.wire_mat = emit_material("wire", self.pal)
+        solid.materials.append(self.solid_mat)
+        wire.materials.append(self.wire_mat)
+        d = r.normal(size=(n, 3))
+        d /= np.linalg.norm(d, axis=1, keepdims=True)
+        self.pos = d * (2.5 + 11 * r.random(n) ** 0.7)[:, None]
+        self.pos[:, 2] *= 0.6
+        self.size = 0.25 + 1.1 * r.random(n) ** 2.5
+        self.rot0 = r.random((n, 3)) * 6.283
+        self.w = (r.random((n, 3)) - 0.5) * 1.6
+        self.ph = r.random(n) * 6.283
+        self.pop = r.integers(0, 6, n)
+        self.obs = [link(bpy.data.objects.new(f"c{i}", wire if r.random() < 0.45 else solid)) for i in range(n)]
+        self.cam = camera(30)
+
+    def update(self, t, v):
+        k, s = self.k, self.speed
+        a = t * 0.06 * s
+        ca, sa = math.cos(a), math.sin(a)
+        p = self.pos @ np.array([[ca, -sa, 0], [sa, ca, 0], [0, 0, 1]])
+        p[:, 2] += 0.5 * np.sin(self.ph + t * 0.7 * s)
+        rot = self.rot0 + self.w * t * s * (0.7 + 0.8 * v["level"])
+        beat = int(v["beatno"])
+        sc = self.size * (1 + 0.35 * k * v["kick"] + 0.15 * v["bass"])
+        sc = sc * np.where(self.pop == beat % 6, 1 + 0.6 * v["beat"], 1.0)
+        for i, ob in enumerate(self.obs):
+            ob.location = p[i]
+            ob.rotation_euler = rot[i]
+            ob.scale = (sc[i],) * 3
+        set_strength(self.solid_mat, 1.0 + 2 * v["level"] + 3.5 * k * v["kick"])
+        set_strength(self.wire_mat, 3 + 6 * v["high"] + 6 * k * v["kick"])
+        self.move_camera(self.cam, t, v, 22, 3.0)
+
+
+class Helix(Template):
+    """A DNA double helix of glowing points with rungs between the strands, twisting with the music; kicks pulse
+    its radius, the vocals light the rungs."""
+    L = 26.0
+
+    def build(self):
+        r = self.rng
+        self.n = int(700 + 500 * self.k)
+        self.z = np.linspace(-self.L / 2, self.L / 2, self.n)
+        self.mat = emit_material("strand", self.pal)
+        self.dot = ico("dot", 0.07, 1, self.mat)
+        self.strands = point_instancer("strands", 2 * self.n, self.dot)
+        self.rung_mat = emit_material("rung", self.pal[1:] or self.pal)
+        self.rdot = ico("rdot", 0.035, 1, self.rung_mat)
+        self.nr, self.per = 44, 12
+        self.rz = np.linspace(-self.L / 2 + 0.3, self.L / 2 - 0.3, self.nr)
+        self.rungs = point_instancer("rungs", self.nr * self.per, self.rdot)
+        self.star_mat = emit_material("star", self.pal)
+        self.star = ico("star", 0.03, 1, self.star_mat)
+        m = 1500
+        self.stars = point_instancer("stars", m, self.star)
+        d = r.normal(size=(m, 3))
+        d /= np.linalg.norm(d, axis=1, keepdims=True)
+        write_points(self.stars, d * (12 + 18 * r.random(m))[:, None])
+        for ob in (self.strands, self.rungs):
+            ob.rotation_euler = (0.25, 1.25, 0.3)   # lying across the frame, a little tilted
+        self.cam = camera(28)
+
+    def update(self, t, v):
+        k, s = self.k, self.speed
+        tw = t * 0.7 * s * (0.8 + 0.5 * v["level"])
+        rad = 2.3 * (1 + 0.25 * k * v["kick"]) + 0.5 * v["bass"] * np.sin(self.z * 0.7 - t * 3 * s)
+        a = self.z * 0.55 + tw
+        A = np.stack([rad * np.cos(a), rad * np.sin(a), self.z], 1)
+        B = np.stack([rad * np.cos(a + math.pi), rad * np.sin(a + math.pi), self.z], 1)
+        write_points(self.strands, np.concatenate([A, B]))
+        ra = self.rz * 0.55 + tw
+        rr = 2.3 * (1 + 0.25 * k * v["kick"])
+        f = np.linspace(0.12, 0.88, self.per)[None, :, None]
+        pa = np.stack([rr * np.cos(ra), rr * np.sin(ra), self.rz], 1)[:, None, :]
+        rungs = pa * (1 - 2 * f) * np.array([1, 1, 0]) + np.array([0, 0, 1]) * pa
+        write_points(self.rungs, rungs.reshape(-1, 3))
+        self.dot.scale = (1 + 0.6 * v["kick"],) * 3
+        set_strength(self.mat, 3 + 5 * v["level"] + 6 * k * v["kick"])
+        set_strength(self.rung_mat, 1 + 12 * v["vocal"])
+        set_strength(self.star_mat, 1 + 4 * v["high"])
+        self.move_camera(self.cam, t, v, 19, 2.0)
+
+
+class Warp(Template):
+    """Hyperspace: streaks of light rush toward the camera and stretch with the speed; kicks are bursts forward, a
+    glow at the vanishing point breathes with the vocals."""
+    L = 130.0
+
+    def build(self):
+        r = self.rng
+        n = int(2200 + 1800 * self.k)
+        self.mat = emit_material("streak", self.pal, mode="depth")
+        bpy.ops.mesh.primitive_cube_add(size=1)
+        self.streak = bpy.context.active_object
+        self.streak.data.materials.append(self.mat)
+        self.streak.scale = (0.03, 1.0, 0.03)
+        self.cloud = point_instancer("streaks", n, self.streak)
+        a = r.random(n) * 6.283
+        rad = 0.8 + 14 * r.random(n) ** 0.6
+        self.xz = np.stack([np.cos(a) * rad, np.sin(a) * rad], 1)
+        self.y0 = r.random(n) * self.L
+        self.glow_mat = emit_material("glow", self.pal[:1])
+        self.glow = ico("glow", 3.0, 3, self.glow_mat)
+        self.glow.location = (0, -self.L - 10, 0)
+        self.cam = camera(24)
+        self.cam.location = (0, 0, 0)
+
+    def update(self, t, v):
+        k, s = self.k, self.speed
+        dist = s * (12 * t + 25 * v["clevel"] + 45 * k * v["ckick"])
+        vel = s * (12 + 25 * v["level"] + 45 * k * v["kick"])
+        y = -((self.y0 - dist) % self.L) - 1
+        write_points(self.cloud, np.stack([self.xz[:, 0], y, self.xz[:, 1]], 1))
+        ln = 0.6 + 0.12 * vel
+        self.streak.scale = (0.03, ln, 0.03)
+        g = 1 + 0.4 * v["vocal"] + 0.3 * k * v["kick"]
+        self.glow.scale = (g, g, g)
+        set_strength(self.mat, 4 + 8 * v["level"] + 12 * k * v["kick"])
+        set_strength(self.glow_mat, 2 + 10 * v["vocal"] + 4 * v["level"])
+        sway = {"orbit": 0.5, "drift": 0.25, "push": 0.1}.get(self.cam_mode, 0.25)
+        roll = sway * math.sin(t * 0.15 * s) + 0.05 * k * v["kick"] * math.sin(t * 31)
+        self.cam.rotation_euler = (math.pi / 2 + 0.06 * math.sin(t * 0.11 * s), roll, math.pi)
+
+
+class Spectrum(Template):
+    """A radial equalizer: a ring of bars around a pulsing disc. The bars at the top follow the bass, the sides the
+    vocals and the bottom the hi-hats; the ring turns slowly and flares on kicks."""
+    NB, R0 = 120, 3.2
+
+    def build(self):
+        r, nb = self.rng, self.NB
+        self.ang = np.arange(nb) / nb * 2 * math.pi
+        w = math.pi / nb * 0.55
+        verts, faces = [], []
+        for i, a in enumerate(self.ang):
+            for da in (-w, w):
+                verts.append((math.cos(a + da), 0.0, math.sin(a + da)))
+            for da in (w, -w):
+                verts.append((math.cos(a + da), 0.0, math.sin(a + da)))
+            faces.append(tuple(range(4 * i, 4 * i + 4)))
+        self.unit = np.array(verts)               # direction of each corner
+        self.outer = np.tile([0, 0, 1, 1], nb).astype(bool)
+        u = np.abs(((self.ang - math.pi / 2 + math.pi) % (2 * math.pi)) - math.pi) / math.pi   # 0 top .. 1 bottom
+        self.wb = np.exp(-(u / 0.3) ** 2)
+        self.wv = np.exp(-((u - 0.5) / 0.22) ** 2)
+        self.wh = np.exp(-((u - 1) / 0.3) ** 2)
+        self.ph = r.random(nb) * 6.283
+        self.mat = emit_material("bars", self.pal, mode="attr", attr="h", shade=False)
+        self.ob = mesh_object("bars", verts, faces, self.mat)
+        self.attr = self.ob.data.attributes.new("h", "FLOAT", "POINT")
+        self.ring_mat = emit_material("ring", self.pal[:1])
+        bpy.ops.mesh.primitive_torus_add(major_radius=self.R0 - 0.25, minor_radius=0.05, major_segments=128,
+                                         minor_segments=6, rotation=(math.pi / 2, 0, 0))
+        self.ring = bpy.context.active_object
+        self.ring.data.materials.append(self.ring_mat)
+        self.core_mat = emit_material("core", self.pal[-1:])
+        self.core = ico("core", 1.6, 4, self.core_mat)
+        self.dust_mat = emit_material("dust", self.pal)
+        self.mote = ico("mote", 0.03, 1, self.dust_mat)
+        m = 900
+        self.dust = point_instancer("dust", m, self.mote)
+        self.dd = r.normal(size=(m, 3)) * np.array([1, 0.2, 1])
+        self.dd /= np.linalg.norm(self.dd, axis=1, keepdims=True)
+        self.dr = 4 + 14 * r.random(m)
+        self.cam = camera(32)
+
+    def update(self, t, v):
+        k, s = self.k, self.speed
+        val = (v["bass"] * self.wb + v["vocal"] * self.wv + 1.2 * v["high"] * self.wh
+               + 0.3 * v["level"] * (0.5 + 0.5 * np.sin(t * 7 * s + self.ph)) + 0.5 * k * v["kick"] * self.wb)
+        ln = 0.15 + 4.2 * np.clip(val, 0, 1.4)
+        rad = np.where(self.outer, self.R0 + np.repeat(ln, 4), self.R0)
+        rot = t * 0.05 * s
+        c, sn = math.cos(rot), math.sin(rot)
+        x, z = self.unit[:, 0] * c - self.unit[:, 2] * sn, self.unit[:, 0] * sn + self.unit[:, 2] * c
+        co = np.stack([x * rad, 0 * x, z * rad], 1)
+        self.ob.data.vertices.foreach_set("co", co.astype(np.float32).ravel())
+        self.attr.data.foreach_set("value", np.where(self.outer, np.clip(np.repeat(ln, 4) / 4, 0.25, 1), 0.2)
+                                   .astype(np.float32))
+        self.ob.data.update()
+        cs = 0.8 + 0.25 * v["bass"] + 0.25 * k * v["kick"]
+        self.core.scale = (cs, cs, cs)
+        self.ring.scale = (1 + 0.06 * v["kick"],) * 3
+        dr = self.dr * (1 + 0.2 * k * v["kick"]) + 0.5 * np.sin(t * 0.4 + self.dr)
+        write_points(self.dust, self.dd * dr[:, None])
+        set_strength(self.mat, 3 + 4 * v["level"] + 6 * k * v["kick"])
+        set_strength(self.ring_mat, 4 + 10 * v["kick"])
+        set_strength(self.core_mat, 0.6 + 4 * v["vocal"] + 2 * k * v["kick"])
+        set_strength(self.dust_mat, 1 + 4 * v["high"])
+        self.move_front(self.cam, t, v, 21, 0.0)
+
+
+CLASSES = {"particles": Particles, "tunnel": Tunnel, "grid": Grid, "orbit": Orbit, "terrain": Terrain,
+           "lasers": Lasers, "cubes": Cubes, "helix": Helix, "warp": Warp, "spectrum": Spectrum}
+
+
+# ---------------------------------------------------------------- scene / render setup
+def setup_scene(spec, W, H, fps, samples):
+    sc = bpy.context.scene
+    sc.render.engine = "BLENDER_EEVEE"
+    sc.render.resolution_x, sc.render.resolution_y, sc.render.resolution_percentage = W, H, 100
+    sc.render.fps = fps
+    sc.render.use_lock_interface = True
+    sc.render.film_transparent = False
+    sc.eevee.taa_render_samples = samples
+    sc.eevee.use_raytracing = False
+    sc.eevee.use_shadows = False
+    vs = sc.view_settings
+    for vt, looks in (("AgX", ("AgX - Punchy", "Punchy")), ("Filmic", ("High Contrast",))):
+        try:
+            vs.view_transform = vt
+        except Exception:
+            continue
+        for lk in looks:
+            try:
+                vs.look = lk
+                break
+            except Exception:
+                pass
+        break
+    print(f"vj: colour {vs.view_transform} / {vs.look}", flush=True)
+    img = sc.render.image_settings
+    img.media_type = "IMAGE"
+    img.file_format = "JPEG"
+    img.quality = 93
+    world = sc.world or bpy.data.worlds.new("w")
+    sc.world = world
+    if not world.node_tree:
+        world.use_nodes = True
+    bg = world.node_tree.nodes.get("Background")
+    bg.inputs[0].default_value = hex_rgb(spec.get("background") or "#040208")
+    bg.inputs[1].default_value = 1.0
+    # bloom: compositor glare on the render
+    ng = bpy.data.node_groups.new("vj_comp", "CompositorNodeTree")
+    ng.interface.new_socket("Image", in_out="OUTPUT", socket_type="NodeSocketColor")
+    rl = ng.nodes.new("CompositorNodeRLayers")
+    gl = ng.nodes.new("CompositorNodeGlare")
+    gl.name = "GLARE"
+    for key, val in (("Type", "Bloom"), ("Quality", "Medium"), ("Threshold", 0.7), ("Strength", 0.9),
+                     ("Size", 0.6)):
+        try:
+            gl.inputs[key].default_value = val
+        except Exception as e:
+            print(f"glare {key}: {e}")
+    out = ng.nodes.new("NodeGroupOutput")
+    ng.links.new(rl.outputs["Image"], gl.inputs["Image"])
+    ng.links.new(gl.outputs[0], out.inputs[0])
+    sc.compositing_node_group = ng
+    return sc, bg, gl
+
+
+def main():
+    argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--spec", required=True)
+    ap.add_argument("--curves", required=True)
+    ap.add_argument("--frames", required=True, help="directory for the rendered JPEG frames")
+    ap.add_argument("--width", type=int, default=1280)
+    ap.add_argument("--height", type=int, default=720)
+    ap.add_argument("--samples", type=int, default=16)
+    ap.add_argument("--start", type=float)
+    ap.add_argument("--end", type=float)
+    ap.add_argument("--no-overwrite", action="store_true", help="skip frames whose file exists (resume)")
+    args = ap.parse_args(argv)
+
+    spec = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+    cv = json.loads(Path(args.curves).read_text(encoding="utf-8"))
+    fps, n = cv["fps"], cv["frames"]
+    curves = {k: np.array(cv[k], dtype=float) for k in ("kick", "beat", "bass", "vocal", "high", "level", "phase")}
+    ph = curves["phase"]   # bar / beat counters and running sums: templates stay stateless (resume-safe)
+    curves["bar"] = np.concatenate([[0], np.cumsum(np.diff(ph) < -0.5)]).astype(float)
+    curves["beatno"] = curves["bar"] * 4 + np.floor(np.clip(ph, 0, 0.999) * 4)
+    curves["clevel"] = np.cumsum(curves["level"]) / fps
+    curves["ckick"] = np.cumsum(curves["kick"]) / fps
+    frames_dir = Path(args.frames)
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    sc, bg, glare = setup_scene(spec, args.width, args.height, fps, args.samples)
+    bg_base = hex_rgb(spec.get("background") or "#040208")
+    t_from = args.start if args.start is not None else 0.0
+    t_to = min(args.end if args.end is not None else cv["duration"], cv["duration"])
+    f_from, f_to = round(t_from * fps), round(t_to * fps)   # [f_from, f_to)
+    rng = np.random.default_rng(int(spec.get("seed", 7)))
+    total = sum(max(0, min(round(s["end"] * fps), f_to) - max(round(s["start"] * fps), f_from))
+                for s in spec["sections"])
+    done, t0 = 0, time.time()
+    if args.no_overwrite:
+        sc.render.use_overwrite = False
+        done = sum(1 for f in range(f_from, f_to) if (frames_dir / f"f_{f:05d}.jpg").exists())
+    skipped = done
+    print(f"vj: {len(spec['sections'])} sections, frames {f_from}-{f_to - 1} ({total}), {args.width}x{args.height}, "
+          f"{args.samples} samples", flush=True)
+
+    for si, sec in enumerate(spec["sections"]):
+        a, b = max(round(sec["start"] * fps), f_from), min(round(sec["end"] * fps), f_to)
+        if b <= a:
+            continue
+        clear_scene()
+        tpl = CLASSES.get(sec.get("template"), Particles)(sec, rng)
+        tpl.build()
+        intensity = float(sec.get("intensity", 0.6))
+        state = {"start": sec["start"]}
+
+        def frame_update(scene, depsgraph=None, tpl=tpl, state=state):
+            f = scene.frame_current
+            fi = min(max(f, 0), n - 1)
+            t = f / fps
+            v = {k: float(c[fi]) for k, c in curves.items()}
+            if isinstance(tpl, Grid):
+                tpl.update(t, v, {"kick": curves["kick"], "f": fi, "fps": fps, "n": n})
+            else:
+                tpl.update(t, v)
+            flash = max(0.0, 1 - (t - state["start"]) / 0.35) if si > 0 else 0.0   # section change: brief flash
+            lift = 0.6 * intensity * v["kick"] + 6 * flash
+            bg.inputs[0].default_value = tuple(min(1, c * (1 + 3 * lift)) for c in bg_base[:3]) + (1,)
+            glare.inputs["Strength"].default_value = 0.7 + 0.6 * intensity * v["kick"] + 0.5 * flash
+
+        bpy.app.handlers.frame_change_pre.clear()
+        bpy.app.handlers.frame_change_pre.append(frame_update)
+        sc.frame_start, sc.frame_end = a, b - 1
+        sc.render.filepath = str(frames_dir / "f_#####")
+        ts = time.time()
+
+        def on_post(scene, depsgraph=None):
+            nonlocal done
+            done += 1
+            if done % 120 == 0 or done == total:
+                per = (time.time() - t0) / max(1, done - skipped)
+                print(f"vj: frame {done}/{total} ({per:.2f}s/frame, ~{per * (total - done):.0f}s left)", flush=True)
+
+        bpy.app.handlers.render_post.clear()
+        bpy.app.handlers.render_post.append(on_post)
+        bpy.ops.render.render(animation=True)
+        print(f"vj: section {si + 1}/{len(spec['sections'])} {sec.get('name', '')} [{sec.get('template')}] "
+              f"{(b - a)} frames in {time.time() - ts:.1f}s", flush=True)
+    print(f"vj: done {total} frames in {time.time() - t0:.1f}s", flush=True)
+
+
+if __name__ == "__main__":
+    main()

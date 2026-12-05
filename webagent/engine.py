@@ -20,7 +20,7 @@ from pathlib import Path
 
 import psutil
 
-from . import brain, cast, design, llm_local, studio
+from . import brain, cast, design, llm_local, studio, vj
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -33,6 +33,8 @@ CHECKPOINTS = {"concept", "music", "refs", "design", "frames", "videos"}
 LABELS = {"concept": "Concept & lyrics", "music": "Song", "analysis": "Beat / section analysis",
           "refs": "Member reference portraits", "design": "Shot design", "frames": "First frames + QC",
           "videos": "Video clips + QC", "assemble": "Final cut"}
+VJ_LABELS = {**LABELS, "refs": "Members (none in VJ mode)", "design": "VJ plan", "frames": "Low-res preview",
+             "videos": "Blender render"}
 MAX_QC_RETRIES = 2
 QC_GIVE_UP = 3            # consecutive QC errors after which the round stops (the model is unavailable)
 # Free RAM (GB) wanted before a ComfyUI session starts (machine has 32GB; LTX leaves ~4GB free while rendering,
@@ -42,7 +44,8 @@ RAM_FRAMES_GB = 10
 RAM_VIDEOS_GB = 16
 RAM_LOW_GB = 2.5     # logged once per run when free RAM falls below this while a script runs
 # Creation options (project st["opts"]): video mode, style preset, aspect ratio, part of the song.
-VMODES = ("stage", "story", "visualizer", "lyric")   # lyric = stage visuals + karaoke captions on
+VMODES = ("stage", "story", "visualizer", "lyric", "vj")   # lyric = stage visuals + karaoke captions on;
+# vj = abstract audio-reactive visuals rendered by Blender EEVEE (webagent/vj.py, scripts/blender_vj.py): no ComfyUI
 # frame (Qwen) / video (LTX) / output sizes per aspect ratio; 16:9 = the scripts' own defaults (no arguments)
 ASPECTS = {"16:9": None,
            "9:16": {"frame": (768, 1344), "video": (704, 1280), "out": (720, 1280)},
@@ -356,7 +359,7 @@ class Engine:
 
     def _complete(self, p, stage):
         st = p.load()
-        if st["mode"] == "review" and stage in CHECKPOINTS:
+        if st["mode"] == "review" and stage in CHECKPOINTS and not (stage == "refs" and self.is_vj(p)):
             p.set_stage(stage, "waiting", "waiting for your review")
             p.log(f"{stage}: ready for review")
         else:
@@ -474,7 +477,9 @@ class Engine:
     # ================================================================ stages
     def stage_concept(self, p):
         st = p.load()
-        if not st["concept"]:
+        if not st["concept"] and self.is_vj(p):
+            self.vj_concept(p)
+        if not st["concept"] and not self.is_vj(p):
             song = self.library_song(p)
             p.log(f"asking {brain.who('concept')} for a concept" + (f" for the song '{song['title']}'..." if song else "..."))
             members = [cast.member(cid) for cid in st.get("cast") or []]
@@ -695,6 +700,8 @@ class Engine:
         p.log(f"refs: {name} -> candidate {k} ({reason})")
 
     def stage_design(self, p):
+        if self.is_vj(p):
+            return self.vj_design(p)
         st = p.load()
         c = st["concept"]
         beats = p.jload("analysis/beats.json")
@@ -763,6 +770,94 @@ class Engine:
         for key, made in want.items():
             (p.dir / f"shots/plates/{key}.prompt.txt").write_text(made, encoding="utf-8")
 
+    # -------- VJ mode (Blender)
+    def is_vj(self, p):
+        return self.opts(p)["vmode"] == "vj"
+
+    def vj_concept(self, p):
+        """VJ: no members, stage or lights. A library song is used as it is (no model call); a song made in the
+        project still needs title / style / lyrics, written like a visualizer concept."""
+        st, song = p.load(), self.library_song(p)
+        if song:
+            c = {"title": song.get("title") or st["title"], "style": song.get("style") or "",
+                 "lyrics": song.get("lyrics") or ""}
+            p.log(f"concept: VJ mode, song '{c['title']}' as it is; the visuals are planned after the analysis")
+        else:
+            p.log(f"asking {brain.who('concept')} for title, style and lyrics (VJ mode)...")
+            c = brain.concept(st["brief"], None, [], "visualizer", None)
+        c.update(members=[], frame_style="", video_style="", stage_plate="", lights=[], vj=True)
+        p.update(lambda s: s.__setitem__("concept", c))
+
+    def vj_design(self, p, feedback=None):
+        """Audio curves for Blender + the model's plan over the bar grid -> shots/vj_plan.json + shots/vj.json."""
+        beats = p.jload("analysis/beats.json")
+        self.sh(p, [SCRIPTS / "vj_curves.py"])
+        rng = self.bar_range(p, beats)
+        st, song = p.load(), self.library_song(p)
+        ctx = {"title": (st["concept"] or {}).get("title"), "style": (st["concept"] or {}).get("style"),
+               "brief": st.get("brief"), "instrumental": bool(song and song.get("instrumental"))}
+        try:
+            p.log(f"asking {brain.who('design')} for the VJ plan...")
+            plan = brain.vj_design(vj.bars_text(beats, rng), ctx, vj.TEMPLATES, vj.CAMERAS, feedback)
+        except Exception as e:
+            if feedback:
+                raise
+            p.log(f"design: VJ plan from the model failed ({e}); using the default plan from section energy")
+            plan = vj.default_plan(beats, rng)
+        self.vj_write(p, plan, beats)
+
+    def vj_write(self, p, plan, beats=None):
+        beats = beats or p.jload("analysis/beats.json")
+        plan, notes = vj.normalize(plan, beats, self.bar_range(p, beats))
+        for n in notes:
+            p.log(f"  vj plan: {n}")
+        (p.dir / "shots").mkdir(exist_ok=True)
+        (p.dir / "shots/vj_plan.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False), encoding="utf-8")
+        (p.dir / "shots/vj.json").write_text(json.dumps(vj.spec(plan, beats), indent=1), encoding="utf-8")
+        p.log(f"vj plan: {len(plan['rows'])} parts - " + ", ".join(
+            f"{r['first_bar']}-{r['last_bar']} {r['template']}" for r in plan["rows"]))
+        if plan.get("idea"):
+            p.log(f"  idea: {plan['idea']}")
+
+    def vj_render(self, p, preview):
+        """Blender render of shots/vj.json: a low-res preview with the song, or the full-size picture."""
+        self.comfy(p, "stop")   # free the GPU (and the local LLM) for Blender
+        w, h = vj.VJ_SIZES[self.opts(p)["aspect"]]
+        out = f"clips/vj/{'preview' if preview else 'vj'}_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+        self.sh(p, [SCRIPTS / "vj_render.py", "--out", out, "--width", w, "--height", h]
+                + (["--preview"] if preview else []) + self.time_args(p))
+        key = "preview" if preview else "render"
+        p.update(lambda s: s.setdefault("vj", {}).__setitem__(key, out))
+
+    def vj_assemble(self, p):
+        src = (p.load().get("vj") or {}).get("render")
+        if not src or not (p.dir / src).exists():
+            raise NeedsUser("the Blender render is missing: run the render step first")
+        w, h = vj.VJ_SIZES[self.opts(p)["aspect"]]
+        out = f"output/mv_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+        self.sh(p, [SCRIPTS / "assemble.py", "--video", src, "--audio", "audio/song.wav", "--out", out,
+                    "--width", w, "--height", h] + self.time_args(p) + self.post_args(p))
+        p.update(lambda s: s.__setitem__("final", out))
+        p.log(f"final cut: {out}")
+
+    def task_vj_revise(self, p, message):
+        """'Change the plan' in words: the model rewrites the whole plan; the user then previews it."""
+        cur = p.jload("shots/vj_plan.json") or {}
+        self.vj_design(p, f"{message}\n\nCurrent plan:\n{json.dumps(cur, ensure_ascii=False)}")
+        self._vj_invalidate(p)
+
+    def task_vj_save(self, p, plan):
+        self.vj_write(p, plan)
+        self._vj_invalidate(p)
+
+    def _vj_invalidate(self, p):
+        """A changed plan makes the preview / render / cut out of date (the files are kept)."""
+        def f(s):
+            for k in ("frames", "videos", "assemble"):
+                if s["stages"][k]["status"] in ("done", "waiting"):
+                    s["stages"][k].update(status="pending", msg="")
+        p.update(f)
+
     # -------- creation options
     def opts(self, p):
         return {**DEFAULT_OPTS, **(p.load().get("opts") or {})}
@@ -793,15 +888,15 @@ class Engine:
             self.sh(p, [SCRIPTS / "beat_fx.py", "--pulse", fx.get("pulse") or 0, "--punch", fx.get("punch") or 0,
                         "--where", fx.get("where") or "all"])
             args += ["--fx", "analysis/fx.json"]
-        up = UPSCALE.get(o["aspect"]) if post.get("upscale") else None
+        up = UPSCALE.get(o["aspect"]) if post.get("upscale") and o["vmode"] != "vj" else None   # VJ: rendered full size
         if up:
             args += ["--upscale", up]
         if post.get("grade") and post["grade"] != "none":
             args += ["--grade", post["grade"]]
         if post["captions"].get("on"):
             if (p.dir / "lyrics.txt").exists() and (p.dir / "lyrics.txt").read_text(encoding="utf-8").strip():
-                w, h = (int(x) for x in up.split("x")) if up else \
-                    (ASPECTS[o["aspect"]] or {"out": (1280, 720)})["out"]
+                w, h = (int(x) for x in up.split("x")) if up else vj.VJ_SIZES[o["aspect"]] if o["vmode"] == "vj" \
+                    else (ASPECTS[o["aspect"]] or {"out": (1280, 720)})["out"]
                 self.sh(p, [SCRIPTS / "captions.py", "--style", post["captions"].get("style", "classic"),
                             "--width", w, "--height", h, "--out", "output/captions.ass"] + self.time_args(p))
                 args += ["--captions", "output/captions.ass"]
@@ -997,6 +1092,8 @@ class Engine:
 
     # -------- frames
     def stage_frames(self, p):
+        if self.is_vj(p):
+            return self.vj_render(p, preview=True)
         self.need_ram(p, RAM_FRAMES_GB, "first frames")
         self.ensure_comfy(p)
         idx = p.jload("shots/frames/index.json", {})
@@ -1015,6 +1112,8 @@ class Engine:
 
     # -------- videos
     def stage_videos(self, p):
+        if self.is_vj(p):
+            return self.vj_render(p, preview=False)
         cidx = p.jload("clips/index.json", {})
         todo = [s for s in self.shots(p) if s["id"] not in cidx]
         self.render_clips(p, [s["id"] for s in todo], 0)
@@ -1182,6 +1281,8 @@ class Engine:
 
     def stage_assemble(self, p):
         self.comfy(p, "stop")
+        if self.is_vj(p):
+            return self.vj_assemble(p)
         out = f"output/mv_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
         self.sh(p, [SCRIPTS / "assemble.py", "--shots", "shots/shots.json", "--audio", "audio/song.wav",
                     "--out", out, "--filler", self.filler(p)] + self.size_args(p, "out") + self.time_args(p)

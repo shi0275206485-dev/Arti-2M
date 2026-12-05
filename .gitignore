@@ -3,6 +3,7 @@
 .spotify/
 .youtube/
 .llm/
+.blender/
 .env
 *.key
 

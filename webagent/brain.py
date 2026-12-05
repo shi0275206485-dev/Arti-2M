@@ -587,6 +587,51 @@ def design(bars_text, members, lights, feedback=None, context=None):
     return _design_call(DESIGN_SYSTEM, content, context)
 
 
+# ---------------------------------------------------------------- VJ mode (Blender abstract visuals)
+VJ_SYSTEM = """You are a VJ designing abstract, audio-reactive visuals for a whole song. They are rendered by
+Blender from fixed procedural templates; every template already reacts to the kick drum, bass, hi-hats, vocals
+and loudness on its own. You choose, over the bar grid, which template plays, its colours and how hard it hits.
+
+Templates:
+{templates}
+Cameras: {cameras}
+
+Rules:
+- rows cover every bar of the grid exactly once, in order (first_bar..last_bar inclusive, no gaps, no overlaps).
+- Change the template at section boundaries; a long section (16+ bars) may be split once at a 4- or 8-bar
+  boundary. Rows are at least 4 bars long, except a short section that is shorter than that.
+- Do not use the same template in two neighbouring rows. Use variety: with 6+ rows use at least 5 different
+  templates; pick the ones that fit the song's style (e.g. terrain for retro / synthwave, lasers and warp for EDM).
+- Energy drives the choice (each template says which energy it suits): quiet intro / outro / breakdown -> a calm
+  template, intensity 0.2-0.5, speed 0.6-0.9; verses -> medium (0.4-0.7); choruses / drops -> a high-energy
+  template, intensity 0.8-1.0, speed 1.2-1.6. Repeated choruses keep the same template but the last one is the
+  most intense.
+- palette: 2-4 saturated neon hex colours (#rrggbb) per row. Build ONE colour story for the song (2-3 related
+  palettes that come back, e.g. verses cool, choruses hot); avoid white and pastel. background: a very dark hex.
+- Follow the user's visual idea if there is one (colours, mood). idea: one sentence describing the plan."""
+
+VJ_SCHEMA = _obj({"idea": S, "background": S, "rows": {"type": "array", "items": _obj({
+    "first_bar": {"type": "integer"}, "last_bar": {"type": "integer"},
+    "template": {"type": "string", "enum": ["particles", "orbit", "helix", "terrain", "cubes", "spectrum", "tunnel",
+                                           "grid", "lasers", "warp"]},
+    "palette": {"type": "array", "items": S}, "intensity": {"type": "number"}, "speed": {"type": "number"},
+    "camera": {"type": "string", "enum": ["orbit", "push", "drift"]}})}})
+
+
+def vj_design(sections_text, context, templates, cameras, feedback=None):
+    """context: {title, style, brief, instrumental}. Returns {idea, background, rows}."""
+    system = VJ_SYSTEM.format(templates="\n".join(f"- {k}: {v}" for k, v in templates.items()),
+                              cameras=", ".join(f"{k} ({v})" for k, v in cameras.items()))
+    text = (f"Song: {context.get('title') or '(untitled)'}\nStyle: {context.get('style') or '(unknown)'}\n"
+            f"Visual idea from the user: {context.get('brief') or '(none: follow the music)'}\n"
+            + ("The song is instrumental.\n" if context.get("instrumental") else "")
+            + f"\nSections over the bar grid:\n{sections_text}")
+    if feedback:
+        text += f"\n\nThe user asks for these changes to the previous plan:\n{feedback}"
+    return _call(system, [{"type": "text", "text": text}], VJ_SCHEMA, effort="medium", max_tokens=16000,
+                 task="design")
+
+
 # ---------------------------------------------------------------- reference pick
 PICK_SCHEMA = _obj({"best": {"type": "integer"}, "reason": S})
 
