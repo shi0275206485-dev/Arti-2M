@@ -27,9 +27,11 @@ async function refreshStatus() {
   } catch (e) { /* server restarting */ }
 }
 
+let projList = [];
+const projHash = (id) => (projList.find((p) => p.id === id)?.vmode === "vj" ? "#vj/" : "#mv/") + encodeURIComponent(id);
 async function refreshList() {
-  const list = await api("/api/projects");
-  const cards = list.map((p) => {
+  const list = projList = await api("/api/projects");
+  const card = (p) => {
     const st = Object.values(p.stages);
     const done = st.filter((x) => x === "done").length;
     const flag = st.includes("error") ? "出错" : st.includes("waiting") ? "等待确认" : st.includes("running") ? "进行中" : "";
@@ -40,10 +42,14 @@ async function refreshList() {
       <div class="st">${esc(p.title)}</div>
       <div class="bar"><i style="width:${Math.round(100 * done / st.length)}%"></i></div>
       <div class="sub">${t("{0}/{1} 步", done, st.length)} · ${p.mode === "auto" ? t("全自动") : t("确认模式")}</div></div>`;
-  });
-  $("#plist").innerHTML = cards.join("") || `<p class="muted">${t("还没有 MV 项目：去「MV 制作」新建一个。")}</p>`;
-  $("#hprojs").innerHTML = cards.slice(0, 4).join("") || `<p class="muted">${t("还没有 MV 项目。")}</p>`;
-  document.querySelectorAll("#plist .pcard, #hprojs .pcard").forEach((c) => c.onclick = (e) => {
+  };
+  // VJ projects (Blender) live in the VJ section, everything else in the MV section
+  const mvs = list.filter((p) => p.vmode !== "vj").map(card), vjs = list.filter((p) => p.vmode === "vj").map(card);
+  $("#plist").innerHTML = mvs.join("") || `<p class="muted">${t("还没有 MV 项目：去「MV 制作」新建一个。")}</p>`;
+  $("#hprojs").innerHTML = mvs.slice(0, 4).join("") || `<p class="muted">${t("还没有 MV 项目。")}</p>`;
+  $("#vlist").innerHTML = vjs.join("") || `<p class="muted">${t("还没有 VJ 项目：去「VJ 制作」新建一个。")}</p>`;
+  $("#hvjs").innerHTML = vjs.slice(0, 4).join("") || `<p class="muted">${t("还没有 VJ 项目。")}</p>`;
+  document.querySelectorAll("#plist .pcard, #hprojs .pcard, #vlist .pcard, #hvjs .pcard").forEach((c) => c.onclick = (e) => {
     const del = e.target.closest("[data-del]");
     if (del) { e.stopPropagation(); deleteItem("mv", del.dataset.del, del.dataset.title); return; }
     select(c.dataset.id);
@@ -53,16 +59,144 @@ async function refreshList() {
 // ---------- cast library: members (name, look, confirmed portrait) reused across MVs
 let castList = [];
 const castPicked = new Set();
+// categories (ids match cast.CATEGORIES); the filter is remembered per list
+const CAST_CATS = [["human", "人物"], ["cartoon", "卡通"], ["animal", "动物"], ["creature", "奇幻生物"], ["object", "物件拟人"], ["other", "其他"]];
+const castFilter = { lib: "all", pick: "all" };
+try { Object.assign(castFilter, JSON.parse(localStorage.getItem("mv_castfilter") || "{}")); } catch (_) { /* no storage */ }
+const catName = (id) => t((CAST_CATS.find((c) => c[0] === id) || [, "其他"])[1]);
+function castChips(where) {   // "全部 (n)" + every category that has members, as filter chips
+  const n = (id) => castList.filter((c) => c.category === id).length;
+  const cats = CAST_CATS.filter(([id]) => n(id));
+  if (castFilter[where] !== "all" && !cats.some(([id]) => id === castFilter[where])) castFilter[where] = "all";
+  return `<div class="chips castcats" data-where="${where}">` +
+    [["all", "全部", castList.length], ...cats.map(([id, label]) => [id, label, n(id)])]
+      .map(([id, label, k]) => `<button type="button" class="chip ${castFilter[where] === id ? "on" : ""}" data-cat="${id}">${esc(t(label))} ${k}</button>`).join("") + `</div>`;
+}
+function bindChips(box, where, redraw) {
+  box.querySelectorAll(".castcats [data-cat]").forEach((b) => b.onclick = () => {
+    castFilter[where] = b.dataset.cat;
+    try { localStorage.setItem("mv_castfilter", JSON.stringify(castFilter)); } catch (_) { /* no storage */ }
+    redraw();
+  });
+}
 const castImg = (c) => `/castfiles/${encodeURIComponent(c.id)}/ref.png?t=${c.t}`;
 
+// characters made on the cast page (not yet confirmed): status queued / running / pick / error
+let castDrafts = [], draftKey = "", castTimer = null;
+const draftSel = {};
+const CH_RENDERS = [["photo", "写实"], ["anime", "动漫"], ["3d", "3D 卡通"]];
+const CH_DEFAULT_RENDER = { cartoon: "anime" };
+
 async function refreshCast() {
-  castList = await api("/api/cast");
+  const all = await api("/api/cast?drafts=1");
+  castList = all.filter((c) => !c.status);
+  castDrafts = all.filter((c) => c.status);
+  renderDrafts();
+  clearTimeout(castTimer);
+  const busy = (x) => x === "queued" || x === "running";
+  if (castDrafts.some((c) => busy(c.status)) || castList.some((c) => busy(c.view_status)))
+    castTimer = setTimeout(() => { if (page === "cast") refreshCast().catch(() => {}); }, 4000);
   for (const id of [...castPicked]) if (!castList.some((c) => c.id === id)) castPicked.delete(id);
-  $("#castlist").innerHTML = castList.map((c) => `<div class="ccard">
+  renderCastLib();
+  renderCastPick();
+}
+
+function initCharForm() {
+  const cat = $("#chcat"); if (!cat || cat.options.length) return;
+  cat.innerHTML = CAST_CATS.map(([id, label]) => `<option value="${id}">${esc(t(label))}</option>`).join("");
+  $("#chrender").innerHTML = CH_RENDERS.map(([id, label]) => `<option value="${id}">${esc(t(label))}</option>`).join("");
+  cat.onchange = () => { $("#chrender").value = CH_DEFAULT_RENDER[cat.value] || "photo"; };
+  $("#chgo").onclick = async () => {
+    const desc = $("#chdesc").value.trim();
+    if (!desc) return alert(t("先写一下角色的样子"));
+    try {
+      await api("/api/cast/new", { desc, category: cat.value, render: $("#chrender").value, name: $("#chname").value.trim() });
+      $("#chdesc").value = ""; $("#chname").value = "";
+    } catch (e) { alert(e.message); }
+    refreshCast();
+  };
+}
+
+function renderDrafts() {
+  initCharForm();
+  const box = $("#chdrafts"); if (!box) return;
+  // redraw only when something changed, so polling never wipes what is being typed
+  const key = JSON.stringify(castDrafts.map((c) => [c.id, c.status, c.msg, c.t, c.look, c.name, c.cands]));
+  if (key === draftKey) return;
+  draftKey = key;
+  const ST = { queued: "排队中（等显卡）…", running: "生成中…", pick: "点一张图，再存入角色库", error: "出错了" };
+  box.innerHTML = castDrafts.map((c) => {
+    const busy = c.status === "queued" || c.status === "running";
+    const sel = draftSel[c.id];
+    return `<div class="panel chdraft" data-cid="${esc(c.id)}">
+      <div class="row chhead"><b>${esc(c.name || t("新角色"))}</b>
+        <span class="muted small">${esc(catName(c.category))} · ${esc(t((CH_RENDERS.find((r) => r[0] === c.render) || [, ""])[1]))} · ${esc(t(ST[c.status] || c.status))}</span>
+        <span class="grow"></span>${busy ? "" : `<button class="small" data-chdel="${esc(c.id)}">${t("删除")}</button>`}</div>
+      ${c.status === "error" ? `<div class="issues">${esc(c.msg === "cancelled" ? t("已停止。") : c.msg)}</div>` : ""}
+      <div class="muted small">${esc(c.desc)}</div>
+      ${c.cands?.length ? `<div class="chcands">${c.cands.map((k) => `<img src="/castfiles/${encodeURIComponent(c.id)}/cand/${k}.png?t=${c.t}" data-k="${k}" class="${sel === k ? "on" : ""} ${busy ? "dim" : ""}" alt="">`).join("")}</div>` : ""}
+      ${c.look && !busy ? `<div class="kv">
+        <div>${t("名字")}</div><input class="chn" maxlength="40" value="${esc(c.name)}">
+        <div>${t("外形")}</div><textarea class="chl" rows="3">${esc(c.look)}</textarea>
+        <div>${t("画风")}</div><select class="chr">${CH_RENDERS.map(([id, label]) => `<option value="${id}" ${c.render === id ? "selected" : ""}>${esc(t(label))}</option>`).join("")}</select></div>
+      <div class="actions">
+        <button class="primary" data-chpick ${sel === undefined ? "disabled" : ""}>${t("存入角色库")}</button>
+        <button data-chregen>${t("按这个外形重新出图")}</button>
+        <button data-chnew>${t("按描述重新设计外形")}</button></div>` : ""}
+    </div>`;
+  }).join("");
+  box.querySelectorAll(".chdraft").forEach((el) => {
+    const cid = el.dataset.cid;
+    el.querySelectorAll(".chcands img:not(.dim)").forEach((img) => img.onclick = () => {
+      draftSel[cid] = +img.dataset.k; draftKey = ""; renderDrafts();
+    });
+    const val = (sel) => el.querySelector(sel)?.value;
+    const regen = async (new_look) => {
+      try { await api(`/api/cast/${encodeURIComponent(cid)}/regen`, { new_look, name: val(".chn"), look: new_look ? null : val(".chl"), render: val(".chr") }); }
+      catch (e) { alert(e.message); }
+      delete draftSel[cid]; refreshCast();
+    };
+    el.querySelector("[data-chregen]")?.addEventListener("click", () => regen(false));
+    el.querySelector("[data-chnew]")?.addEventListener("click", () => regen(true));
+    el.querySelector("[data-chpick]")?.addEventListener("click", async () => {
+      try { await api(`/api/cast/${encodeURIComponent(cid)}/pick`, { k: draftSel[cid], name: val(".chn") }); }
+      catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
+      delete draftSel[cid]; refreshCast();
+    });
+    el.querySelector("[data-chdel]")?.addEventListener("click", async () => {
+      if (!confirm(t("删除这个未完成的角色？文件夹会移到 trash/cast/。"))) return;
+      try { await api(`/api/cast/${encodeURIComponent(cid)}/delete`, {}); } catch (e) { alert(e.message); }
+      refreshCast();
+    });
+  });
+}
+
+// side / back views of a finished member: shown under the look, click one to use it
+function viewsHtml(c) {
+  const id = esc(c.id);
+  if (c.view_status === "queued" || c.view_status === "running")
+    return `<div class="views muted small">${t("侧面/背面图生成中…")}</div>`;
+  const has = c.view_cands && (c.view_cands.side.length || c.view_cands.back.length);
+  const err = c.view_status === "error" ? `<div class="issues small">${esc(c.view_msg === "cancelled" ? t("已停止。") : c.view_msg || "")}</div>` : "";
+  if (!has) return `<div class="views">${err}<button class="small" data-viewsgo="${id}" title="${esc(t("侧脸、背影镜头会用这两张图，比只用正面图更不容易画错"))}">${t("生成侧面/背面图")}</button></div>`;
+  const row = (v, label) => `<div class="vrow"><span class="muted small">${t(label)}</span>${c.view_cands[v].map((k) =>
+    `<img src="/castfiles/${id}/view/${v}/${k}.png?t=${c.vt}" data-cid="${id}" data-view="${v}" data-viewk="${k}" class="${(c.views || {})[v] === k ? "on" : ""}" alt="">`).join("")}</div>`;
+  return `<div class="views">${err}${row("side", "侧面")}${row("back", "背面")}
+    <button class="small linkish" data-viewsgo="${id}">${t("重做侧面/背面")}</button></div>`;
+}
+
+function renderCastLib() {
+  const shown = castList.filter((c) => castFilter.lib === "all" || c.category === castFilter.lib);
+  $("#castcats").innerHTML = castList.length ? castChips("lib") : "";
+  bindChips($("#castcats"), "lib", renderCastLib);
+  $("#castlist").innerHTML = shown.map((c) => `<div class="ccard">
       <div class="cover" style="background-image:url('${castImg(c)}')">
         <button class="del" data-castdel="${esc(c.id)}" data-title="${esc(c.name)}" title="${esc(t("删除"))}" aria-label="Delete">🗑</button></div>
-      <div class="st">${esc(c.name)}</div>
+      <div class="st">${esc(c.name)}
+        <select class="catsel" data-castcat="${esc(c.id)}" aria-label="${esc(t("类型"))}">${CAST_CATS.map(([id, label]) =>
+          `<option value="${id}" ${c.category === id ? "selected" : ""}>${esc(t(label))}</option>`).join("")}</select></div>
       <div class="look">${esc(c.look)}</div>
+      ${viewsHtml(c)}
       <div class="sub muted small">${c.from?.title ? esc(t("来自：{0}", c.from.title)) : ""}${c.used_in?.length ? " · " + esc(t("用于 {0} 个 MV", c.used_in.length)) : ""}</div></div>`).join("")
     || `<p class="muted">${t("角色库是空的：在 MV 的「成员参考图」步骤点「存入角色库」。")}</p>`;
   $("#castlist").querySelectorAll("[data-castdel]").forEach((b) => b.onclick = async () => {
@@ -71,13 +205,31 @@ async function refreshCast() {
     catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } alert(t("没有删除：{0}", m)); }
     refreshCast();
   });
-  renderCastPick();
+  $("#castlist").querySelectorAll("[data-viewk]").forEach((img) => img.onclick = async () => {
+    try { await api(`/api/cast/${encodeURIComponent(img.dataset.cid)}/view`, { view: img.dataset.view, k: +img.dataset.viewk }); }
+    catch (e) { alert(e.message); }
+    refreshCast();
+  });
+  $("#castlist").querySelectorAll("[data-viewsgo]").forEach((b) => b.onclick = async () => {
+    try { await api(`/api/cast/${encodeURIComponent(b.dataset.viewsgo)}/views`, {}); }
+    catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } alert(m); }
+    refreshCast();
+  });
+  $("#castlist").querySelectorAll("[data-castcat]").forEach((s) => s.onchange = async () => {
+    try { await api(`/api/cast/${encodeURIComponent(s.dataset.castcat)}/category`, { category: s.value }); }
+    catch (e) { alert(e.message); }
+    refreshCast();
+  });
 }
 
 function renderCastPick() {
   const box = $("#ncast"); if (!box) return;
-  box.innerHTML = castList.map((c) => `<button type="button" class="pick ${castPicked.has(c.id) ? "on" : ""}" data-pick="${esc(c.id)}" title="${esc(c.look)}">
-    <img src="${castImg(c)}" alt=""><span>${esc(c.name)}</span></button>`).join("");
+  // the picked ones stay visible whatever the filter is, so a choice is never hidden
+  const shown = castList.filter((c) => castFilter.pick === "all" || c.category === castFilter.pick || castPicked.has(c.id));
+  box.innerHTML = (castList.length > 1 ? castChips("pick") : "") + `<div class="castpicks">` +
+    shown.map((c) => `<button type="button" class="pick ${castPicked.has(c.id) ? "on" : ""}" data-pick="${esc(c.id)}" title="${esc(c.look)}">
+    <img src="${castImg(c)}" alt=""><span>${esc(c.name)}</span><small class="muted">${esc(catName(c.category))}</small></button>`).join("") + `</div>`;
+  bindChips(box, "pick", renderCastPick);
   $("#ncasthint").textContent = castList.length ? t("不选 = 由 Claude 设计新成员；最多选 2 个") : t("角色库是空的：在 MV 的「成员参考图」步骤点「存入角色库」。");
   box.querySelectorAll("[data-pick]").forEach((b) => b.onclick = () => {
     const id = b.dataset.pick;
@@ -93,7 +245,7 @@ function renderCastPick() {
 }
 
 function select(id) {   // the router (nav.js) shows the project page
-  const h = "#mv/" + encodeURIComponent(id);
+  const h = projHash(id);
   if (location.hash === h) { lastPanelKey = ""; refresh().catch(() => {}); } else location.hash = h;
 }
 
@@ -117,9 +269,12 @@ async function refresh() {
   const log = $("#log"); const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
   log.textContent = data.log.join("\n"); if (atBottom) log.scrollTop = log.scrollHeight;
   // only re-render the panel when something relevant changed (keeps edits in text areas)
-  const key = JSON.stringify([LANG, v, st.stages, st.music, st.qc, st.refs, st.final, st.animatic, st.board_proposal?.t, st.publish?.job, st.publish?.uploads?.length, st.publish?.assets?.t,
+  const key = JSON.stringify([LANG, v, st.stages, st.music, st.qc, st.refs, st.final, st.animatic, st.board_proposal?.t, st.publish?.job, st.publish?.uploads?.length, st.publish?.assets?.t, st.vj, data.vj?.plan, Object.entries(st.publish?.pf || {}).map(([k, x]) => [k, x.assets?.t, !!x.meta]),
     data.shots.map((s) => [s.id, s.bars, s.frame_file, s.clip_file])]);
-  const typing = document.activeElement?.matches?.("input,textarea,select") && document.activeElement.closest("#panel");
+  // hold the re-render only while text is being typed: a select / slider / checkbox keeps the focus after use and
+  // used to freeze the panel (a new final cut did not show up)
+  const typing = document.activeElement?.matches?.("textarea,input:not([type]),input[type=text],input[type=number],input[type=search]")
+    && document.activeElement.closest("#panel");
   if (key !== lastPanelKey && !typing) { lastPanelKey = key; renderPanel(v); }
 }
 
@@ -127,9 +282,18 @@ function actionsBar(stage, extra = "", noApprove = false) {
   const s = data.state.stages[stage];
   let h = `<div class="actions">`;
   if (s.status === "waiting" && !noApprove) h += `<button class="primary" data-approve="${stage}">${t("确认，进入下一步")}</button>`;
-  if (s.status === "error" || s.status === "pending") h += `<button data-run="${stage}">${s.status === "error" ? t("重试此步") : t("运行此步")}</button>`;
+  const stopped = s.status === "error" && s.msg === "cancelled";
+  if (s.status === "error" || s.status === "pending") {
+    let label = s.status === "error" ? t("重试此步") : t("运行此步");
+    const key = { frames: "frame_file", videos: "clip_file" }[stage];
+    if (key && s.status === "error") {   // frames / videos skip finished shots: say so, with the count
+      const done = data.shots.filter((x) => x[key]).length;
+      label = t("从断点继续（已完成 {0}/{1}）", done, data.shots.length);
+    } else if (stopped) label = t("重新运行此步");
+    h += `<button data-run="${stage}" ${stopped ? `class="primary"` : ""}>${label}</button>`;
+  }
   h += extra + `</div>`;
-  if (s.msg && s.status === "error") h = `<div class="issues">${esc(s.msg)}</div>` + h;
+  if (s.msg && s.status === "error") h = `<div class="${stopped ? "muted" : "issues"}">${stopped ? t("已停止。") : esc(s.msg)}</div>` + h;
   return h;
 }
 
@@ -138,7 +302,7 @@ function bindCommon() {
   $("#panel").querySelectorAll("[data-run]").forEach((b) => b.onclick = async () => { await api(`/api/projects/${cur}/run/${b.dataset.run}`, {}); refresh(); });
   $("#panel").querySelectorAll("[data-act]").forEach((b) => b.onclick = async () => {
     if (b.dataset.confirm && !window.confirm(b.dataset.confirm)) return;
-    await api(`/api/projects/${cur}/action`, { task: b.dataset.act }); refresh();
+    await api(`/api/projects/${cur}/action`, { task: b.dataset.act, ...(b.dataset.sid ? { sid: b.dataset.sid } : {}) }); refresh();
   });
 }
 
@@ -148,18 +312,21 @@ function renderPanel(stage) {
   const st = data.state, P = $("#panel");
   const c = st.concept;
   let h = `<h2>${esc(stageLabel(stage, data.labels[stage]))}</h2>`;
-  if (stage === "concept") {
+  const isVj = data.opts?.vmode === "vj";
+  if (isVj && ["refs", "design", "frames", "videos"].includes(stage)) {
+    h += vjPanel(stage);
+  } else if (stage === "concept") {
     if (!c) h += `<p class="muted">${t("Claude 正在根据你的描述写概念、歌词和成员形象…")}</p>` + actionsBar(stage);
     else {
       h += `<div class="kv"><div>${t("标题")}</div><input id="c_title" value="${esc(c.title)}">
         <div>${t("曲风")}</div><textarea id="c_style" rows="2">${esc(c.style)}</textarea>
-        <div>${t("舞台底图")}</div><textarea id="c_plate" rows="3">${esc(c.stage_plate)}</textarea>
-        <div>${t("画面风格")}</div><textarea id="c_fstyle" rows="2">${esc(c.frame_style)}</textarea></div>
-        <div class="label">${t("成员")}</div>` + c.members.map((m, i) => `<div class="kv"><div>${esc(m.name)}</div>
+        ${c.vj ? "" : `<div>${t("舞台底图")}</div><textarea id="c_plate" rows="3">${esc(c.stage_plate)}</textarea>
+        <div>${t("画面风格")}</div><textarea id="c_fstyle" rows="2">${esc(c.frame_style)}</textarea>`}</div>
+        ${c.vj ? `<p class="muted">${t("VJ 模式：没有成员和舞台，画面方案在分析完节拍后按段落设计。")}</p>` : `<div class="label">${t("成员")}</div>`}` + c.members.map((m, i) => `<div class="kv"><div>${esc(m.name)}</div>
         <textarea data-m="${i}" rows="3">${esc(m.look)}</textarea></div>`).join("") +
         (c.locations?.length ? `<div class="label">${t("场景（故事模式）")}</div>` + c.locations.map((l, i) => `<div class="kv"><div>${esc(l.key)}</div>
         <textarea data-loc="${i}" rows="2">${esc(l.description)}</textarea></div>`).join("") : "") +
-        `<div class="label">${t("灯光状态")}</div><div class="muted">${c.lights.map((l) => `<b>${esc(l.key)}</b>: ${esc(l.description)}`).join("<br>")}</div>
+        (c.vj ? "" : `<div class="label">${t("灯光状态")}</div>`) + `<div class="muted">${c.lights.map((l) => `<b>${esc(l.key)}</b>: ${esc(l.description)}`).join("<br>")}</div>
         <div class="label">${t("歌词")}</div><textarea id="c_lyrics" rows="18">${esc(c.lyrics)}</textarea>` +
         actionsBar(stage, `<button id="savec">${t("保存修改")}</button><button data-act="regen_concept" data-confirm="${esc(t("重新让 Claude 写概念？当前修改会丢失。"))}">${t("重新生成概念")}</button>`);
     }
@@ -196,7 +363,9 @@ function renderPanel(stage) {
           : (s.frame_file ? `<img src="${F(s.frame_file)}" loading="lazy">` : `<img>`);
         return `<div class="card" data-shot="${s.id}">${media}${badge}<div class="meta">${s.id} · ${esc(s.shot)} · ${esc(s.members.join("+") || t("空镜"))}${s.lipsync ? " · 🎤" + esc(s.lipsync) : ""}</div></div>`;
       }).join("") + `</div>`;
-    h += actionsBar(stage);
+    const unchecked = data.shots.filter((s) => (vid ? s.clip_file : s.frame_file) && !(vid ? s.qc_clip : s.qc_frame)).length;
+    h += actionsBar(stage, data.state.stages[stage].status === "done" && unchecked
+      ? `<button data-act="qc" data-sid="${vid ? "clips" : "frames"}">${t("补做质检（{0} 个未查）", unchecked)}</button>` : "");
   } else if (stage === "assemble") {
     const portrait = data.opts?.aspect === "9:16";
     h += st.final ? `<video controls src="${F(st.final)}" style="${portrait ? "height:70vh" : "width:100%"};border-radius:8px;display:block"></video><p><a href="${F(st.final)}" download>${esc(t("下载 {0}", st.final))}</a></p>`
@@ -208,13 +377,13 @@ function renderPanel(stage) {
   P.innerHTML = h;
   bindCommon();
   if (stage === "music") bindMusic(st);
-  if (stage === "design") initBoard();
+  if (stage === "design") { if (isVj) initVj(); else initBoard(); }
   if (stage === "assemble") { bindPost(); initPublish(); }
   const save = $("#savec");
   if (save) save.onclick = async () => {
     const nc = structuredClone(c);
-    nc.title = $("#c_title").value; nc.style = $("#c_style").value; nc.stage_plate = $("#c_plate").value;
-    nc.frame_style = $("#c_fstyle").value; nc.lyrics = $("#c_lyrics").value;
+    nc.title = $("#c_title").value; nc.style = $("#c_style").value; nc.stage_plate = $("#c_plate")?.value ?? nc.stage_plate;
+    nc.frame_style = $("#c_fstyle")?.value ?? nc.frame_style; nc.lyrics = $("#c_lyrics").value;
     P.querySelectorAll("[data-m]").forEach((x) => nc.members[+x.dataset.m].look = x.value);
     P.querySelectorAll("[data-loc]").forEach((x) => nc.locations[+x.dataset.loc].description = x.value);
     if (nc.locations?.length) nc.stage_plate = nc.locations[0].description;
@@ -246,6 +415,7 @@ function postPanel(post) {
     <div>${t("鼓点闪光")}</div><div class="row"><input type="range" id="ppulse" min="0" max="1" step="0.1" value="${fx.pulse}"><span class="muted" id="ppulsev">${fx.pulse}</span></div>
     <div>${t("鼓点推镜")}</div><div class="row"><input type="range" id="ppunch" min="0" max="1" step="0.1" value="${fx.punch}"><span class="muted" id="ppunchv">${fx.punch}</span></div>
     <div>${t("效果范围")}</div>${sel("pwhere", [["all", "整首"], ["chorus", "只在副歌"], ["high", "只在高能量段落"]], fx.where)}
+    <div>${t("镜像")}</div>${sel("pmirror", [["off", "关"], ["lr", "左右镜像（对称）"], ["quad", "万花筒（四向）"], ["auto", "自动：主歌镜像，副歌万花筒"]], post.mirror || "off")}
     <div>${t("调色")}</div>${sel("pgrade", GRADE_OPTS, post.grade)}
     <div>${t("导出")}</div><label class="chk"><input type="checkbox" id="pup" ${post.upscale ? "checked" : ""}>${t("放大到 1080p（普通插值，不是 AI 超分）")}</label>
   </div><p class="muted">${t("鼓点效果用 Demucs 分出的鼓轨找底鼓；字幕按小节显示歌词，逐字高亮是均匀分配的。")}</p>`;
@@ -258,7 +428,7 @@ function bindPost() {
   const save = async () => {
     const post = { captions: { on: $("#pcap").checked, style: $("#pcapst").value },
       fx: { pulse: +$("#ppulse").value, punch: +$("#ppunch").value, where: $("#pwhere").value },
-      grade: $("#pgrade").value, upscale: $("#pup").checked };
+      grade: $("#pgrade").value, upscale: $("#pup").checked, mirror: $("#pmirror").value };
     await api(`/api/projects/${cur}/post`, { post });
   };
   go.onclick = async () => { await save(); await api(`/api/projects/${cur}/action`, { task: "assemble" }); lastPanelKey = ""; refresh(); };
@@ -558,7 +728,7 @@ const VMODE_OPTS = [
   { id: "story", name: "故事", desc: "2–4 个场景，跟着歌曲讲一个简单的故事" },
   { id: "visualizer", name: "视觉化", desc: "没有人物，抽象画面跟随音乐" },
   { id: "lyric", name: "歌词视频", desc: "舞台画面 + 卡拉 OK 歌词字幕" },
-];
+];   // VJ (Blender) has its own maker page: #vj
 const ASPECT_OPTS = [["16:9", "横屏 16:9"], ["9:16", "竖屏 9:16"], ["1:1", "方形 1:1"]];
 const RANGE_OPTS = [["full", "整首歌"], ["chorus", "只做第一段副歌"], ["first45", "前 45 秒"]];
 let newOpts = { vmode: "stage", style: null, aspect: "16:9" };
@@ -577,6 +747,10 @@ async function renderNewOpts() {
   document.querySelectorAll("[data-ns]").forEach((b) => b.onclick = () => { newOpts.style = b.dataset.ns || null; renderNewOpts(); });
   document.querySelectorAll("input[name=naspect]").forEach((r) => r.onchange = () => { newOpts.aspect = r.value; });
   $("#ncast").closest("div").parentElement.style.opacity = newOpts.vmode === "visualizer" ? ".4" : "";
+  // the VJ maker: aspect + range only (Blender builds its own picture, no style preset, no members)
+  $("#vaspect").innerHTML = ASPECT_OPTS.map(([k, l]) => `<label class="row"><input type="radio" name="vaspect" value="${k}" ${k === (document.querySelector("input[name=vaspect]:checked")?.value || "16:9") ? "checked" : ""}> ${t(l)}</label>`).join("");
+  const vr = $("#vrange").value || "full";
+  $("#vrange").innerHTML = RANGE_OPTS.map(([k, l]) => `<option value="${k}" ${k === vr ? "selected" : ""}>${t(l)}</option>`).join("");
 }
 renderNewOpts();
 
@@ -595,9 +769,24 @@ $("#create").onclick = async () => {
   $("#ntitle").value = ""; $("#nbrief").value = ""; castPicked.clear(); renderCastPick();
   await refreshList(); select(r.id);
 };
+$("#vcreate").onclick = async () => {
+  const title = $("#vtitle").value.trim(), brief = $("#vbrief").value.trim(), song_id = $("#vsong").value;
+  if (!title || (!brief && !song_id)) return alert(t(song_id ? "请填写名称" : "请填写名称和描述"));
+  const o = { title, brief, mode: document.querySelector("input[name=vmode]:checked").value, cast_ids: [], vmode: "vj", style: null, hero: vjHeroPick || null,
+    aspect: document.querySelector("input[name=vaspect]:checked")?.value || "16:9", range: $("#vrange").value };
+  let r;
+  try { r = await api("/api/projects", song_id ? { ...o, song_id } : { ...o, music_source: "yue2" }); }
+  catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
+  $("#vtitle").value = ""; $("#vbrief").value = "";
+  await refreshList(); select(r.id);
+};
 $("#setkey").onclick = async () => { await api("/api/key", { key: $("#key").value }); $("#key").value = ""; refreshStatus(); };
 $("#pmode").onchange = async () => { await api(`/api/projects/${cur}/mode`, { mode: $("#pmode").value }); refreshList(); };
-$("#cancel").onclick = async () => { if (confirm(t("停止当前正在运行的任务？"))) await api("/api/cancel", {}); };
+$("#cancel").onclick = async () => { if (confirm(t("立即停止当前任务？正在生成的这个镜头会作废（想不浪费请用「本镜头完成后停止」）。"))) await api("/api/cancel", {}); };
+$("#softstop").onclick = async () => {
+  await api("/api/cancel", { soft: true });
+  const b = $("#softstop"); b.textContent = t("将在本镜头完成后停止…"); setTimeout(() => { b.textContent = t("本镜头完成后停止"); }, 8000);
+};
 
 applyStatic();
 refreshStatus(); refreshList();

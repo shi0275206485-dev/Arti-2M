@@ -117,6 +117,23 @@ def match(words, lines):
                 if best is None or r > best[0]:
                     best = (r, j, m)
         # the expected next line may be misheard more ("The fog pulls back" -> "The fall falls back")
+        if not (best and (best[0] >= 0.6 or (best[1] == k and best[0] >= 0.54))):
+            # nothing near the expected line: the song may have jumped (a skipped breakdown, a chorus sung again
+            # from the top). Re-sync on any line of the sheet, stricter, and only on lines of 3+ words - before
+            # this, one jump past the window lost every caption after it (Midnight: nothing after 142 s of 209 s)
+            far = None   # on equal scores the first copy found wins: look after the current line first
+            for j in list(range(k + 5, len(lines))) + list(range(0, max(0, k - 2))):
+                n = len(lines[j]["toks"])
+                if max(0, k - 2) <= j < k + 5 or n < 3:
+                    continue
+                for m in range(max(1, n - 1), n + 2):
+                    if i + m > len(toks):
+                        break
+                    r = SequenceMatcher(None, lines[j]["toks"], toks[i:i + m], autojunk=False).ratio()
+                    if far is None or r > far[0]:
+                        far = (r, j, m)
+            if far and far[0] >= 0.75:
+                best = far
         if best and (best[0] >= 0.6 or (best[1] == k and best[0] >= 0.54)):
             _, j, m = best
             out.append(place(lines[j], words[i:i + m]))
@@ -128,16 +145,33 @@ def match(words, lines):
 
 def place(line, sung):
     """Time every written word from the sung words it lines up with; the rest are interpolated."""
+    if len(sung) > 1 and sung[1][1] - sung[0][1] > 2.5:
+        # Whisper pulls a line's first word back onto the end of the line before ("Midnight," at 142.4 s, the
+        # next word at 151.6 s): put it just before the next word
+        sung = [(sung[0][0], sung[1][1] - 0.5, sung[1][1] - 0.05)] + list(sung[1:])
     st = [norm(w[0]) for w in sung]
     times = [None] * len(line["toks"])
+    exact = []   # written words heard exactly: they bound the line
     for op, a1, a2, b1, b2 in SequenceMatcher(None, line["toks"], st, autojunk=False).get_opcodes():
+        if op == "equal":
+            exact += range(a1, a2)
         if op in ("equal", "replace"):
             for x in range(a2 - a1):
                 y = b1 + min(x * (b2 - b1) // max(1, a2 - a1), b2 - b1 - 1) if b2 > b1 else None
                 if y is not None:
                     times[a1 + x] = (sung[y][1], sung[y][2])
-    s0, e0 = sung[0][1], sung[-1][2]
     known = [i for i, t in enumerate(times) if t]
+    # the line runs from its first to its last matched word; a misheard word at either end counts ("Dancing"
+    # heard as "Dance") unless it sits far from the first / last exact word - then it was a stray word from the
+    # line before or after, and stretched the line
+    s0 = times[known[0]][0] if known else sung[0][1]
+    e0 = times[known[-1]][1] if known else sung[-1][2]
+    if exact and times[exact[0]][0] - s0 > 1.5:
+        s0 = times[exact[0]][0]
+    if exact and e0 - times[exact[-1]][1] > 1.5:
+        e0 = times[exact[-1]][1]
+    clamp = lambda x: min(max(x, s0), e0)   # noqa: E731
+    times = [(clamp(t[0]), clamp(t[1])) if t else None for t in times]
     for i, t in enumerate(times):
         if t is None:
             prev = max((x for x in known if x < i), default=None)
@@ -149,6 +183,34 @@ def place(line, sung):
     return {"line": line["line"], "section_index": line["section_index"], "text": line["text"],
             "start": round(s0, 2), "end": round(e0, 2),
             "words": [[w, round(a, 2), round(b, 2)] for w, (a, b) in zip(words, times)]}
+
+
+def fill_gaps(sung, lines, words):
+    """Written lines Whisper heard too garbled to match, between two matched lines of the same pass (1-3 lines
+    skipped, someone singing in between): spread them over the gap by word count, word times interpolated. Before
+    this a misheard outro line was simply missing from the captions."""
+    out = []
+    for a, b in zip(sung, sung[1:] + [None]):
+        out.append(a)
+        if b is None or not 1 < b["line"] - a["line"] <= 4:
+            continue
+        t0, t1 = a["end"], b["start"]
+        heard = [w for w in words if t0 <= w[1] < t1]
+        if t1 - t0 < 0.8 or not heard:
+            continue
+        t0, t1 = max(t0, heard[0][1]), min(t1, heard[-1][2])
+        miss = lines[a["line"] + 1:b["line"]]
+        total = sum(len(x["disp"]) for x in miss)
+        t = t0
+        for x in miss:
+            d = (t1 - t0) * len(x["disp"]) / total
+            step = d / max(1, len(x["disp"]))
+            out.append({"line": x["line"], "section_index": x["section_index"], "text": x["text"],
+                        "start": round(t, 2), "end": round(t + d, 2), "filled": True,
+                        "words": [[w, round(t + k * step, 2), round(t + (k + 1) * step, 2)]
+                                  for k, w in enumerate(x["disp"])]})
+            t += d
+    return out
 
 
 def offsets(beats, sung):
@@ -203,7 +265,7 @@ def main():
     lang = language(lines)
     words = transcribe(vocals, args.model, Path(args.out).with_name("asr_words.json"), lang)
     words = [w for w in words if norm(w[0])]
-    sung = match(words, lines)
+    sung = fill_gaps(match(words, lines), lines, words)
     offs, bar_len = offsets(beats, sung)
     covered = len({x["line"] for x in sung})
     # shift = what is still off on the current grid; a grid already moved by align_fix can be corrected again

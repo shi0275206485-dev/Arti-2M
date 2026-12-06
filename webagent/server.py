@@ -9,7 +9,7 @@ from pathlib import Path
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 
-from . import brain, cast, design, engine, llm_local, publish, studio, workflows
+from . import brain, cast, design, engine, llm_local, models, publish, studio, vj, workflows
 
 sys.path.insert(0, str(engine.SCRIPTS))
 import spotify_genres  # noqa: E402
@@ -76,8 +76,8 @@ def set_key(key: str = Body(..., embed=True)):
 
 
 @app.post("/api/cancel")
-def cancel():
-    ENGINE.cancel()
+def cancel(soft: bool = Body(False, embed=True)):
+    ENGINE.cancel(soft)
     return {"ok": True}
 
 
@@ -89,12 +89,17 @@ def projects():
 @app.post("/api/projects")
 def create(title: str = Body(...), brief: str = Body(""), mode: str = Body("review"),
            music_source: str | None = Body(None), song_id: str | None = Body(None), cast_ids: list[str] | None = Body(None),
-           vmode: str = Body("stage"), style: str | None = Body(None), aspect: str = Body("16:9"), rng: str = Body("full", alias="range")):
+           vmode: str = Body("stage"), style: str | None = Body(None), aspect: str = Body("16:9"), rng: str = Body("full", alias="range"),
+           hero: str | None = Body(None)):
     if mode not in ("review", "auto"):
         raise HTTPException(400, "mode must be review or auto")
     opts = _check_opts({"vmode": vmode, "style": style or None, "aspect": aspect, "range": rng})
-    if vmode == "visualizer" and cast_ids:
+    if vmode in ("visualizer", "vj") and cast_ids:
         raise HTTPException(400, "a visualizer has no people: don't pick cast members")
+    if hero:   # VJ: the lead 3D model, the subject of every part of the video
+        if vmode != "vj" or not models.get(hero):
+            raise HTTPException(400, "unknown lead model")
+        opts["hero"] = hero
     if song_id:
         if not song_obj(song_id).has_audio():
             raise HTTPException(400, "that song has no audio yet")
@@ -177,7 +182,17 @@ def project(pid: str, log_lines: int = 200):
         s["prev_state"], s["end_state"] = r.get("prev_state"), r.get("end_state")
     log = (p.dir / "agent.log")
     tail = log.read_text(encoding="utf-8", errors="replace").splitlines()[-log_lines:] if log.exists() else []
-    return {"state": st, "shots": shots, "refs": refs, "log": tail, "labels": engine.LABELS,
+    is_vj = ENGINE.is_vj(p)
+    return {"state": st, "shots": shots, "refs": refs, "log": tail,
+            "labels": engine.VJ_LABELS if is_vj else engine.LABELS,
+            "vj": {"plan": p.jload("shots/vj_plan.json"), "templates": vj.TEMPLATES, "cameras": list(vj.CAMERAS),
+                   "hero_envs": list(vj.HERO_ENVS), "hero_motions": list(vj.HERO_MOTIONS), "materials": list(vj.MATERIALS),
+                   "hero_acts": list(vj.HERO_ACTS), "trail_shapes": list(vj.TRAIL_SHAPES),
+                   "hero": ENGINE.vj_hero(p) if is_vj else None,
+                   "sections": [{k: x.get(k) for k in ("index", "name", "start", "end")}
+                                for x in (p.jload("analysis/beats.json") or {}).get("sections", [])],
+                   "bars": [[b["index"], b["start"], b["section_index"]]
+                            for b in (p.jload("analysis/beats.json") or {}).get("bars", [])]} if is_vj else None,
             "stages": engine.STAGES,
             "has_audio": (p.dir / "audio/song.wav").exists(),
             "plate": (p.dir / "shots/plates/stage.png").exists(),
@@ -220,7 +235,7 @@ def mode(pid: str, mode: str = Body(..., embed=True)):
 
 
 ACTIONS = {"regen_music", "regen_concept", "regen_refs", "regen_design", "regen_frame", "regen_clip", "assemble",
-           "suno_download", "use_song", "animatic"}
+           "suno_download", "use_song", "animatic", "qc"}
 
 
 # ---------- storyboard editor (board)
@@ -274,6 +289,56 @@ def board_save(pid: str, rows: list[dict] = Body(..., embed=True)):
         raise HTTPException(400, "; ".join(errors[:8]))
     ENGINE.submit(pid, "apply_board", rows=clean)
     return {"ok": True, "changed": len(design.diff_rows(p.jload("shots/design_rows.json", []), fixed))}
+
+
+@app.post("/api/projects/{pid}/vj")
+def vj_save(pid: str, plan: dict = Body(..., embed=True)):
+    """VJ mode: save the edited plan (rows over the bar grid); preview / render / cut become out of date."""
+    p = proj(pid)
+    if not ENGINE.is_vj(p):
+        raise HTTPException(400, "not a VJ project")
+    beats = p.jload("analysis/beats.json")
+    if not beats:
+        raise HTTPException(400, "analyse the song first")
+    rows = plan.get("rows")
+    if not isinstance(rows, list) or not rows or len(rows) > 200:
+        raise HTTPException(400, "the plan needs rows")
+    try:
+        rows = [vj.clean_row(r) for r in rows]
+    except (KeyError, TypeError, ValueError) as e:
+        raise HTTPException(400, f"bad row: {e}")
+    ENGINE.submit(pid, "vj_save", plan={"idea": str(plan.get("idea") or "")[:500], "hero": vj.clean_hero(plan.get("hero")),
+                                        "background": plan.get("background"), "rows": rows})
+    return {"ok": True}
+
+
+@app.post("/api/projects/{pid}/vj/chat")
+def vj_chat(pid: str, message: str = Body(..., embed=True)):
+    p = proj(pid)
+    if not ENGINE.is_vj(p) or not p.jload("shots/vj_plan.json"):
+        raise HTTPException(400, "no VJ plan yet")
+    message = message.strip()[:2000]
+    if not message:
+        raise HTTPException(400, "empty request")
+    if not brain.ready("design"):
+        raise HTTPException(400, "no model for the design task (settings)")
+    ENGINE.submit(pid, "vj_revise", message=message)
+    return {"ok": True}
+
+
+@app.post("/api/projects/{pid}/vj/scene")
+def vj_scene(pid: str, idea: str = Body(...), message: str = Body("")):
+    """Rebuild one custom scene (the model composes it again, optionally changed as asked) with new test frames."""
+    p = proj(pid)
+    plan = p.jload("shots/vj_plan.json")
+    if not ENGINE.is_vj(p) or not plan:
+        raise HTTPException(400, "no VJ plan yet")
+    if not any(r.get("custom_idea") == idea for r in plan.get("rows") or []):
+        raise HTTPException(400, "no custom row with this idea: save the plan first")
+    if not brain.ready("design"):
+        raise HTTPException(400, "no model for the design task (settings)")
+    ENGINE.submit(pid, "vj_scene", idea=idea, message=(message or "").strip()[:1000] or None)
+    return {"ok": True}
 
 
 @app.post("/api/projects/{pid}/board/chat")
@@ -333,10 +398,12 @@ def set_post(pid: str, post: dict = Body(..., embed=True)):
     clean = {"captions": {"on": bool(cap.get("on")), "style": cap.get("style", "classic")},
              "fx": {"pulse": max(0.0, min(float(fx.get("pulse") or 0), 1.0)),
                     "punch": max(0.0, min(float(fx.get("punch") or 0), 1.0)), "where": fx.get("where", "all")},
-             "grade": post.get("grade", "none"), "upscale": bool(post.get("upscale"))}
+             "grade": post.get("grade", "none"), "upscale": bool(post.get("upscale")),
+             "mirror": post.get("mirror", "off")}
     if clean["captions"]["style"] not in ("classic", "bold", "minimal") or clean["fx"]["where"] not in \
             ("all", "chorus", "high") or clean["grade"] not in ("none", "warm", "cool", "tealorange", "bw",
-                                                                 "vintage", "contrast"):
+                                                                 "vintage", "contrast") \
+            or clean["mirror"] not in engine.MIRRORS:
         raise HTTPException(400, "unknown post-production option")
     p.update(lambda s: s.__setitem__("post", clean))
     return {"post": clean}
@@ -362,6 +429,8 @@ def action(pid: str, task: str = Body(...), sid: str | None = Body(None), prompt
         raise HTTPException(400, "bad clip id")
     kw = {k: v for k, v in {"sid": sid, "prompt": prompt, "motion": motion, "clip_id": clip_id,
                             "confirm": confirm, "song_id": song_id}.items() if v}
+    if task == "qc":
+        kw = {"kind": "frames" if sid == "frames" else "clips"}
     ENGINE.submit(pid, task, **kw)
     return {"ok": True}
 
@@ -431,8 +500,117 @@ def llm_unload():
 # ---------- cast library (members reused across MVs)
 
 @app.get("/api/cast")
-def cast_list():
-    return cast.list_cast()
+def cast_list(drafts: bool = False):
+    return cast.list_cast(drafts)
+
+
+# ---- making a character on its own (no MV needed): describe -> the model writes the look -> 4 portraits -> pick
+def _draft(cid):
+    try:
+        c = cast.get(cid)
+    except ValueError:
+        raise HTTPException(400, "bad cast id")
+    if not c:
+        raise HTTPException(404, "no such character")
+    return c
+
+
+@app.post("/api/cast/new")
+def cast_new(desc: str = Body(""), category: str = Body("human"), render: str | None = Body(None),
+             name: str = Body("")):
+    if not desc.strip():
+        raise HTTPException(400, "describe the character first")
+    try:
+        c = cast.create_draft(desc[:2000], category, render, name[:40])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    ENGINE.submit(f"cast:{c['id']}", "gen")
+    return c
+
+
+@app.post("/api/cast/{cid}/regen")
+def cast_regen(cid: str, new_look: bool = Body(False), name: str | None = Body(None), look: str | None = Body(None),
+               render: str | None = Body(None), desc: str | None = Body(None)):
+    """Portraits again: with the edited look (look=...), or with a new look written from the description."""
+    c = _draft(cid)
+    if not c.get("status"):
+        raise HTTPException(400, "this character is already finished")
+    if jobs_for(f"cast:{cid}"):
+        raise HTTPException(409, "this character is already being made")
+    cast.edit_draft(cid, name=name, look=look, render=render, desc=desc)
+    cast.Draft(cid).set(status="queued", msg="")
+    ENGINE.submit(f"cast:{cid}", "gen", new_look=new_look)
+    return {"ok": True}
+
+
+@app.post("/api/cast/{cid}/pick")
+def cast_pick(cid: str, k: int = Body(..., embed=True), name: str | None = Body(None)):
+    c = _draft(cid)
+    if jobs_for(f"cast:{cid}"):
+        raise HTTPException(409, "wait until the portraits are ready")
+    if name is not None:
+        cast.edit_draft(cid, name=name)
+    if any(x["name"] == (name or c.get("name")) for x in cast.list_cast()):
+        raise HTTPException(400, "the cast already has a character with this name")
+    try:
+        c = cast.pick(cid, k)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    cast.clear_views(cid)
+    cast.Draft(cid).set(view_status="queued")
+    ENGINE.submit(f"cast:{cid}", "views")   # side + back views right away (about 2 minutes on the GPU)
+    return c
+
+
+@app.post("/api/cast/{cid}/views")
+def cast_views(cid: str):
+    """(Re)make the side and back views of a finished member."""
+    c = _draft(cid)
+    if c.get("status") or not cast.ref_path(cid).exists():
+        raise HTTPException(400, "pick a portrait first")
+    if jobs_for(f"cast:{cid}"):
+        raise HTTPException(409, "this character already has a job in the GPU queue")
+    cast.Draft(cid).set(view_status="queued", view_msg="")
+    ENGINE.submit(f"cast:{cid}", "views")
+    return {"ok": True}
+
+
+@app.post("/api/cast/{cid}/view")
+def cast_choose_view(cid: str, view: str = Body(...), k: int = Body(...)):
+    _draft(cid)
+    if jobs_for(f"cast:{cid}"):
+        raise HTTPException(409, "wait until the views are ready")
+    try:
+        return cast.choose_view(cid, view, k)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/castfiles/{cid}/view/{view}/{k}.png")
+def cast_view_file(cid: str, view: str, k: int):
+    try:
+        f = cast.view_cand_path(cid, view, k)
+    except ValueError:
+        raise HTTPException(400, "bad cast id or view")
+    if not f.exists():
+        raise HTTPException(404)
+    return FileResponse(f, headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/castfiles/{cid}/cand/{k}.png")
+def cast_cand(cid: str, k: int):
+    try:
+        f = cast.cand_path(cid, k)
+    except ValueError:
+        raise HTTPException(400, "bad cast id")
+    if not f.exists():
+        raise HTTPException(404)
+    return FileResponse(f, headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/cast/categories")
+def cast_categories():
+    return list(cast.CATEGORIES)
 
 
 @app.post("/api/cast/save")
@@ -448,7 +626,19 @@ def cast_save(pid: str = Body(...), name: str = Body(...)):
     m.update({k: v for k, v in ((p.jload("shots/members.json") or {}).get("members", {}).get(name) or {}).items()
               if k in cast.FIELDS})   # the edited look in members.json wins
     m["name"] = name
-    return cast.save_from_project(pid, st["title"], m, ref)
+    c = cast.save_from_project(pid, st["title"], m, ref, style=(st.get("opts") or {}).get("style"))
+    if not any(cast.view_path(c["id"], v).exists() for v in cast.VIEW_NAMES) and not jobs_for(f"cast:{c['id']}"):
+        cast.Draft(c["id"]).set(view_status="queued", view_msg="")
+        ENGINE.submit(f"cast:{c['id']}", "views")   # side + back views for side-profile / from-behind shots
+    return c
+
+
+@app.post("/api/cast/{cid}/category")
+def cast_category(cid: str, category: str = Body(..., embed=True)):
+    try:
+        return cast.set_category(cid, category)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
 
 
 @app.post("/api/cast/{cid}/delete")
@@ -459,6 +649,8 @@ def cast_delete(cid: str):
         raise HTTPException(400, "bad cast id")
     if not (d / "cast.json").exists():
         raise HTTPException(404, "no such cast member")
+    if jobs_for(f"cast:{cid}"):
+        raise HTTPException(409, "this character is being made; wait or stop the task first")
     return {"ok": True, "trash": to_trash("cast", d, cid)}
 
 
@@ -532,6 +724,142 @@ def wf_project_set(pid: str, role: str = Body(...), id: str = Body(...)):
         raise HTTPException(400, str(e))
     p.log(f"workflow: {role} -> {workflows.entry(id)['name']}")
     return workflows.project_selection(p.dir)
+
+
+# ---------- 3D model library (VJ custom scenes)
+
+@app.get("/api/vj/models")
+def vj_models():
+    return models.list_models(drafts=True)
+
+
+@app.post("/api/vj/models/generate")
+def vj_model_generate(idea: str = Body(...), name: str = Body("")):
+    """A 3D model from a sentence: 4 candidate pictures first (about 2 minutes), then the user picks one."""
+    if not idea.strip():
+        raise HTTPException(400, "describe the model first")
+    m = models.create_draft(idea, name)
+    ENGINE.submit(f"model:{m['id']}", "images")
+    return m
+
+
+def _model_draft(mid):
+    m = models.get(mid, drafts=True)
+    if not m or not m.get("status"):
+        raise HTTPException(404, "no such model draft")
+    if jobs_for(f"model:{mid}"):
+        raise HTTPException(409, "this model is already being made")
+    return m
+
+
+@app.post("/api/vj/models/{mid}/regen")
+def vj_model_regen(mid: str, prompt: str | None = Body(None), idea: str | None = Body(None)):
+    """New candidate pictures: with the edited picture prompt, or a new prompt written from the (edited) idea."""
+    _model_draft(mid)
+    d = models.Draft(mid)
+    if idea is not None and idea.strip():
+        d.set(idea=idea.strip()[:1000], prompt="")
+    elif prompt is not None and prompt.strip():
+        d.set(prompt=prompt.strip()[:1500])
+    d.set(status="queued", msg="")
+    ENGINE.submit(f"model:{mid}", "images")
+    return {"ok": True}
+
+
+@app.post("/api/vj/models/{mid}/pick")
+def vj_model_pick(mid: str, k: int = Body(..., embed=True)):
+    """Turn candidate k into a 3D model with TRELLIS 2 (8-11 minutes on the GPU)."""
+    _model_draft(mid)
+    if not models.cand_path(mid, k).is_file():
+        raise HTTPException(400, "no such picture")
+    models.Draft(mid).set(status="queued", stage="mesh", msg="", picked=k)
+    ENGINE.submit(f"model:{mid}", "mesh", k=k)
+    return {"ok": True}
+
+
+@app.get("/modelfiles/{mid}/cand/{k}.png")
+def vj_model_cand(mid: str, k: int):
+    if not models.get(mid, drafts=True) or not models.cand_path(mid, k).is_file():
+        raise HTTPException(404)
+    return FileResponse(models.cand_path(mid, k), headers={"Cache-Control": "no-cache"})
+
+
+@app.post("/api/vj/models/upload")
+async def vj_model_upload(request: Request, name: str = "model.glb"):
+    ext = Path(name).suffix.lower()
+    if ext not in models.EXT or ext == ".gltf":
+        raise HTTPException(400, f"unsupported model type {ext or '(none)'}: use .glb, .fbx, .obj, .stl or .ply")
+    tmp = models.MODELS / f"_upload_{time.strftime('%Y%m%d_%H%M%S')}{ext}"
+    models.MODELS.mkdir(exist_ok=True)
+    size = 0
+    with open(tmp, "wb") as fh:
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > 500 * 1024 * 1024:
+                fh.close()
+                tmp.unlink(missing_ok=True)
+                raise HTTPException(413, "file too large (500 MB max)")
+            fh.write(chunk)
+    m = models.add_file(name, tmp)
+    models.thumbnail_async(m["id"])
+    ENGINE.submit(f"model:{m['id']}", "rig")   # eyes / mouth for the lead's performance in VJ
+    return m
+
+
+@app.post("/api/vj/models/{mid}")
+def vj_model_edit(mid: str, name: str = Body(None), desc: str = Body(None), yaw: int = Body(None)):
+    old = models.get(mid, drafts=True)
+    if not old:
+        raise HTTPException(404, "no such model")
+    m = models.update(mid, name, desc, yaw)
+    if yaw is not None and yaw % 360 != old.get("yaw", 0):
+        models.thumbnail_async(mid)
+        if not old.get("status") and not jobs_for(f"model:{mid}"):
+            ENGINE.submit(f"model:{mid}", "rig")   # the marks were made on the old front view
+    return m
+
+
+@app.post("/api/vj/models/{mid}/rig")
+def vj_model_rig(mid: str, rig: dict | None = Body(None), auto: bool = Body(False)):
+    """Eyes / mouth of a model: auto = the vision model marks them again (GPU queue); rig = marks set on the page
+    ({eyes: [[x, y], ...], mouth: [x, y] | null}, fractions of the front view)."""
+    m = models.get(mid)
+    if not m:
+        raise HTTPException(404, "no such model")
+    if auto:
+        if jobs_for(f"model:{mid}"):
+            raise HTTPException(409, "this model is busy")
+        models.Draft(mid).set(rig_status="queued", rig_msg="")
+        ENGINE.submit(f"model:{mid}", "rig")
+        return {"ok": True}
+    if rig is None:
+        raise HTTPException(400, "send rig or auto")
+    return models.set_rig(mid, {**rig, "auto": False})
+
+
+@app.get("/modelfiles/{mid}/front.jpg")
+def vj_model_front(mid: str):
+    if not models.get(mid) or not models.front_path(mid).is_file():
+        raise HTTPException(404)
+    return FileResponse(models.front_path(mid), headers={"Cache-Control": "no-cache"})
+
+
+@app.post("/api/vj/models/{mid}/delete")
+def vj_model_delete(mid: str):
+    if jobs_for(f"model:{mid}"):
+        raise HTTPException(409, "this model is being made: stop the job first")
+    try:
+        models.delete(mid)
+    except KeyError:
+        raise HTTPException(404, "no such model")
+    return {"ok": True}
+
+
+@app.get("/modelfiles/{mid}/thumb.jpg")
+def vj_model_thumb(mid: str):
+    if not models.get(mid) or not (models.MODELS / mid / "thumb.jpg").is_file():
+        raise HTTPException(404)
+    return FileResponse(models.MODELS / mid / "thumb.jpg", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/files/{pid}/{path:path}")
@@ -680,24 +1008,37 @@ def youtube_logout():
 def publish_get(pid: str):
     p = proj(pid)
     return {"publish": publish.state(p), "rights": publish.rights(p), "busy": publish.busy(pid),
-            "final": p.load().get("final"), "aspect": ENGINE.opts(p)["aspect"]}
+            "final": p.load().get("final"), "aspect": ENGINE.opts(p)["aspect"], "platforms": publish.public_specs()}
 
 
 @app.post("/api/projects/{pid}/publish/prepare")
-def publish_prepare(pid: str, regen_text: bool = Body(True, embed=True)):
+def publish_prepare(pid: str, regen_text: bool = Body(True), platform: str = Body("youtube")):
     p = proj(pid)
     if not p.load().get("final"):
         raise HTTPException(400, "no final cut yet: assemble the MV first")
+    if platform != "youtube" and platform not in publish.PLATFORMS:
+        raise HTTPException(400, "unknown platform")
     try:
-        publish.start(p, "prepare", lambda p: publish.prepare(ENGINE, p, regen_text))
+        if platform == "youtube":
+            publish.start(p, "prepare", lambda p: publish.prepare(ENGINE, p, regen_text))
+        else:
+            publish.start(p, "prepare_" + platform, lambda p: publish.prepare_platform(ENGINE, p, platform, regen_text))
     except RuntimeError as e:
         raise HTTPException(409, str(e))
     return {"ok": True}
 
 
 @app.post("/api/projects/{pid}/publish/meta")
-def publish_meta(pid: str, kind: str = Body(...), meta: dict = Body(...)):
+def publish_meta(pid: str, kind: str = Body("video"), meta: dict = Body(...), platform: str = Body("youtube")):
     p = proj(pid)
+    if platform != "youtube":
+        if platform not in publish.PLATFORMS:
+            raise HTTPException(400, "unknown platform")
+        clean = publish.clean_pf_meta(platform, meta)
+        if not clean["title"] and not clean["description"]:
+            raise HTTPException(400, "the text is empty")
+        publish._set_pf(p, platform, meta=clean)
+        return {"meta": clean}
     if kind not in ("video", "shorts"):
         raise HTTPException(400, "kind must be video or shorts")
     clean = {"title": str(meta.get("title") or "").strip()[:100],
@@ -714,9 +1055,20 @@ def publish_meta(pid: str, kind: str = Body(...), meta: dict = Body(...)):
 
 
 @app.post("/api/projects/{pid}/publish/record")
-def publish_record(pid: str, kind: str = Body(...), url: str = Body(...)):
-    """Manual mode: the user uploaded in YouTube Studio themselves and pastes the link here."""
+def publish_record(pid: str, kind: str = Body("video"), url: str = Body(...), platform: str = Body("youtube")):
+    """Manual mode: the user uploaded on the platform themselves and pastes the link here."""
     p = proj(pid)
+    if platform != "youtube":
+        if platform not in publish.PLATFORMS or kind not in ("video", "vertical"):
+            raise HTTPException(400, "unknown platform or kind")
+        u = url.strip()
+        if not re.fullmatch(r"https?://\S{4,500}", u):
+            raise HTTPException(400, "paste the post link (starting with https://)")
+        meta = ((p.load().get("publish") or {}).get("pf") or {}).get(platform, {}).get("meta") or {}
+        rec = {"platform": platform, "kind": kind, "url": u, "manual": True, "title": meta.get("title"), "t": time.time()}
+        p.update(lambda st: st.setdefault("publish", {}).setdefault("uploads", []).append(rec))
+        p.log(f"publish: recorded {platform} post {u} ({kind})")
+        return rec
     if kind not in ("video", "shorts"):
         raise HTTPException(400, "kind must be video or shorts")
     m = re.fullmatch(r"https://(?:www\.|m\.)?(?:youtube\.com/(?:watch\?v=|shorts/)|youtu\.be/)([\w-]{11})\S*", url.strip())

@@ -3,6 +3,7 @@
 .spotify/
 .youtube/
 .llm/
+.blender/
 .env
 *.key
 
@@ -31,6 +32,7 @@ shots/stage/
 shots/stage2/
 shots/tests/
 branding/
+models/
 workflows/user/
 data/genres.json
 *.wav

@@ -40,9 +40,128 @@ try { pubMode = localStorage.getItem("mv_pubmode") === "manual" ? "manual" : "ap
 const PRIV = [["private", "私享"], ["unlisted", "不公开（有链接可看）"], ["public", "公开"]];
 const JOB_LABEL = { prepare: "准备发布素材", upload_video: "上传完整 MV", upload_shorts: "上传 Shorts" };
 
+const PF_ORDER = ["youtube", "wechat", "douyin", "bilibili", "xiaohongshu"];
+let pubPf = "youtube", pubPfs = PF_ORDER.slice(), pubPfEdit = false;
+try {
+  pubPf = localStorage.getItem("mv_pubpf") || "youtube";
+  const v = JSON.parse(localStorage.getItem("mv_pubpfs") || "null");
+  if (Array.isArray(v) && v.length) pubPfs = PF_ORDER.filter((k) => v.includes(k));
+} catch (e) { /* storage blocked */ }
+if (!pubPfs.length) pubPfs = PF_ORDER.slice();
+const pfName = (r, k) => k === "youtube" ? "YouTube" : t(r.platforms?.[k]?.name || k);
+
 function publishPanel(st) {
   if (!st.final) return "";
-  return `<div class="label">${t("发布到 YouTube")}</div><div id="pubbox" class="muted">${t("读取…")}</div>`;
+  return `<div class="label">${t("发布")}</div><div id="pubtabs" class="srcbar pubtabs"></div><div id="pubbox" class="muted">${t("读取…")}</div>`;
+}
+
+async function initPublish() {
+  const box = $("#pubbox");
+  if (!box) return;
+  let r;
+  try { r = await api(`/api/projects/${cur}/publish`); } catch (e) { box.textContent = pubErr(e); return; }
+  if (!pubPfs.includes(pubPf)) pubPf = pubPfs[0];
+  const tabs = $("#pubtabs");
+  tabs.innerHTML = pubPfs.map((k) => `<button data-pf="${k}" class="${k === pubPf ? "on" : ""}">${esc(pfName(r, k))}</button>`).join("")
+    + `<button id="pubpfedit" title="${t("选择要显示的平台")}">⚙ ${t("平台")}</button>`
+    + (pubPfEdit ? `<div class="pfpick">${PF_ORDER.map((k) => `<label class="chk"><input type="checkbox" data-pfon="${k}" ${pubPfs.includes(k) ? "checked" : ""}> ${esc(pfName(r, k))}</label>`).join("")}</div>` : "");
+  tabs.querySelectorAll("[data-pf]").forEach((b) => b.onclick = () => {
+    pubPf = b.dataset.pf;
+    try { localStorage.setItem("mv_pubpf", pubPf); } catch (e) { /* storage blocked */ }
+    initPublish();
+  });
+  $("#pubpfedit").onclick = () => { pubPfEdit = !pubPfEdit; initPublish(); };
+  tabs.querySelectorAll("[data-pfon]").forEach((c) => c.onchange = () => {
+    const on = [...tabs.querySelectorAll("[data-pfon]:checked")].map((x) => x.dataset.pfon);
+    if (!on.length) { c.checked = true; return; }
+    pubPfs = PF_ORDER.filter((k) => on.includes(k));
+    try { localStorage.setItem("mv_pubpfs", JSON.stringify(pubPfs)); } catch (e) { /* storage blocked */ }
+    initPublish();
+  });
+  if (pubPf === "youtube") return renderYoutube(box, r);
+  renderPf(box, r, pubPf);
+}
+
+function jobLine(job, r) {
+  if (!job) return "";
+  const label = job.kind.startsWith("prepare_") ? t("准备{0}素材", pfName(r, job.kind.slice(8))) : t(JOB_LABEL[job.kind] || job.kind);
+  return `<p class="${job.status === "error" ? "issues" : "muted"}">${esc(label)}: ${esc(t({ running: "进行中", done: "完成", error: "出错" }[job.status] || job.status))}${job.msg ? " · " + esc(job.msg) : ""}</p>`;
+}
+
+// ---------- WeChat Channels / Douyin / Bilibili / Xiaohongshu: platform-styled text + cover + vertical cut, posted by hand
+function renderPf(box, r, k) {
+  const spec = r.platforms[k], pub = r.publish || {}, mine = (pub.pf || {})[k] || {}, m = mine.meta, a = mine.assets || {};
+  const running = r.busy, name = pfName(r, k);
+  const F2 = (p) => `/files/${cur}/${p}?v=${Math.round((a.t || 0) % 100000)}`;
+  let h = `<p class="${r.rights.level === "ok" ? "muted" : "issues"}">${t("歌曲版权：")}${esc(t(r.rights.note))}</p>` + jobLine(pub.job, r);
+  if (!m) {
+    h += `<p>${t("为{0}生成标题、描述、话题（按该平台的风格和字数限制）、{1}×{2} 封面和竖屏副歌片段，检查修改后自己去平台发布。", name, spec.cover[0], spec.cover[1])}</p>
+      <div class="actions"><button id="pfprep" class="primary" ${running ? "disabled" : ""}>${t("准备{0}素材", name)}</button></div>`;
+    box.className = ""; box.innerHTML = h; bindPf(r, k); return;
+  }
+  if (a.video && a.video !== r.final) h += `<p class="issues">${t("成片已更新：重新准备素材，让竖屏片段和封面用新版本。")}</p>`;
+  const vids = { vertical: a.vertical, final: r.final };
+  h += `<div class="pubgrid">
+    ${a.cover ? `<figure><img src="${F2(a.cover)}" style="width:${spec.cover[0] > spec.cover[1] ? 320 : 220}px"><figcaption>${t("封面 {0}×{1}（取自 {2}）", spec.cover[0], spec.cover[1], esc((a.cover_src || "").split("/").pop()))}</figcaption></figure>` : ""}
+    ${a.vertical ? `<figure><video src="${F2(a.vertical)}" controls preload="metadata" style="height:320px"></video><figcaption>${t("竖屏片段 {0}–{1}s", (a.window || [0, 0])[0].toFixed(1), (a.window || [0, 0])[1].toFixed(1))}</figcaption></figure>` : ""}
+  </div>`;
+  h += `<div class="kv postkv">
+    <div>${t(spec.title[0])} <span class="muted small" data-cnt="pft" data-max="${spec.title[1]}">${[...m.title].length}/${spec.title[1]}</span></div><input id="pft" maxlength="${spec.title[1]}" value="${esc(m.title)}">
+    <div>${t(spec.description[0])} <span class="muted small" data-cnt="pfd" data-max="${spec.description[1]}">${[...m.description].length}/${spec.description[1]}</span></div><textarea id="pfd" rows="8" maxlength="${spec.description[1]}">${esc(m.description)}</textarea>
+    <div>${t(spec.tags[0])} <span class="muted small">≤${spec.tags[1]}</span></div><input id="pfg" value="${esc((m.tags || []).join(", "))}">
+  </div>`;
+  if (spec.tags[2] === "hash") h += `<p class="muted small">${t("话题已写在描述末尾；改话题时记得同步描述。")}</p>`;
+  h += `<label class="chk"><input type="checkbox" id="pubrights"> ${t("我拥有这首歌和画面的发布权利；发布时会按平台要求声明「内容由 AI 生成」。")}</label>`;
+  const dl = (p, label) => p ? `<a class="btn" href="/files/${cur}/${p}" download>${t(label)}</a>` : "";
+  const vlabel = { vertical: "竖屏片段", final: "完整 MV" };
+  h += `<div class="actions"><button id="pfsave">${t("保存文案")}</button><button id="pfprep" ${running ? "disabled" : ""}>${t("重新准备素材")}</button></div>
+  <ol class="manual">
+    <li>${t("下载文件：")} ${spec.videos.map((v) => dl(vids[v], vlabel[v])).join(" ")} ${dl(a.cover, "封面")}</li>
+    <li>${t("打开发布页面：")} <a class="btn" href="${esc(spec.upload_url)}" target="_blank" rel="noopener">${esc(t(spec.upload_label))} ↗</a></li>
+    <li>${t("复制文案粘贴进去：")}
+      <div class="row"><button data-pfcopy="pft">${t(spec.title[0])}</button><button data-pfcopy="pfd">${t(spec.description[0])}</button><button data-pfcopy="pfg">${t(spec.tags[0])}</button></div></li>
+    ${spec.steps.map((x) => `<li>${esc(t(x))}</li>`).join("")}
+    <li>${t("发布后把链接贴在这里，记录到「已发布」：")}
+      <div class="row"><select id="pfrec_kind"><option value="vertical">${t("竖屏片段")}</option><option value="video">${t("完整 MV")}</option></select>
+      <input id="pfrec_url" placeholder="${esc(t(spec.record_hint))}" style="flex:1"><button id="pfrec">${t("记录")}</button></div></li>
+  </ol>`;
+  const ups = (pub.uploads || []).filter((u) => u.platform === k);
+  if (ups.length) h += `<div class="label">${t("已发布")}</div>` + ups.slice().reverse().map((u) =>
+    `<div class="muted">${new Date(u.t * 1000).toLocaleString()} · ${u.kind === "vertical" ? t("竖屏片段") : t("完整 MV")} · <a href="${esc(u.url)}" target="_blank" rel="noopener">${esc(u.url)}</a></div>`).join("");
+  box.className = ""; box.innerHTML = h; bindPf(r, k);
+}
+
+function bindPf(r, k) {
+  const spec = r.platforms[k], m = (((r.publish || {}).pf || {})[k] || {}).meta;
+  const tags = () => $("#pfg").value.split(/[,，#\s]+/).map((x) => x.trim()).filter(Boolean);
+  const read = () => ({ title: $("#pft").value, description: $("#pfd").value, tags: tags() });
+  const save = () => api(`/api/projects/${cur}/publish/meta`, { platform: k, meta: read() });
+  document.querySelectorAll("[data-cnt]").forEach((c) => {
+    const el = $("#" + c.dataset.cnt);
+    el.oninput = () => { c.textContent = `${[...el.value].length}/${c.dataset.max}`; };
+  });
+  const prep = $("#pfprep");
+  if (prep) prep.onclick = async () => {
+    const regen = !m || confirm(t("重新生成文案吗？（取消 = 保留现有文案，只重做封面和竖屏片段）"));
+    try { await api(`/api/projects/${cur}/publish/prepare`, { platform: k, regen_text: regen }); } catch (e) { return alert(pubErr(e)); }
+    lastPanelKey = ""; refresh();
+  };
+  const sv = $("#pfsave");
+  if (sv) sv.onclick = async () => { try { await save(); sv.textContent = t("已保存"); } catch (e) { alert(pubErr(e)); } };
+  document.querySelectorAll("[data-pfcopy]").forEach((b) => b.onclick = async () => {
+    if (!$("#pubrights").checked) return alert(t("请先勾选权利确认。"));
+    const id = b.dataset.pfcopy, el = $("#" + id);
+    const text = id === "pfg" ? (spec.tags[2] === "hash" ? tags().map((x) => "#" + x).join(" ") : tags().join(",")) : el.value;
+    try { await navigator.clipboard.writeText(text); } catch (e) { el.select(); document.execCommand("copy"); }
+    save().catch(() => {});
+    const old = b.textContent; b.textContent = t("已复制"); setTimeout(() => { b.textContent = old; }, 1200);
+  });
+  const rec = $("#pfrec");
+  if (rec) rec.onclick = async () => {
+    try { await api(`/api/projects/${cur}/publish/record`, { platform: k, kind: $("#pfrec_kind").value, url: $("#pfrec_url").value.trim() }); }
+    catch (e) { return alert(pubErr(e)); }
+    lastPanelKey = ""; refresh();
+  };
 }
 
 function metaForm(kind, m) {
@@ -56,12 +175,9 @@ function metaForm(kind, m) {
   </div>`;
 }
 
-async function initPublish() {
-  const box = $("#pubbox");
-  if (!box) return;
-  let r, y;
-  try { [r, y] = await Promise.all([api(`/api/projects/${cur}/publish`), api("/api/youtube")]); }
-  catch (e) { box.textContent = pubErr(e); return; }
+async function renderYoutube(box, r) {
+  let y;
+  try { y = await api("/api/youtube"); } catch (e) { box.textContent = pubErr(e); return; }
   const pub = r.publish || {}, a = pub.assets || {}, job = pub.job, running = r.busy;
   const F2 = (p) => `/files/${cur}/${p}?v=${Math.round((a.t || 0) % 100000)}`;
   let h = "";
@@ -70,7 +186,7 @@ async function initPublish() {
     <button data-pubmode="api" class="${pubMode === "api" ? "on" : ""}">${t("API 自动上传")}</button>
     <button data-pubmode="manual" class="${pubMode === "manual" ? "on" : ""}">${t("手动上传")}</button></div>`;
   if (pubMode === "api" && !y.signed_in) h += `<p class="issues">${t("还没登录 YouTube：去「设置」添加 OAuth 客户端并登录，或改用「手动上传」。")} <a href="#settings">${t("设置")}</a></p>`;
-  if (job) h += `<p class="${job.status === "error" ? "issues" : "muted"}">${esc(t(JOB_LABEL[job.kind] || job.kind))}: ${esc(t({ running: "进行中", done: "完成", error: "出错" }[job.status] || job.status))}${job.msg ? " · " + esc(job.msg) : ""}</p>`;
+  h += jobLine(job, r);
   if (!pub.meta) {
     h += `<p>${t("先生成标题、简介、标签、缩略图和竖屏 Shorts 片段（副歌，≤59 秒），检查修改后再上传。")}</p>
       <div class="actions"><button id="pubprep" class="primary" ${running ? "disabled" : ""}>${t("准备发布素材")}</button></div>`;
@@ -106,7 +222,7 @@ async function initPublish() {
         <input id="pubrec_url" placeholder="https://youtu.be/..." style="flex:1"><button id="pubrec">${t("记录")}</button></div></li>
     </ol>`;
   }
-  const ups = pub.uploads || [];
+  const ups = (pub.uploads || []).filter((u) => !u.platform || u.platform === "youtube");
   if (ups.length) h += `<div class="label">${t("已上传")}</div>` + ups.slice().reverse().map((u) =>
     `<div class="muted">${new Date(u.t * 1000).toLocaleString()} · ${u.kind === "shorts" ? "Shorts" : "MV"} · <a href="${esc(u.url)}" target="_blank" rel="noopener">${esc(u.url)}</a> · ${esc(u.manual ? t("手动") : (u.privacy || ""))}${u.privacy === "private" && u.requested !== "private" ? " · " + t("被锁定为私享：在 YouTube Studio 改为公开") : ""}</div>`).join("");
   h += `<p class="muted small">${t("提示：YouTube 合作伙伴计划（获得广告收益）需要 1000 订阅 + 4000 小时观看或 1000 万次 Shorts 观看；大量相似的模板化 AI 视频不能获利。每支 MV 写不同的创意和文案。")}</p>`;

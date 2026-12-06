@@ -128,7 +128,9 @@ Hard-won rules (from previous productions):
   outfit, glowing details). video_desc: a short identifying phrase, e.g. "the woman with the silver-white bob and
   black techwear jacket".
 - frame_style: style suffix for still frames (camera, lens, grain, "photorealistic, no text, no watermark").
-  video_style: one short sentence for the video model.
+  video_style: one short sentence for the video model about the LOOK only (camera feel, motion quality, grain,
+  colour): it is appended to every shot's motion prompt, including empty shots, so never name a member, a
+  creature or an action in it (a "the mammoth swings its halberd" here put the mammoth into every empty shot).
 - stage_plate: an EMPTY stage seen from the audience pit at the front edge of a raised stage, so performers are
   later placed ON the stage floor with the back wall close behind them. Include "empty stage with no people,
   no letters, no signage". Avoid screens that could show faces or text: describe their content as abstract light.
@@ -173,8 +175,12 @@ def concept(brief, song=None, cast=None, vmode="stage", style=None):
         text += ("\n\nThe members are FIXED: they come from the user's cast library and already have reference "
                  "portraits. Use exactly these members (same names, noun, look, signature_color, video_desc, in "
                  "this order) and no others; design the stage, lights and styles to suit them.\n"
-                 + json.dumps([{k: m[k] for k in ("name", "noun", "look", "signature_color", "video_desc")}
-                               for m in cast], ensure_ascii=False))
+                 + json.dumps([{k: m.get(k, "") for k in ("name", "category", "noun", "look", "signature_color",
+                                                          "video_desc")} for m in cast], ensure_ascii=False))
+        if any(m.get("category") not in (None, "", "human") for m in cast):
+            text += ("\ncategory tells what kind of character each member is (human / cartoon / animal / creature / "
+                     "object): keep that nature in every frame (an animal stays an animal, a cartoon stays drawn in "
+                     "that cartoon look) and give it poses and actions that suit it.")
     if song:
         text += ("\n\nThe song ALREADY EXISTS and must not change. Copy its title, style and lyrics into your answer "
                  "exactly as given and design the members, looks, stage and lights to fit it. Choose the number and "
@@ -365,6 +371,34 @@ def publish_meta(title, style, lyrics="", brief="", visuals="", instrumental=Fal
     return r
 
 
+# ---------------------------------------------------------------- publishing on other platforms (manual)
+PF_SCHEMA = _obj({"title": S, "description": S, "tags": {"type": "array", "items": S}})
+PF_SYSTEM = """You write the post text for an original AI-made music video (song and pictures were made with AI tools
+by the uploader) on one platform. Platform and its style:
+{style}
+Limits: title <= {tmax} characters; description <= {dmax} characters; {tn} tags.
+Write in Simplified Chinese (keep the song title as it is, even if it is English). Tags: Chinese where natural,
+each without the # sign; always include AI音乐 and 原创音乐.{hash}
+Say plainly that the music and visuals were made with AI tools (one short line). Never claim a real artist, label
+or brand; no links, no QR codes, no "全网同名", no mentions of other platforms; no clickbait or exaggeration."""
+
+
+def platform_meta(spec, ctx, allow_local=True):
+    """spec = publish.PLATFORMS[...]; ctx = publish._song_ctx(). allow_local=False: Claude only."""
+    hash_note = ("\nEnd the description with the same tags written as #话题 separated by spaces."
+                 if spec["tags"][2] == "hash" else
+                 "\nDo not put # tags in the description (tags go in a separate field).")
+    system = PF_SYSTEM.format(style=spec["style"], tmax=spec["title"][1], dmax=spec["description"][1],
+                              tn=f"{min(3, spec['tags'][1])}-{spec['tags'][1]}", hash=hash_note)
+    text = (f"Song title: {ctx['title'] or '(untitled)'}\nStyle: {ctx['style']}\n"
+            + (f"Creator's idea for the video: {ctx['brief']}\n" if ctx["brief"] else "")
+            + (f"What the video shows: {ctx['visuals']}\n" if ctx["visuals"] else "")
+            + ("Instrumental (no lyrics).\n" if ctx["instrumental"] or not ctx["lyrics"].strip()
+               else f"Lyrics:\n{ctx['lyrics'][:3000]}\n"))
+    return _call(system, [{"type": "text", "text": text}], PF_SCHEMA, effort="low", max_tokens=8000,
+                 task="publish" if allow_local else None)
+
+
 # ---------------------------------------------------------------- shot design
 SIZES =["close-up", "medium close-up", "medium", "wide"]
 KINDS = ["solo", "duo", "stage_wide", "back_view", "empty"]
@@ -478,8 +512,19 @@ def _design_brief(members, lights, ctx):
 
 
 def _design_brief_base(members, lights, ctx):
+    nonhuman = ""
     if isinstance(members, dict):
-        mem = "\n".join(f"- {n} ({m.get('noun', 'person')}): {m.get('look', '')}" for n, m in members.items())
+        mem = "\n".join(f"- {n} ({m.get('noun', 'person')}"
+                        + (f", {m['category']}" if m.get("category") not in (None, "", "human") else "")
+                        + f"): {m.get('look', '')}" for n, m in members.items())
+        nh = [n for n, m in members.items() if m.get("category") in ("animal", "creature", "object", "other")]
+        if nh:
+            nonhuman = (f"\n\nNON-HUMAN MEMBERS ({', '.join(nh)}): they stay what they are in every row. Give them "
+                        "actions that suit their body (an animal sits, hops, tilts its head, swishes its tail, "
+                        "perks its ears; a creature or robot uses its own features; an object bounces, spins, "
+                        "tilts, glows) - never hand gestures, holding things or human poses. Animals and creatures "
+                        "may lip-sync like an animated-film character; members that are objects never lip-sync "
+                        "(lipsync null) and get no gaze. end_state describes their position/pose the same way.")
     else:
         mem = ", ".join(members)
     lt = "\n".join(f"- {k}: {v}" for k, v in lights.items()) if isinstance(lights, dict) else ", ".join(lights)
@@ -489,7 +534,7 @@ def _design_brief_base(members, lights, ctx):
             + (f"\nStage (the set every shot happens on): {ctx['stage_plate']}" if ctx.get("stage_plate") else "")
             + ("\nSUBJECTS (show them in at least two thirds of the rows): " + "; ".join(ctx["subjects"])
                if ctx.get("subjects") else "")
-            + f"\n\nMembers (left to right on stage):\n{mem}\n\nLighting keys:\n{lt}")
+            + f"\n\nMembers (left to right on stage):\n{mem}{nonhuman}\n\nLighting keys:\n{lt}")
 
 
 def _design_call(system, content, ctx=None):
@@ -544,8 +589,262 @@ def design(bars_text, members, lights, feedback=None, context=None):
     return _design_call(DESIGN_SYSTEM, content, context)
 
 
+# ---------------------------------------------------------------- VJ mode (Blender abstract visuals)
+VJ_SYSTEM = """You are a VJ designing abstract, audio-reactive visuals for a whole song. They are rendered by
+Blender from fixed procedural templates; every template already reacts to the kick drum, bass, hi-hats, vocals
+and loudness on its own. You choose, over the bar grid, which template plays, its colours and how hard it hits.
+
+Templates:
+{templates}
+Cameras: {cameras}
+
+Rules:
+- rows cover every bar of the grid exactly once, in order (first_bar..last_bar inclusive, no gaps, no overlaps).
+- Change the template at section boundaries; a long section (16+ bars) may be split once at a 4- or 8-bar
+  boundary. Rows are at least 4 bars long, except a short section that is shorter than that.
+- Do not use the same template in two neighbouring rows. Use variety: with 6+ rows use at least 5 different
+  templates; pick the ones that fit the song's style (e.g. terrain for retro / synthwave, lasers and warp for EDM).
+- Energy drives the choice (each template says which energy it suits): quiet intro / outro / breakdown -> a calm
+  template, intensity 0.2-0.5, speed 0.6-0.9; verses -> medium (0.4-0.7); choruses / drops -> a high-energy
+  template, intensity 0.8-1.0, speed 1.2-1.6. Repeated choruses keep the same template but the last one is the
+  most intense.
+- palette: 2-4 saturated neon hex colours (#rrggbb) per row. Build ONE colour story for the song (2-3 related
+  palettes that come back, e.g. verses cool, choruses hot); avoid white and pastel. background: a very dark hex.
+- Follow the user's visual idea if there is one (colours, mood). idea: one sentence describing the plan.
+- template "custom": a scene built for this song from the user's idea, for what the templates can't show (e.g.
+  "jellyfish drifting in the deep sea", "a city skyline breathing with the bass", "a tiger made of light"). Write
+  custom_idea: one concrete visual sentence - what is in the picture, how it moves, what reacts to the music. Use
+  custom where the user's idea asks for it (their main subject should get a custom row in the key sections), at
+  most 4 different custom ideas per song; repeated sections reuse the exact same custom_idea text. Other rows:
+  custom_idea "".
+- shape: only used by the trail template (triangle / square / circle tunnel, or a twisting ribbon); for other
+  templates write "circle". Repeated choruses that use trail keep the same shape; push looks down a tunnel's
+  inside (not for ribbon)."""
+
+VJ_SCHEMA = _obj({"idea": S, "background": S, "rows": {"type": "array", "items": _obj({
+    "first_bar": {"type": "integer"}, "last_bar": {"type": "integer"},
+    "template": {"type": "string", "enum": ["particles", "orbit", "helix", "terrain", "cubes", "spectrum", "tunnel",
+                                           "grid", "lasers", "warp", "trail", "custom"]},
+    "shape": {"type": "string", "enum": ["triangle", "ribbon", "circle", "square"]},
+    "custom_idea": S,
+    "palette": {"type": "array", "items": S}, "intensity": {"type": "number"}, "speed": {"type": "number"},
+    "camera": {"type": "string", "enum": ["orbit", "push", "drift"]}})}})
+
+
+def vj_design(sections_text, context, templates, cameras, feedback=None):
+    """context: {title, style, brief, instrumental}. Returns {idea, background, rows}."""
+    system = VJ_SYSTEM.format(templates="\n".join(f"- {k}: {v}" for k, v in templates.items()),
+                              cameras=", ".join(f"{k} ({v})" for k, v in cameras.items()))
+    text = (f"Song: {context.get('title') or '(untitled)'}\nStyle: {context.get('style') or '(unknown)'}\n"
+            f"Visual idea from the user: {context.get('brief') or '(none: follow the music)'}\n"
+            + ("The song is instrumental.\n" if context.get("instrumental") else "")
+            + f"\nSections over the bar grid:\n{sections_text}")
+    if feedback:
+        text += f"\n\nThe user asks for these changes to the previous plan:\n{feedback}"
+    return _call(system, [{"type": "text", "text": text}], VJ_SCHEMA, effort="medium", max_tokens=16000,
+                 task="design")
+
+
+VJ_HERO_SYSTEM = """You are a VJ designing audio-reactive visuals for a whole song around ONE lead 3D model: {hero}.
+The lead is the protagonist of the video, like the singer of a music video: it is in the centre of every frame for
+the whole song, really lit (palette-coloured rim lights, reflections). Blender renders it; everything already reacts
+to the kick, bass, hi-hats, vocals and loudness. Over the bar grid you choose what surrounds the lead, how it looks
+and moves, its colours and how hard it hits - so the video tells a story with the lead.
+
+Surroundings (env):
+{envs}
+Lead finish (material): original (its own textures), chrome, dark_metal, glossy (palette colour), neon_rim (dark
+metal with glowing palette edges), glow (flat neon light)
+Lead motion (hero_motion):
+{motions}
+What the lead itself does (acts, any combination; only these are possible for this model: {can}):
+{acts}
+Cameras: {cameras}
+
+Rules:
+- rows cover every bar of the grid exactly once, in order (first_bar..last_bar inclusive, no gaps, no overlaps).
+  Every row has template "hero".
+- Change env at section boundaries; a long section (16+ bars) may be split once at a 4- or 8-bar boundary. Rows
+  are at least 4 bars long, except a short section. No two neighbouring rows with the same env.
+- An arc for the lead across the song: it appears quietly in the intro (calm env, dark_metal or original, float,
+  low intensity), shows itself in the verses (original / glossy, spin), is transformed in the choruses and drops
+  (chrome or neon_rim; warp / lasers / spectrum; intensity 0.8-1.0, speed 1.2-1.6), the final chorus is the
+  climax (crown: its glowing copies circle it), and it fades out in the outro. Repeated choruses keep the same env
+  and finish, but the last one is the most intense. tumble only for a short wild moment (it shows the back).
+- The lead performs like a singer: mouth in the parts with vocals (it sings them), nod where the beat drives,
+  eyes for the big moments (choruses, drops - not everywhere, so they stay special), glitch for builds and drops.
+  Quiet intros / outros: few or no acts.
+- palette: 2-4 saturated neon hex colours (#rrggbb) per row; ONE colour story for the song (2-3 related palettes
+  that come back); avoid white and pastel. background: a very dark hex.
+- Follow the user's visual idea if there is one. idea: one sentence describing the story of the lead."""
+
+VJ_HERO_SCHEMA = _obj({"idea": S, "background": S, "rows": {"type": "array", "items": _obj({
+    "first_bar": {"type": "integer"}, "last_bar": {"type": "integer"},
+    "template": {"type": "string", "enum": ["hero"]},
+    "env": {"type": "string", "enum": ["nebula", "halo", "rings", "sun", "cubes", "spectrum", "warp", "lasers",
+                                       "crown", "trail"]},
+    "material": {"type": "string", "enum": ["original", "chrome", "dark_metal", "glossy", "neon_rim", "glow"]},
+    "hero_motion": {"type": "string", "enum": ["spin", "float", "breathe", "still", "tumble"]},
+    "acts": {"type": "array", "items": {"type": "string", "enum": ["mouth", "eyes", "nod", "glitch"]}},
+    "palette": {"type": "array", "items": S}, "intensity": {"type": "number"}, "speed": {"type": "number"},
+    "camera": {"type": "string", "enum": ["orbit", "push", "drift"]}})}})
+
+
+def vj_hero_design(sections_text, context, hero, envs, motions, cameras, feedback=None, acts=None, can=None):
+    """A plan around the lead model (hero: its name and description; can: the acts this model supports).
+    Returns {idea, background, rows}."""
+    system = VJ_HERO_SYSTEM.format(hero=hero, envs="\n".join(f"- {k}: {v}" for k, v in envs.items()),
+                                   motions="\n".join(f"- {k}: {v}" for k, v in motions.items()),
+                                   acts="\n".join(f"- {k}: {v}" for k, v in (acts or {}).items()),
+                                   can=", ".join(can or []) or "none",
+                                   cameras=", ".join(f"{k} ({v})" for k, v in cameras.items()))
+    text = (f"Song: {context.get('title') or '(untitled)'}\nStyle: {context.get('style') or '(unknown)'}\n"
+            f"Visual idea from the user: {context.get('brief') or '(none: follow the music)'}\n"
+            + ("The song is instrumental.\n" if context.get("instrumental") else "")
+            + f"\nSections over the bar grid:\n{sections_text}")
+    if feedback:
+        text += f"\n\nThe user asks for these changes to the previous plan:\n{feedback}"
+    return _call(system, [{"type": "text", "text": text}], VJ_HERO_SCHEMA, effort="medium", max_tokens=16000,
+                 task="design")
+
+
+VJ_SCENE_SYSTEM = """You are a VJ building one audio-reactive scene for a music video in Blender, from layers of
+procedural building blocks. Everything glows (emission) on a dark background with bloom; the colours come from the
+section's palette.
+
+{vocab}
+
+Write a scene that shows the idea as clearly as these blocks allow:
+- 1-4 layers. Usually one hero layer (the subject) plus 1-2 supporting layers (dust, stars, rings, a floor).
+- A concrete subject that geometry can't draw (an animal, a person's face, a city, a flower, a car) -> an "image"
+  layer: image_prompt describes ONLY that subject, glowing / luminous / neon, centered, on a pure black background,
+  no text (e.g. "a translucent glowing jellyfish with long trailing tentacles, bioluminescent cyan and magenta,
+  centered, pure black background"). At most one image layer; use camera front with it. Other layers:
+  image_prompt "".
+- A subject that matches a model in the library -> a "model" layer (better than an image: real 3D light,
+  reflections and shadows; set model = its id). A single big model: camera front or orbit; a ring of copies
+  around a centre piece looks like festival VJ footage. Never invent model ids.
+- Abstract ideas -> geometry only (points / rings / wire / streaks / bars ...).
+- Give every layer 1-3 react bindings that make sense (kick -> radius or size for punch, bass -> height or size,
+  vocal -> glow, high -> glow or jitter, level -> speed). amount 0-1.
+- Sizes: count within the element's range (more = denser, slower to render); size 0.2-3 (1 = normal); spread
+  0.3-3 (how far the layout extends, 1 = normal); motion_speed 0-2; glow 0-1.
+- Layers with layout "spiral" or "grid" are seen from above; "ring", "wave" and "line" face the camera.
+- desc: one sentence saying what the viewer sees."""
+
+VJ_LAYER = _obj({"element": S, "layout": S, "shape": S, "count": {"type": "integer"}, "size": {"type": "number"},
+                 "spread": {"type": "number"}, "motion": S, "motion_speed": {"type": "number"}, "color": S,
+                 "glow": {"type": "number"}, "image_prompt": S, "model": S, "material": S,
+                 "react": {"type": "array", "items": _obj({"curve": S, "target": S, "amount": {"type": "number"}})}})
+VJ_SCENE_SCHEMA = _obj({"desc": S, "camera": S, "layers": {"type": "array", "items": VJ_LAYER}})
+
+
+def vj_scene(idea, context, palette, vocab, feedback=None, current=None):
+    """One custom scene {desc, camera, layers} for a row's custom_idea."""
+    text = (f"Song: {context.get('title') or '(untitled)'}; style: {context.get('style') or '(unknown)'}\n"
+            f"User's overall idea: {context.get('brief') or '(none)'}\nThis scene: {idea}\n"
+            f"Palette: {', '.join(palette)}")
+    if current:
+        text += f"\n\nCurrent scene:\n{json.dumps(current, ensure_ascii=False)}"
+    if feedback:
+        text += f"\n\nChange it like this: {feedback}"
+    return _call(VJ_SCENE_SYSTEM.format(vocab=vocab), [{"type": "text", "text": text}], VJ_SCENE_SCHEMA,
+                 effort="medium", max_tokens=12000, task="design")
+
+
+VJ_CHECK_SCHEMA = _obj({"ok": {"type": "boolean"}, "problems": S, "scene": VJ_SCENE_SCHEMA})
+
+
+def vj_scene_check(idea, scene, stills, vocab, image=None):
+    """Look at test frames of a custom scene: does it show the idea? If not, return a corrected scene."""
+    system = (VJ_SCENE_SYSTEM.format(vocab=vocab) + "\n\nNow you check test frames rendered from the scene. ok = "
+              "the frames clearly show the idea and look good (subject visible and large enough, not a blown-out "
+              "white mess, not nearly empty or black, colours as intended). Abstract stylised looks are expected; "
+              "judge whether the idea reads. If not ok, write problems (one or two sentences) and a corrected "
+              "scene; if ok, return the scene unchanged and problems \"\".")
+    content = [{"type": "text", "text": f"Idea: {idea}\nScene: {json.dumps(scene, ensure_ascii=False)}"}]
+    if image:
+        content += [{"type": "text", "text": "Picture generated for the image layer:"}, _image_block(image, 512)]
+    for i, f in enumerate(stills):
+        content += [{"type": "text", "text": f"Test frame {i + 1}:"}, _image_block(f, 640)]
+    return _call(system, content, VJ_CHECK_SCHEMA, effort="medium", max_tokens=12000, task="qc")
+
+
 # ---------------------------------------------------------------- reference pick
 PICK_SCHEMA = _obj({"best": {"type": "integer"}, "reason": S})
+
+
+CHAR_KINDS = {
+    "human": "a human person (realistic)",
+    "cartoon": "a cartoon / anime character (a drawn person or character)",
+    "animal": "an animal character",
+    "creature": "a fantasy creature, robot or other non-human being",
+    "object": "an object brought to life (an anthropomorphic thing)",
+    "other": "any kind of character",
+}
+
+
+def character(desc, category, render, name=""):
+    """Design one reusable character for the cast library from the user's description."""
+    human = category in ("human", "cartoon")
+    schema = _obj({"name": S, "noun": ({"type": "string", "enum": ["woman", "man"]} if human else S),
+                   "look": S, "signature_color": S, "video_desc": S})
+    system = """You design reusable characters for an AI music-video pipeline (Qwen Image for stills, LTX-2.3 video).
+The character's reference portrait is generated from `look`, and every later frame is edited from that portrait,
+so the look must be very distinctive and stable.
+- name: a short stage name (one word, Latin letters); keep the user's name if they gave one. No real artists' names.
+- noun: what the character is in one plain English word (woman / man for people; otherwise e.g. cat, fox, robot,
+  dragon, teapot).
+- look: one dense English sentence for the portrait: species/age, face, eyes, hair/fur/surface, colours, outfit or
+  accessories, one or two signature details. Only what can be seen; no background, no pose, no text or logos.
+- signature_color: one or two colour words.
+- video_desc: a short identifying phrase starting with "the", e.g. "the small orange fox with a blue scarf".
+Write the user's idea faithfully; fill in what they left open so the character is memorable."""
+    text = (f"Kind of character: {CHAR_KINDS.get(category, CHAR_KINDS['other'])}.\nRendering style of the "
+            f"portrait: {render}.\n" + (f"Name: {name}\n" if name else "") + f"Description from the user:\n{desc}")
+    r = _call(system, [{"type": "text", "text": text}], schema, effort="low", max_tokens=4000, task="concept")
+    if name:
+        r["name"] = name
+    r["name"] = re.sub(r"[^\w-]", "", r["name"].replace(" ", ""))[:24] or "Char"
+    return r
+
+
+def model3d_prompt(idea, name=""):
+    """Picture prompt for a 3D model generated from the user's sentence (Qwen Image -> TRELLIS 2 image-to-3D)."""
+    schema = _obj({"name": S, "desc": S, "prompt": S})
+    system = """You turn a user's idea into one object that will be made into a 3D model for VJ visuals: an image model
+draws it, then an image-to-3D model reconstructs it from that single picture.
+- prompt: one dense English sentence describing only the object: what it is, shape, materials, colours, surface
+  detail, glowing parts. One solid object (no scenes, rooms, landscapes, crowds, text, logos; no background, no
+  pose of a camera). Thin loose parts (hair strands, smoke, liquid, sparks) reconstruct badly: make them solid
+  sculpted forms. Keep the user's idea faithful and make it striking.
+- desc: a short English phrase saying what the model is, used later to choose models for scenes (e.g. "chrome
+  cyborg skull with violet circuit lines").
+- name: a short display name in the user's language (keep the user's name if they gave one)."""
+    text = (f"Name: {name}\n" if name else "") + f"Idea from the user:\n{idea}"
+    r = _call(system, [{"type": "text", "text": text}], schema, effort="low", max_tokens=4000, task="concept")
+    if name:
+        r["name"] = name
+    return r
+
+
+PT = _obj({"x": {"type": "number"}, "y": {"type": "number"}})
+RIG_SCHEMA = _obj({"has_eyes": {"type": "boolean"}, "left_eye": PT, "right_eye": PT,
+                   "has_mouth": {"type": "boolean"}, "mouth": PT})
+
+
+def model_rig(image, desc=""):
+    """Eyes and mouth on the front view of a 3D model, as fractions of the picture (x right, y down)."""
+    content = [_image_block(image, 768), {"type": "text", "text": (
+        (f"The model: {desc}\n" if desc else "") +
+        "This is a straight-on front view of a 3D model. Give the centre of each eye (or eye socket / lens / "
+        "glowing eye) and the centre of the mouth (the line where the lips meet, or the gap between the upper "
+        "and lower teeth / jaw), as fractions of the picture: x from 0 (left edge) to 1 (right edge), y from 0 "
+        "(top edge) to 1 (bottom edge). left_eye is the one on the left side of the picture. has_eyes / "
+        "has_mouth false when the model has none (e.g. an object, a helmet with a closed visor); then give 0.5, "
+        "0.5 for the missing points.")}]
+    return _call("You locate facial features on pictures precisely.", content, RIG_SCHEMA, effort="low",
+                 max_tokens=4000, task="qc")
 
 
 def pick_reference(look, paths):
@@ -569,10 +868,15 @@ QC_RULES = """Fail (ok=false) only for clear defects a viewer would notice:
   or an extra unexplained person appears (crowd in the audience is fine)
 - members not standing ON the stage when the shot is supposed to be on stage
 - visible text/letters, faces or people shown on screens/LED walls, microphones
+- non-human members (animals, creatures, objects): judge them by shape, colours, markings and accessories
+  instead of face/hair/outfit; fail if one turns into a person or grows human hands
 - (video) the camera drifts so far that the shot loses its subject, a member walks out of frame, the image
   blows out to white/black for most of the shot, sudden morphing
 Minor stylistic imperfections are fine. fix: a short phrase to ADD to the prompt that would avoid the defect
-(e.g. "static tripod shot, both stay in place"), or "" when ok."""
+(e.g. "static tripod shot, both stay in place"), or "" when ok. Write the fix in POSITIVE words (what should be
+seen): never "no people" / "without X" - the video model ignores negations and they put the thing in. For an
+unwanted person in a shot without members, describe the scene as it should be (e.g. "only the moonlit street and
+the trumpet, still camera")."""
 
 
 def _continuity(shot):

@@ -5,6 +5,10 @@ with its chosen clip from clips/index.json (first-frame still if no clip yet):
     python scripts/assemble.py --shots shots/shots.json --audio audio/song.wav \
         [--start 0 --end 44.6] [--out output/mv.mp4]
 
+Single-video mode (VJ / Blender render that already covers the range, its time 0 = --start):
+    python scripts/assemble.py --video clips/vj/vj.mp4 --audio audio/song.wav [--start --end] [--out ...]
+Effects, grade, upscale and captions work as in shot-list mode.
+
 Legacy mode (no shot list):
     python scripts/assemble.py --beats analysis/beats.json --clips clips \
         --audio audio/song.wav [--bars-per-cut 2] [--chorus-bars 1] [--out output/mv.mp4]
@@ -183,14 +187,7 @@ def assemble_shots(args):
         out = Path(args.out)
         out.parent.mkdir(parents=True, exist_ok=True)
         # finishing pass (one re-encode): colour grade -> upscale -> burned-in lyric captions
-        post = []
-        if args.grade in GRADES:
-            post.append(GRADES[args.grade])
-        if args.upscale:
-            uw, uh = args.upscale.split("x")
-            post.append(f"scale={uw}:{uh}:flags=lanczos")
-        if args.captions and Path(args.captions).exists():
-            post.append(f"subtitles={Path(args.captions).as_posix()}")
+        post = finishing(args)
         vcodec = ["-vf", ",".join(post), "-c:v", "libx264", "-preset", "medium", "-crf", "17"] if post \
             else ["-c:v", "copy"]
         subprocess.run(
@@ -205,8 +202,97 @@ def assemble_shots(args):
           f"{t_from:.2f}-{t_to:.2f}s -> {out}")
 
 
+MIRROR_CHAINS = {   # {p}: label prefix
+    "lr": "crop=iw/2:ih:0:0,split[{p}a][{p}b];[{p}b]hflip[{p}c];[{p}a][{p}c]hstack",
+    "quad": ("crop=iw/2:ih/2:0:0,split[{p}a][{p}b];[{p}b]hflip[{p}c];[{p}a][{p}c]hstack,split[{p}d][{p}e];"
+             "[{p}e]vflip[{p}f];[{p}d][{p}f]vstack"),
+}
+
+
+def mirror_filter(path, t0):
+    """Mirror (left half + its reflection) / kaleidoscope (top-left quarter reflected four ways) for the time
+    ranges of the spec [[start, end, lr|quad], ...] (song timeline; the cut starts at t0)."""
+    rs = [r for r in json.loads(Path(path).read_text(encoding="utf-8"))["ranges"] if r[2] in MIRROR_CHAINS]
+    modes = sorted({r[2] for r in rs})
+    if not modes:
+        return None
+    if len(rs) == 1 and rs[0][0] <= t0:
+        return MIRROR_CHAINS[rs[0][2]].format(p="m")
+    g = f"split={len(modes) + 1}[mbase]" + "".join(f"[min{m}]" for m in modes)
+    for m in modes:
+        g += f";[min{m}]" + MIRROR_CHAINS[m].format(p="m" + m) + f"[mout{m}]"
+    cur = "mbase"
+    for i, m in enumerate(modes):
+        en = "+".join(f"between(t,{a - t0:.3f},{b - t0:.3f})" for a, b, mm in rs if mm == m)
+        g += f";[{cur}][mout{m}]overlay=enable='{en}'" + (f"[mov{i}]" if i < len(modes) - 1 else "")
+        cur = f"mov{i}"
+    return g
+
+
+def finishing(args):
+    """Finishing filters (one re-encode): mirror -> colour grade -> upscale -> burned-in lyric captions."""
+    post = []
+    if getattr(args, "mirror", None) and Path(args.mirror).exists():
+        m = mirror_filter(args.mirror, args.start or 0.0)
+        if m:
+            post.append(m)
+    if args.grade in GRADES:
+        post.append(GRADES[args.grade])
+    if args.upscale:
+        uw, uh = args.upscale.split("x")
+        post.append(f"scale={uw}:{uh}:flags=lanczos")
+    if args.captions and Path(args.captions).exists():
+        post.append(f"subtitles={Path(args.captions).as_posix()}")
+    return post
+
+
+def assemble_video(args):
+    """One picture for the whole range (the Blender VJ render): fit, music effects, finishing, the song.
+    Music effects are ffmpeg expressions with one term per hit, too long for a whole song in one filter, so with
+    effects the picture is processed in 8 s parts (frame counts from the absolute timeline) and joined."""
+    src = Path(args.video)
+    dur_v = probe_duration(src)
+    t_from = args.start if args.start is not None else 0.0
+    t_to = args.end if args.end is not None else t_from + dur_v
+    W, H, FPS = args.width, args.height, args.fps
+    fx = json.loads(Path(args.fx).read_text(encoding="utf-8")) if args.fx and Path(args.fx).exists() else None
+    fit = f"scale={W}:{H}:force_original_aspect_ratio=increase,crop={W}:{H},fps={FPS}"
+    post = finishing(args)
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp = Path(tmp)
+        video = ["-i", str(src)]
+        if fx:
+            parts, a = [], t_from
+            while a < t_to - 1e-3:
+                b = min(t_to, a + 8.0)
+                n = round(b * FPS) - round(a * FPS)
+                part = tmp / f"part_{len(parts):04d}.mp4"
+                subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a - t_from:.3f}", "-i", str(src),
+                                "-vf", fit + fx_filter(fx, a, b, W, H) + ",format=yuv420p", "-frames:v", str(n),
+                                "-an", "-c:v", "libx264", "-preset", "veryfast", "-crf", "16", "-r", str(FPS),
+                                "-video_track_timescale", str(FPS * 1000), str(part)], check=True)
+                parts.append(part)
+                a = b
+            lst = tmp / "list.txt"
+            lst.write_text("".join(f"file '{p.as_posix()}'"+chr(10) for p in parts), encoding="utf-8")
+            video = ["-f", "concat", "-safe", "0", "-i", str(lst)]
+            vf = ",".join(post + ["format=yuv420p"])
+        else:
+            vf = ",".join([fit] + post + ["format=yuv420p"])
+        subprocess.run(["ffmpeg", "-y", "-v", "error", *video,
+                        "-ss", f"{t_from:.3f}", "-t", f"{t_to - t_from:.3f}", "-i", args.audio,
+                        "-map", "0:v", "-map", "1:a", "-vf", vf, "-c:v", "libx264", "-preset", "medium", "-crf", "17",
+                        "-c:a", "aac", "-b:a", "320k", "-t", f"{t_to - t_from:.3f}", str(out)], check=True)
+    if post:
+        print(f"finishing: {', '.join(p.split('=')[0] for p in post)}")
+    print(f"single video {src.name} ({dur_v:.2f}s){', music effects' if fx else ''}, {t_from:.2f}-{t_to:.2f}s -> {out}")
+
+
 def main():
     ap = argparse.ArgumentParser()
+    ap.add_argument("--video", help="single-video mode: one rendered picture for the whole range (VJ mode)")
     ap.add_argument("--shots", help="shot-list mode: shots/shots.json (recommended)")
     ap.add_argument("--clips-index", default="clips/index.json")
     ap.add_argument("--frames-index", default="shots/frames/index.json")
@@ -220,6 +306,7 @@ def main():
     ap.add_argument("--fx", help="music-driven effects JSON {times, pulse, punch, ranges} (scripts/beat_fx.py)")
     ap.add_argument("--captions", help="ASS subtitle file to burn in (scripts/captions.py)")
     ap.add_argument("--grade", choices=sorted(GRADES), help="colour grade preset")
+    ap.add_argument("--mirror", help="mirror / kaleidoscope spec {ranges: [[start, end, lr|quad]]} (song timeline)")
     ap.add_argument("--upscale", help="scale the finished cut, e.g. 1920x1080 (plain lanczos, not AI)")
     ap.add_argument("--beats")
     ap.add_argument("--clips")
@@ -235,6 +322,8 @@ def main():
 
     if not shutil.which("ffmpeg"):
         raise SystemExit("ffmpeg not found in PATH")
+    if args.video:
+        return assemble_video(args)
     if args.shots:
         return assemble_shots(args)
     if not (args.beats and args.clips):

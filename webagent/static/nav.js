@@ -1,14 +1,16 @@
 // Page router + bottom player. Routes are URL hashes so the browser's back button works:
-//   #create (music maker)  #library (music lib)  #song/<id>  #mv (MV maker)  #mvlib (MV lib)  #mv/<projectId>  #cast  #settings
+//   #create (music maker)  #library (music lib)  #song/<id>  #mv (MV maker)  #mvlib (MV lib)  #mv/<projectId>  #cast
+//   #vj (VJ maker)  #vjlib (VJ lib)  #vj/<projectId> (a VJ project: same project page)  #models (3D models)  #settings
 // `tab` (used by app.js / studio.js polling) is "music" on a song page, "mv" on a project page, else the page name.
-const PAGES = ["create", "library", "song", "mv", "mvlib", "project", "cast", "settings"];
+const PAGES = ["create", "library", "song", "mv", "mvlib", "project", "cast", "vj", "vjlib", "models", "settings"];
 const NAV_OF = { song: "library", project: "mvlib" };
 let page = "create";
 
 function route() {
   const [p, raw] = (location.hash.slice(1) || "create").split("/");
   const id = raw ? decodeURIComponent(raw) : null;
-  page = p === "mv" && id ? "project" : PAGES.includes(p) && p !== "project" ? p : "create";
+  page = (p === "mv" || p === "vj") && id ? "project" : PAGES.includes(p) && p !== "project" ? p : "create";
+  NAV_OF.project = p === "vj" ? "vjlib" : "mvlib";
   if (page === "song" && !id) { location.hash = "#library"; return; }
   if (page === "song" && curSong !== id) { curSong = id; songKey = ""; }
   if (page === "project" && cur !== id) { cur = id; view = null; lastPanelKey = ""; }
@@ -16,17 +18,22 @@ function route() {
   document.querySelectorAll("#main > .page").forEach((s) => s.classList.toggle("hidden", s.id !== "pg-" + page));
   document.querySelectorAll("#navlinks a").forEach((a) => a.classList.toggle("on", a.dataset.page === (NAV_OF[page] || page)));
   if (page === "song") { songKey = ""; refreshSong().catch(() => {}); }
-  if (page === "project") { lastPanelKey = ""; refresh().catch(() => {}); }
+  if (page === "project") {
+    lastPanelKey = ""; refresh().catch(() => {});
+    const back = $("#projback"), lib = NAV_OF.project;   // back to the library the project belongs to
+    back.href = "#" + lib; back.dataset.zh = lib === "vjlib" ? "← VJ 库" : "← MV 库"; back.textContent = t(back.dataset.zh);
+  }
   if (page === "create" || page === "library") refreshSongs().catch(() => {});
-  if (page === "mv" || page === "mvlib") refreshList().catch(() => {});
-  if (page === "mv") refreshSongs().catch(() => {});
+  if (["mv", "mvlib", "vj", "vjlib"].includes(page)) refreshList().catch(() => {});
+  if (page === "mv" || page === "vj") refreshSongs().catch(() => {});
+  if (page === "models" || page === "vj") loadModels();
   if (page === "mv" || page === "cast") refreshCast().catch(() => {});
   if (page === "settings") { loadLlm().catch(() => {}); loadYoutube().catch(() => {}); }
   $("#main").scrollTop = 0;
 }
 
 // compatibility with the older two-tab calls
-function setTab(name) { location.hash = name === "music" ? (curSong ? "#song/" + encodeURIComponent(curSong) : "#library") : (cur ? "#mv/" + encodeURIComponent(cur) : "#mv"); }
+function setTab(name) { location.hash = name === "music" ? (curSong ? "#song/" + encodeURIComponent(curSong) : "#library") : (cur ? projHash(cur) : "#mv"); }
 
 // generated cover art: a stable gradient per id (no images needed)
 // songs with cover art (songs/<id>/cover.png, `t` = when it was made) show the image instead
@@ -72,7 +79,7 @@ async function deleteItem(kind, id, title) {
     if (curSong === id) { curSong = null; location.hash = "#library"; }
     await refreshSongs();
   } else {
-    if (cur === id) { cur = null; location.hash = "#mvlib"; }
+    if (cur === id) { location.hash = location.hash.startsWith("#vj/") ? "#vjlib" : "#mvlib"; cur = null; }
     await refreshList();
   }
   return true;

@@ -5,6 +5,7 @@ shots/, clips/, output/, workflows/); the repo's scripts/ are run with that fold
 Only one job runs at a time (YuE2 and ComfyUI share the GPU, and two gen processes clobber index.json).
 """
 import contextlib
+import hashlib
 import json
 import os
 import queue
@@ -20,7 +21,7 @@ from pathlib import Path
 
 import psutil
 
-from . import brain, cast, design, llm_local, studio
+from . import brain, cast, design, llm_local, models, studio, vj
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -33,15 +34,20 @@ CHECKPOINTS = {"concept", "music", "refs", "design", "frames", "videos"}
 LABELS = {"concept": "Concept & lyrics", "music": "Song", "analysis": "Beat / section analysis",
           "refs": "Member reference portraits", "design": "Shot design", "frames": "First frames + QC",
           "videos": "Video clips + QC", "assemble": "Final cut"}
+VJ_LABELS = {**LABELS, "refs": "Members (none in VJ mode)", "design": "VJ plan", "frames": "Preview (skipped)",
+             "videos": "Blender render"}
 MAX_QC_RETRIES = 2
+QC_GIVE_UP = 3            # consecutive QC errors after which the round stops (the model is unavailable)
 # Free RAM (GB) wanted before a ComfyUI session starts (machine has 32GB; LTX leaves ~4GB free while rendering,
 # MiniMax H3 needs ~20GB: a library entry may set "min_free_ram_gb"). Below this the job pauses (needs user)
 # instead of running into Claude Code / Windows killing processes when memory runs out.
 RAM_FRAMES_GB = 10
+SIDE_JOBS = ("song:", "cast:", "model:")   # queue targets that are not MV projects
 RAM_VIDEOS_GB = 16
 RAM_LOW_GB = 2.5     # logged once per run when free RAM falls below this while a script runs
 # Creation options (project st["opts"]): video mode, style preset, aspect ratio, part of the song.
-VMODES = ("stage", "story", "visualizer", "lyric")   # lyric = stage visuals + karaoke captions on
+VMODES = ("stage", "story", "visualizer", "lyric", "vj")   # lyric = stage visuals + karaoke captions on;
+# vj = abstract audio-reactive visuals rendered by Blender EEVEE (webagent/vj.py, scripts/blender_vj.py): no ComfyUI
 # frame (Qwen) / video (LTX) / output sizes per aspect ratio; 16:9 = the scripts' own defaults (no arguments)
 ASPECTS = {"16:9": None,
            "9:16": {"frame": (768, 1344), "video": (704, 1280), "out": (720, 1280)},
@@ -52,7 +58,8 @@ STYLES_FILE = ROOT / "data" / "mv_styles.json"
 # post-production (st["post"]): captions, music-driven effects, colour grade, upscale; per-shot offset/transition
 # live in st["overrides"][sid] next to the prompt overrides
 DEFAULT_POST = {"captions": {"on": False, "style": "classic"}, "fx": {"pulse": 0.0, "punch": 0.0, "where": "all"},
-                "grade": "none", "upscale": False}
+                "grade": "none", "upscale": False, "mirror": "off"}
+MIRRORS = ("off", "lr", "quad", "auto")   # mirror / kaleidoscope in the cut; auto: lr in verses, quad in choruses
 UPSCALE = {"16:9": "1920x1080", "9:16": "1080x1920", "1:1": None}   # 1:1 is already 1080x1080
 SHOT_EDIT_KEYS = ("offset", "trans")
 
@@ -62,6 +69,16 @@ def mv_styles():
 
 
 CHUNK_BUDGET = 400   # seconds of estimated LTX time per ComfyUI session (it leaks RAM per clip)
+
+
+STOP_FILE = ".stop_after_shot"   # gen_frames / gen_videos finish the shot they are on, then exit (soft stop)
+
+
+def positive_fix(fix):
+    """Drop negated parts ("no people", "without hands") of a QC fix: LTX at cfg=1 ignores negations and
+    the word itself pulls the thing into the video."""
+    parts = [x.strip() for x in fix.split(",")]
+    return ", ".join(x for x in parts if x and not re.match(r"(no|not|without|never|avoid)\b", x, re.I))
 
 
 class Cancelled(Exception):
@@ -124,6 +141,11 @@ class Project:
         p = self.dir / rel
         return json.loads(p.read_text(encoding="utf-8")) if p.exists() else default
 
+    def jsave(self, rel, data):
+        p = self.dir / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(data, indent=1, ensure_ascii=False), encoding="utf-8")
+
 
 def create_project(title, brief, mode, music_source="yue2", song_id=None, cast_ids=None, opts=None):
     slug = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_")[:24] or "mv"
@@ -139,6 +161,14 @@ def create_project(title, brief, mode, music_source="yue2", song_id=None, cast_i
           "post": json.loads(json.dumps(DEFAULT_POST))}
     if st["opts"]["vmode"] == "lyric":
         st["post"]["captions"]["on"] = True
+    if st["opts"]["vmode"] == "vj":   # Blender VJ: image style presets do not apply (picture comes from the plan)
+        st["opts"]["style"] = None
+    style = next((x for x in mv_styles() if x["id"] == st["opts"].get("style")), None)
+    for k, v in ((style or {}).get("post") or {}).items():   # a style can bring its own finishing (VJ: mirror)
+        if isinstance(v, dict) and isinstance(st["post"].get(k), dict):
+            st["post"][k].update(v)
+        else:
+            st["post"][k] = v
     p = Project(pid)
     p.dir.mkdir(parents=True, exist_ok=True)
     p.save(st)
@@ -152,6 +182,7 @@ def list_projects():
         try:
             st = json.loads(d.read_text(encoding="utf-8"))
             out.append({"id": st["id"], "title": st["title"], "mode": st["mode"],
+                        "vmode": (st.get("opts") or {}).get("vmode", "stage"),
                         "stages": {k: v["status"] for k, v in st["stages"].items()}})
         except Exception:
             pass
@@ -165,10 +196,31 @@ class Engine:
         self.current = None          # (pid, task name)
         self.proc = None
         self.cancel_flag = False
+        self.soft_stop = False       # "stop after this shot": the scripts see STOP_FILE, the engine stops after them
         # the local LLM (Unsloth Studio) and ComfyUI / YuE2 share the 16GB GPU: loading one evicts the other
         llm_local.BEFORE_LOAD = lambda: subprocess.run([PY, SCRIPTS / "comfy_server.py", "stop"],
                                                        capture_output=True, text=True)
+        self._reset_interrupted()
         threading.Thread(target=self._loop, daemon=True).start()
+
+    @staticmethod
+    def _reset_interrupted():
+        """A stage still marked running when the server starts was cut off by the restart (its process died with
+        the old server): show it as interrupted so the page offers to run / resume it, instead of spinning forever."""
+        for f in PROJECTS.glob("*/project.json"):
+            try:
+                p = Project(f.parent.name)
+                running = [k for k, v in p.load()["stages"].items() if v.get("status") == "running"]
+                if not running:
+                    continue
+
+                def fix(st):
+                    for k in running:
+                        st["stages"][k].update(status="error", msg="interrupted: the server was restarted")
+                p.update(fix)
+                p.log(f"server restarted: {', '.join(running)} was interrupted (run it again to continue)")
+            except Exception:
+                pass
 
     # -------- public
     def submit(self, pid, task, **kw):
@@ -177,7 +229,25 @@ class Engine:
     def queued(self):
         return [(p, t) for p, t, _ in list(self.q.queue)]
 
-    def cancel(self):
+    def stopping(self):
+        return self.cancel_flag or self.soft_stop
+
+    def _stop_file(self, on):
+        cur = self.current
+        if not cur or cur[0].startswith(SIDE_JOBS):
+            return
+        f = PROJECTS / cur[0] / STOP_FILE
+        if on:
+            f.write_text("stop", encoding="utf-8")
+        else:
+            f.unlink(missing_ok=True)
+
+    def cancel(self, soft=False):
+        """soft: let the running shot finish (no wasted render), then stop; resume later with the stage's button."""
+        if soft:
+            self.soft_stop = True
+            self._stop_file(True)
+            return
         self.cancel_flag = True
         if self.proc and self.proc.poll() is None:
             subprocess.run(["taskkill", "/F", "/T", "/PID", str(self.proc.pid)], capture_output=True)
@@ -188,9 +258,17 @@ class Engine:
             pid, task, kw = self.q.get()
             self.current = (pid, task)
             self.cancel_flag = False
+            self.soft_stop = False
+            self._stop_file(False)
             if pid.startswith("song:"):
                 llm_local.LOG = studio.Song(pid[5:]).log
                 self._song_job(pid[5:], task, kw)
+                continue
+            if pid.startswith("cast:"):
+                self._cast_job(pid[5:], task, kw)
+                continue
+            if pid.startswith("model:"):
+                self._model_job(pid[6:], task, kw)
                 continue
             p = Project(pid)
             llm_local.LOG = p.log   # local-LLM load/unload messages go to this job's log
@@ -204,7 +282,7 @@ class Engine:
                 if task in STAGES:
                     p.set_stage(task, "waiting", str(e))
             except Cancelled:
-                p.log(f"{task}: cancelled")
+                p.log(f"{task}: {'stopped after the current shot' if self.soft_stop else 'cancelled'}")
                 if task in STAGES:
                     p.set_stage(task, "error", "cancelled")
             except Exception as e:
@@ -212,8 +290,148 @@ class Engine:
                 if task in STAGES:
                     p.set_stage(task, "error", str(e)[:500])
             finally:
+                self._stop_file(False)
                 self.current = None
                 self.proc = None
+
+    def _cast_job(self, cid, task, kw):
+        try:
+            d = cast.Draft(cid)
+            if not d.load():
+                return   # deleted while queued
+        except ValueError:
+            return
+        llm_local.LOG = d.log
+        # a finished member's views job must not turn it back into a draft: its state lives in view_status
+        fail = (lambda m: d.set(view_status="error", view_msg=m)) if task == "views" else \
+            (lambda m: d.set(status="error", msg=m))
+        try:
+            getattr(self, "cast_" + task)(d, **kw)
+        except Cancelled:
+            d.log(f"{task}: cancelled")
+            fail("cancelled")
+        except Exception as e:
+            d.log(f"{task}: ERROR {e}\n{traceback.format_exc()}")
+            fail(str(e)[:500])
+        finally:
+            self.current = None
+            self.proc = None
+
+    def cast_gen(self, d, new_look=False):
+        """A character on its own: the model writes the look (unless the user wrote it), then 4 portraits."""
+        c = d.set(status="running", msg="")
+        if new_look or not c.get("look"):
+            try:
+                r = brain.character(c["desc"], c["category"], c["render"], c.get("name", ""))
+                c = d.set(**{k: r[k] for k in ("name", "noun", "look", "signature_color", "video_desc")})
+                d.log(f"character: {c['name']} - {c['look']}")
+            except Exception as e:   # no model available: the user's own words are the look
+                if not c["desc"]:
+                    raise
+                d.log(f"character: LLM unavailable ({str(e)[:150]}); using your description as the look")
+                c = d.set(look=c["desc"], name=c.get("name") or "Char", signature_color=c.get("signature_color") or "soft",
+                          video_desc=c.get("video_desc") or f"the {c['category']} character")
+        (d.dir / "members.json").write_text(json.dumps({
+            "members": {"char": {"look": c["look"], "signature_color": c.get("signature_color") or "neutral"}},
+            "reference_sheet_prompt": cast.sheet_prompt(c["category"], c["render"])}, indent=1, ensure_ascii=False),
+            encoding="utf-8")
+        self._comfy_side_job(d, [SCRIPTS / "gen_refs.py", "--members", "members.json", "--n", "4", "--only", "char",
+                                 "--workflow", ROOT / "workflows/qwen21_t2i_api.json", "--seed-base", 10 + 7 * c["gens"]])
+        d.set(status="pick", gens=c["gens"] + 1)
+        d.log("portraits ready: pick one")
+
+    # -------- 3D models from a description (models/gen_*/, see webagent/models.py)
+    def _model_job(self, mid, task, kw):
+        try:
+            d = models.Draft(mid)
+            if not d.load():
+                return   # deleted while queued
+        except ValueError:
+            return
+        llm_local.LOG = d.log
+        # finding the eyes / mouth of a finished model must not turn it back into a draft
+        fail = (lambda m: d.set(rig_status="error", rig_msg=m)) if task == "rig" else \
+            (lambda m: d.set(status="error", msg=m))
+        try:
+            getattr(self, "model_" + task)(d, **kw)
+        except Cancelled:
+            d.log(f"{task}: cancelled")
+            fail("cancelled")
+        except Exception as e:
+            d.log(f"{task}: ERROR {e}\n{traceback.format_exc()}")
+            fail(str(e)[:500])
+        finally:
+            self.current = None
+            self.proc = None
+
+    def model_images(self, d, new_prompt=False):
+        """The model writes the picture prompt from the idea (unless the user edited it), then 4 candidates."""
+        m = d.set(status="running", msg="", stage="images")
+        if new_prompt or not m.get("prompt"):
+            try:
+                r = brain.model3d_prompt(m["idea"], m.get("name", ""))
+                m = d.set(prompt=r["prompt"], desc=m.get("desc") or r["desc"], name=m.get("name") or r["name"])
+                d.log(f"prompt: {m['prompt']}")
+            except Exception as e:   # no model available: the user's own words are the prompt
+                d.log(f"prompt: LLM unavailable ({str(e)[:150]}); using your description")
+                m = d.set(prompt=m["idea"], name=m.get("name") or m["idea"][:20])
+        self.need_ram(d, RAM_FRAMES_GB, "3D model pictures")
+        self._comfy_side_job(d, [SCRIPTS / "gen_model3d.py", "images", "--prompt", m["prompt"], "--out-dir", "cands",
+                                 "--n", models.N_CANDS, "--seed-base", 10 + 7 * m.get("gens", 0)])
+        d.set(status="pick", stage="", gens=m.get("gens", 0) + 1)
+        d.log("pictures ready: pick one")
+
+    def model_mesh(self, d, k):
+        """The picked picture -> textured GLB with TRELLIS 2 (8-11 minutes), then the thumbnail."""
+        m = d.set(status="running", msg="", stage="mesh")
+        shutil.copy(models.cand_path(d.id, k), d.dir / "source.png")
+        self.need_ram(d, RAM_FRAMES_GB, "image to 3D")
+        self._comfy_side_job(d, [SCRIPTS / "gen_model3d.py", "mesh", "--image", "source.png", "--out", "model.glb"])
+        name = m.get("name") or "model"
+        m = d.set(stage="", file="model.glb", name=name, desc=m.get("desc") or m.get("prompt", "")[:300])
+        m.pop("status", None)   # usable from now on (scenes, vocab)
+        models._write(m)
+        d.log("model ready: rendering the thumbnail")
+        models.thumbnail(d.id, log=d.log)
+        self.model_rig(d)
+
+    def model_rig(self, d):
+        """Front view + the vision model marks the eyes and mouth (for the lead's jaw / eye lasers in VJ)."""
+        m = d.set(rig_status="running", rig_msg="")
+        models.render_front(d.id, log=d.log)
+        r = brain.model_rig(models.front_path(d.id), m.get("desc") or m.get("name", ""))
+        rig = {"eyes": [[r["left_eye"]["x"], r["left_eye"]["y"]], [r["right_eye"]["x"], r["right_eye"]["y"]]]
+               if r.get("has_eyes") else [],
+               "mouth": [r["mouth"]["x"], r["mouth"]["y"]] if r.get("has_mouth") else None, "auto": True}
+        models.set_rig(d.id, rig)
+        d.set(rig_status=None, rig_msg="")
+        d.log(f"eyes / mouth: {models.get(d.id, drafts=True).get('rig')}")
+
+    def _comfy_side_job(self, d, args):
+        """A ComfyUI job outside an MV: start ComfyUI if needed and stop it again afterwards (unless an MV job
+        is queued and will want it)."""
+        was_running = subprocess.run([PY, SCRIPTS / "comfy_server.py", "status"], capture_output=True,
+                                     text=True).stdout.startswith("running")
+        self.ensure_comfy(d)
+        try:
+            self.sh(d, args)
+        finally:
+            if not was_running and not any(not j[0].startswith(SIDE_JOBS) for j in self.queued()):
+                self.comfy(d, "stop")   # give the GPU/RAM back unless an MV job is waiting for ComfyUI
+
+    def cast_views(self, d):
+        """Side + back views edited from the confirmed portrait (2 candidates each; the first is chosen)."""
+        c = d.set(view_status="running", view_msg="")
+        if not cast.ref_path(d.id).exists():
+            raise RuntimeError("pick a portrait first")
+        n = c.get("view_gens", 0)
+        self._comfy_side_job(d, [SCRIPTS / "gen_views.py", "--ref", "ref.png", "--noun", c.get("noun") or "woman",
+                                 "--category", c.get("category") or "human", "--n", "2", "--seed-base", 30 + 7 * n,
+                                 "--workflow", ROOT / "workflows/qwen21_edit_api.json"])
+        for v in cast.VIEW_NAMES:
+            cast.choose_view(d.id, v, 0)
+        d.set(view_status=None, view_msg="", view_gens=n + 1)
+        d.log("side and back views ready")
 
     def _song_job(self, sid, task, kw):
         s = studio.Song(sid)
@@ -248,7 +466,7 @@ class Engine:
 
     def _complete(self, p, stage):
         st = p.load()
-        if st["mode"] == "review" and stage in CHECKPOINTS:
+        if st["mode"] == "review" and stage in CHECKPOINTS and not (stage in ("refs", "frames") and self.is_vj(p)):
             p.set_stage(stage, "waiting", "waiting for your review")
             p.log(f"{stage}: ready for review")
         else:
@@ -271,11 +489,11 @@ class Engine:
 
     # -------- helpers
     def sh(self, p, args, env=None, check=True, capture=None):
-        if self.cancel_flag:
+        if self.stopping():
             raise Cancelled()
         cmd = [PY, "-u"] + [str(a) for a in args]
         p.log("$ " + Path(str(args[0])).name + " " + " ".join(str(a) for a in args[1:]))
-        e = dict(os.environ, PYTHONIOENCODING="utf-8", **(env or {}))
+        e = dict(os.environ, PYTHONIOENCODING="utf-8", MV_STOP_FILE=str(p.dir / STOP_FILE), **(env or {}))
         self.proc = subprocess.Popen(cmd, cwd=p.dir, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      env=e, text=True, encoding="utf-8", errors="replace")
         for line in self.proc.stdout:
@@ -287,7 +505,7 @@ class Engine:
                 p.log("  " + line)
         rc = self.proc.wait()
         self.proc = None
-        if self.cancel_flag:
+        if self.stopping():
             raise Cancelled()
         if check and rc != 0:
             raise RuntimeError(f"{Path(str(args[0])).name} exited with {rc}")
@@ -352,7 +570,8 @@ class Engine:
             env["MV_FRAME_STYLE"] = c["frame_style"]
         if c.get("video_style"):
             env["MV_VIDEO_STYLE"] = c["video_style"]
-        if any(m.get("noun") == "man" for m in c.get("members", [])):
+        if any(m.get("noun") == "man" or m.get("category") not in (None, "", "human", "cartoon")
+               for m in c.get("members", [])):
             env["MV_KEEP_NEUTRAL"] = "1"
         return env
 
@@ -365,7 +584,9 @@ class Engine:
     # ================================================================ stages
     def stage_concept(self, p):
         st = p.load()
-        if not st["concept"]:
+        if not st["concept"] and self.is_vj(p):
+            self.vj_concept(p)
+        if not st["concept"] and not self.is_vj(p):
             song = self.library_song(p)
             p.log(f"asking {brain.who('concept')} for a concept" + (f" for the song '{song['title']}'..." if song else "..."))
             members = [cast.member(cid) for cid in st.get("cast") or []]
@@ -386,6 +607,7 @@ class Engine:
         c = p.load()["concept"]
         (p.dir / "lyrics.txt").write_text(c["lyrics"], encoding="utf-8")
         members = {m["name"]: {"look": m["look"], "signature_color": m["signature_color"], "noun": m["noun"],
+                               "category": m.get("category") or "human",
                                "video_desc": m["video_desc"], "reference_image": f"shots/refs/{m['name']}.png",
                                **({"cast_id": m["cast_id"]} if m.get("cast_id") else {})}
                    for m in c["members"]}
@@ -550,6 +772,12 @@ class Engine:
                 for old in (p.dir / "shots/refs").glob(f"{name}_cand*.png"):
                     old.unlink()
                 shutil.copyfile(src, p.dir / f"shots/refs/{name}_cand0.png")
+                for v in cast.VIEW_NAMES:   # side / back views for side-profile and from-behind shots
+                    vs, dest = cast.view_path(m["cast_id"], v), p.dir / f"shots/refs/{name}_{v}.png"
+                    if vs.exists():
+                        shutil.copyfile(vs, dest)
+                    else:
+                        dest.unlink(missing_ok=True)
                 self.pick_ref(p, name, 0, "from the cast library")
             else:
                 new.append(name)
@@ -579,6 +807,8 @@ class Engine:
         p.log(f"refs: {name} -> candidate {k} ({reason})")
 
     def stage_design(self, p):
+        if self.is_vj(p):
+            return self.vj_design(p)
         st = p.load()
         c = st["concept"]
         beats = p.jload("analysis/beats.json")
@@ -597,6 +827,11 @@ class Engine:
             t0 = time.time()
             raw = brain.design(text, info, lights, feedback, ctx)
             rows, errors = design.validate(raw, beats, list(info), rng, list(locs) if len(locs) > 1 else None)
+            # the brief asks for 1-2 bar shots; a retry once came back as 15 shots of up to 14 bars (26 s, far
+            # past what LTX renders). Only here, not in validate: the board editor may merge shots on purpose.
+            errors += [f"row {r['first_bar']}-{r['last_bar']}: {r['last_bar'] - r['first_bar'] + 1} bars is too "
+                       f"long, split it into shots of 1-2 bars" for r in rows
+                       if r["last_bar"] - r["first_bar"] + 1 > design.MAX_MODEL_BARS]
             p.log(f"design: {len(raw)} rows in {time.time() - t0:.0f}s")
             if not errors:
                 # soft check (generic / repeated actions, stage props unused): one redesign, then accept
@@ -642,6 +877,256 @@ class Engine:
         for key, made in want.items():
             (p.dir / f"shots/plates/{key}.prompt.txt").write_text(made, encoding="utf-8")
 
+    # -------- VJ mode (Blender)
+    def is_vj(self, p):
+        return self.opts(p)["vmode"] == "vj"
+
+    def vj_concept(self, p):
+        """VJ: no members, stage or lights. A library song is used as it is (no model call); a song made in the
+        project still needs title / style / lyrics, written like a visualizer concept."""
+        st, song = p.load(), self.library_song(p)
+        if song:
+            c = {"title": song.get("title") or st["title"], "style": song.get("style") or "",
+                 "lyrics": song.get("lyrics") or ""}
+            p.log(f"concept: VJ mode, song '{c['title']}' as it is; the visuals are planned after the analysis")
+        else:
+            p.log(f"asking {brain.who('concept')} for title, style and lyrics (VJ mode)...")
+            c = brain.concept(st["brief"], None, [], "visualizer", None)
+        c.update(members=[], frame_style="", video_style="", stage_plate="", lights=[], vj=True)
+        p.update(lambda s: s.__setitem__("concept", c))
+
+    def vj_design(self, p, feedback=None):
+        """Audio curves for Blender + the model's plan over the bar grid -> shots/vj_plan.json + shots/vj.json."""
+        beats = p.jload("analysis/beats.json")
+        self.sh(p, [SCRIPTS / "vj_curves.py"])
+        rng = self.bar_range(p, beats)
+        ctx = self.vj_context(p)
+        hero = self.vj_hero(p)
+        try:
+            if hero:   # the lead model is the subject of every row
+                m = models.get(hero)
+                p.log(f"asking {brain.who('design')} for the VJ plan around the lead model '{m['name']}'...")
+                rig = m.get("rig") or {}
+                can = [a for a in vj.HERO_ACTS if (a != "mouth" or rig.get("mouth")) and (a != "eyes" or rig.get("eyes"))]
+                plan = brain.vj_hero_design(vj.bars_text(beats, rng), ctx, m.get("desc") or m["name"], vj.HERO_ENVS,
+                                            vj.HERO_MOTIONS, vj.CAMERAS, feedback, vj.HERO_ACTS, can)
+                plan["rows"] = [dict(r, template=vj.HERO) for r in plan.get("rows") or []]
+            else:
+                p.log(f"asking {brain.who('design')} for the VJ plan...")
+                plan = brain.vj_design(vj.bars_text(beats, rng), ctx, vj.TEMPLATES, vj.CAMERAS, feedback)
+        except Exception as e:
+            if feedback:
+                raise
+            p.log(f"design: VJ plan from the model failed ({e}); using the default plan from section energy")
+            plan = vj.default_plan(beats, rng, hero)
+        if hero:
+            plan["hero"] = hero
+        self.vj_write(p, plan, beats)
+
+    def vj_hero(self, p):
+        """The lead model: the one in the saved plan (changed on the plan page), else the one picked at creation."""
+        plan = p.jload("shots/vj_plan.json") or {}
+        h = plan["hero"] if "hero" in plan else self.opts(p).get("hero")
+        return vj.clean_hero(h)
+
+    def vj_context(self, p):
+        st, song = p.load(), self.library_song(p)
+        return {"title": (st["concept"] or {}).get("title"), "style": (st["concept"] or {}).get("style"),
+                "brief": st.get("brief"), "instrumental": bool(song and song.get("instrumental"))}
+
+    def vj_write(self, p, plan, beats=None, redo=None, feedback=None):
+        beats = beats or p.jload("analysis/beats.json")
+        plan, notes = vj.normalize(plan, beats, self.bar_range(p, beats))
+        for n in notes:
+            p.log(f"  vj plan: {n}")
+        self.vj_scenes(p, plan, beats, redo, feedback)
+        (p.dir / "shots").mkdir(exist_ok=True)
+        (p.dir / "shots/vj_plan.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False), encoding="utf-8")
+        (p.dir / "shots/vj.json").write_text(json.dumps(vj.spec(plan, beats), indent=1), encoding="utf-8")
+        p.log(f"vj plan: {len(plan['rows'])} parts" + (f" around the lead model {plan['hero']}" if plan.get("hero")
+                                                       else "") + " - " + ", ".join(
+            f"{r['first_bar']}-{r['last_bar']} {r.get('env') if r['template'] == vj.HERO else r['template']}"
+            for r in plan["rows"]))
+        for r in plan["rows"]:
+            if r["template"] == vj.CUSTOM:
+                p.log(f"  custom {r['first_bar']}-{r['last_bar']}: {r.get('custom_idea', '')[:100]}")
+        if plan.get("idea"):
+            p.log(f"  idea: {plan['idea']}")
+
+    # custom scenes: the model composes layers for a row's custom_idea; image layers get a t2i picture; test
+    # stills are rendered and the model looks at them once (and may correct the scene)
+    def vj_scenes(self, p, plan, beats, redo=None, feedback=None):
+        rows = [r for r in plan["rows"] if r["template"] == vj.CUSTOM]
+        if not rows:
+            return
+        cache = p.jload("shots/vj_scenes.json") or {}   # custom_idea -> {scene, stills}
+        vocab, ctx = vj.scene_vocab(), self.vj_context(p)
+        for r in rows:
+            r["custom_idea"] = r.get("custom_idea") or (r.get("scene") or {}).get("desc") or "abstract glowing shapes"
+            if r.get("scene") and r["custom_idea"] not in cache:   # saved from the page: keep it
+                cache[r["custom_idea"]] = {"scene": r["scene"], "stills": r.get("stills") or []}
+        new = []
+        for idea in dict.fromkeys(r["custom_idea"] for r in rows):
+            if idea in cache and idea != redo:
+                continue
+            pal = next(r["palette"] for r in rows if r["custom_idea"] == idea)
+            cur = (cache.get(idea) or {}).get("scene") if idea == redo else None
+            try:
+                p.log(f"vj scene: {brain.who('design')} builds '{idea[:90]}'...")
+                sc = vj.clean_scene(brain.vj_scene(idea, ctx, pal, vocab, feedback if idea == redo else None, cur))
+            except Exception as e:
+                p.log(f"vj scene: failed ({str(e)[:200]})")
+                continue
+            cache[idea] = {"scene": sc, "stills": []}
+            new.append(idea)
+            p.log(f"  scene: {sc['desc']} [{', '.join(L['element'] for L in sc['layers'])}]")
+        new += [i for i in dict.fromkeys(r["custom_idea"] for r in rows)   # kept scenes without test frames
+                if i in cache and i not in new and not cache[i].get("stills")]
+        if new:
+            self.vj_images(p, [cache[i]["scene"] for i in new])
+            self.vj_stills(p, plan, beats, cache, new)
+            fixed = []
+            for idea in new:
+                c = cache[idea]
+                stills = [p.dir / f for f in c["stills"] if (p.dir / f).exists()]
+                img = next((p.dir / L["image"] for L in c["scene"]["layers"] if L.get("image")), None)
+                if not stills:
+                    continue
+                try:
+                    p.log(f"vj scene check: {brain.who('qc')} looks at the test frames of '{idea[:60]}'...")
+                    r = brain.vj_scene_check(idea, c["scene"], stills, vocab, img)
+                except Exception as e:
+                    p.log(f"vj scene check: failed ({str(e)[:200]}); keeping the scene")
+                    continue
+                if r.get("ok"):
+                    p.log("  looks right")
+                    continue
+                p.log(f"  problems: {r.get('problems')} -> corrected scene")
+                try:
+                    c["scene"] = vj.clean_scene(r["scene"])
+                    fixed.append(idea)
+                except (ValueError, KeyError, TypeError):
+                    p.log("  the corrected scene was unusable; keeping the first one")
+            if fixed:
+                self.vj_images(p, [cache[i]["scene"] for i in fixed])
+                self.vj_stills(p, plan, beats, cache, fixed)
+        p.jsave("shots/vj_scenes.json", cache)
+        for r in rows:
+            c = cache.get(r["custom_idea"])
+            if c:
+                r["scene"], r["stills"] = c["scene"], c["stills"]
+            else:
+                p.log(f"  bars {r['first_bar']}-{r['last_bar']}: no scene for the custom idea, using particles")
+                r["template"] = "particles"
+
+    def vj_images(self, p, scenes):
+        """Pictures for image layers (t2i, one per prompt and aspect, reused when they exist)."""
+        aspect = self.opts(p)["aspect"]
+        w, h = {"9:16": (768, 1344), "1:1": (1024, 1024)}.get(aspect, (1344, 768))
+        todo = []
+        for sc in scenes:
+            for L in sc["layers"]:
+                if L["element"] != "image":
+                    continue
+                rel = f"shots/vj_images/{hashlib.sha1((L['image_prompt'] + aspect).encode()).hexdigest()[:12]}.png"
+                if (p.dir / rel).exists():
+                    L["image"] = rel
+                else:
+                    L.pop("image", None)
+                    todo.append((L, rel))
+        if not todo:
+            return
+        self.ensure_comfy(p)
+        for L, rel in todo:
+            try:
+                self.sh(p, [SCRIPTS / "vj_image.py", "--prompt", L["image_prompt"], "--out", rel,
+                            "--width", w, "--height", h])
+                L["image"] = rel
+            except (Cancelled, NeedsUser):
+                raise
+            except Exception as e:
+                p.log(f"vj image: failed ({str(e)[:200]}); the layer falls back to points")
+        self.comfy(p, "stop")
+
+    def vj_stills(self, p, plan, beats, cache, ideas):
+        """3 test frames per scene, at the first row that uses it: assembled, on the strongest kick, near the end."""
+        bars = {b["index"]: b for b in beats["bars"]}
+        cv = p.jload("analysis/vj_curves.json")
+        fps, kick, secs = cv["fps"], cv["kick"], []
+        for idea in ideas:
+            r = next(x for x in plan["rows"] if x.get("custom_idea") == idea)
+            a, b = bars[r["first_bar"]]["start"], bars[r["last_bar"]]["end"]
+            f0, f1 = int((a + 2) * fps), int(b * fps)
+            tk = (f0 + max(range(f1 - f0), key=lambda i: kick[f0 + i])) / fps if f1 - f0 > 12 else (a + b) / 2
+            times = sorted({round(min(b - 0.05, a + 2.0), 3), round(tk, 3), round(a + 0.85 * (b - a), 3)})
+            sc = cache[idea]["scene"]
+            sid = hashlib.sha1(json.dumps([sc, r["palette"], r["camera"]]).encode()).hexdigest()[:10]
+            secs.append({"start": a, "end": b, "id": sid, "template": vj.CUSTOM,
+                         "scene": vj.scene_for_render(sc, r["camera"]), "stills": times,
+                         **{k: r[k] for k in ("palette", "intensity", "speed", "camera")}})
+            cache[idea]["stills"] = [f"shots/vj_stills/{sid}_{k}.jpg" for k in range(len(times))]
+        p.jsave("shots/vj_test.json", {"seed": 7, "background": plan.get("background"), "sections": secs})
+        self.comfy(p, "stop")   # the GPU for Blender
+        w, h = vj.VJ_SIZES[self.opts(p)["aspect"]]
+        try:
+            self.sh(p, [SCRIPTS / "vj_render.py", "--spec", "shots/vj_test.json", "--stills", "shots/vj_stills",
+                        "--width", w, "--height", h])
+        except (Cancelled, NeedsUser):
+            raise
+        except Exception as e:
+            p.log(f"vj stills: failed ({str(e)[:200]})")
+        for idea in ideas:
+            cache[idea]["stills"] = [f for f in cache[idea]["stills"] if (p.dir / f).exists()]
+
+    def task_vj_scene(self, p, idea, message=None):
+        """Rebuild one custom scene (optionally changed as the user asks), with new test stills."""
+        plan = p.jload("shots/vj_plan.json")
+        if not plan:
+            raise NeedsUser("no VJ plan yet")
+        self.vj_write(p, plan, redo=idea, feedback=message)
+        self._vj_invalidate(p)
+
+    def vj_render(self, p, preview):
+        """Blender render of shots/vj.json: a low-res preview with the song, or the full-size picture."""
+        self.comfy(p, "stop")   # free the GPU (and the local LLM) for Blender
+        w, h = vj.VJ_SIZES[self.opts(p)["aspect"]]
+        out = f"clips/vj/{'preview' if preview else 'vj'}_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+        self.sh(p, [SCRIPTS / "vj_render.py", "--out", out, "--width", w, "--height", h]
+                + (["--preview"] if preview else []) + self.time_args(p))
+        key = "preview" if preview else "render"
+        p.update(lambda s: s.setdefault("vj", {}).__setitem__(key, out))
+
+    def vj_assemble(self, p):
+        src = (p.load().get("vj") or {}).get("render")
+        if not src or not (p.dir / src).exists():
+            raise NeedsUser("the Blender render is missing: run the render step first")
+        w, h = vj.VJ_SIZES[self.opts(p)["aspect"]]
+        out = f"output/mv_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+        self.sh(p, [SCRIPTS / "assemble.py", "--video", src, "--audio", "audio/song.wav", "--out", out,
+                    "--width", w, "--height", h] + self.time_args(p) + self.post_args(p))
+        p.update(lambda s: s.__setitem__("final", out))
+        p.log(f"final cut: {out}")
+
+    def task_vj_revise(self, p, message):
+        """'Change the plan' in words: the model rewrites the whole plan; the user then previews it."""
+        cur = p.jload("shots/vj_plan.json") or {}
+        cur = dict(cur, rows=[{k: v for k, v in r.items() if k not in ("scene", "stills")}
+                              for r in cur.get("rows") or []])
+        self.vj_design(p, f"{message}\n\nCurrent plan:\n{json.dumps(cur, ensure_ascii=False)}")
+        self._vj_invalidate(p)
+
+    def task_vj_save(self, p, plan):
+        self.vj_write(p, plan)
+        self._vj_invalidate(p)
+
+    def _vj_invalidate(self, p):
+        """A changed plan makes the preview / render / cut out of date (the files are kept)."""
+        def f(s):
+            for k in ("frames", "videos", "assemble"):
+                if s["stages"][k]["status"] in ("done", "waiting"):
+                    s["stages"][k].update(status="pending", msg="")
+        p.update(f)
+
     # -------- creation options
     def opts(self, p):
         return {**DEFAULT_OPTS, **(p.load().get("opts") or {})}
@@ -672,21 +1157,38 @@ class Engine:
             self.sh(p, [SCRIPTS / "beat_fx.py", "--pulse", fx.get("pulse") or 0, "--punch", fx.get("punch") or 0,
                         "--where", fx.get("where") or "all"])
             args += ["--fx", "analysis/fx.json"]
-        up = UPSCALE.get(o["aspect"]) if post.get("upscale") else None
+        up = UPSCALE.get(o["aspect"]) if post.get("upscale") and o["vmode"] != "vj" else None   # VJ: rendered full size
         if up:
             args += ["--upscale", up]
         if post.get("grade") and post["grade"] != "none":
             args += ["--grade", post["grade"]]
+        if post.get("mirror") in MIRRORS[1:]:
+            args += ["--mirror", self.mirror_spec(p, post["mirror"])]
         if post["captions"].get("on"):
             if (p.dir / "lyrics.txt").exists() and (p.dir / "lyrics.txt").read_text(encoding="utf-8").strip():
-                w, h = (int(x) for x in up.split("x")) if up else \
-                    (ASPECTS[o["aspect"]] or {"out": (1280, 720)})["out"]
+                w, h = (int(x) for x in up.split("x")) if up else vj.VJ_SIZES[o["aspect"]] if o["vmode"] == "vj" \
+                    else (ASPECTS[o["aspect"]] or {"out": (1280, 720)})["out"]
                 self.sh(p, [SCRIPTS / "captions.py", "--style", post["captions"].get("style", "classic"),
                             "--width", w, "--height", h, "--out", "output/captions.ass"] + self.time_args(p))
                 args += ["--captions", "output/captions.ass"]
             elif log:
                 p.log("captions: the song has no lyrics, skipped")
         return args
+
+    def mirror_spec(self, p, mode):
+        """analysis/mirror.json: [start, end, lr|quad] on the song timeline; auto = quad (kaleidoscope) in choruses
+        and high-energy sections, lr (mirror) elsewhere."""
+        beats = p.jload("analysis/beats.json")
+        if mode == "auto":
+            def loud(s):
+                n = s["name"].lower().replace("-", "")
+                return ("chorus" in n and "pre" not in n) or s.get("mean_energy", 0) >= 0.6
+            ranges = [[s["start"], s["end"], "quad" if loud(s) else "lr"] for s in beats["sections"]]
+            ranges[0][0], ranges[-1][1] = 0.0, max(ranges[-1][1], beats["duration"])
+        else:
+            ranges = [[0.0, beats["duration"], mode]]
+        p.jsave("analysis/mirror.json", {"ranges": ranges})
+        return "analysis/mirror.json"
 
     def size_args(self, p, kind, scale=1.0):
         """--width/--height for frames ("frame"), videos ("video") or the cut ("out"); 16:9 full size = defaults."""
@@ -876,6 +1378,9 @@ class Engine:
 
     # -------- frames
     def stage_frames(self, p):
+        if self.is_vj(p):   # no low-res preview (2026-12): the plan is reviewed, then the full render runs directly
+            p.log("frames: VJ goes straight from the plan to the full render (no low-res preview)")
+            return
         self.need_ram(p, RAM_FRAMES_GB, "first frames")
         self.ensure_comfy(p)
         idx = p.jload("shots/frames/index.json", {})
@@ -894,6 +1399,8 @@ class Engine:
 
     # -------- videos
     def stage_videos(self, p):
+        if self.is_vj(p):
+            return self.vj_render(p, preview=False)
         cidx = p.jload("clips/index.json", {})
         todo = [s for s in self.shots(p) if s["id"] not in cidx]
         self.render_clips(p, [s["id"] for s in todo], 0)
@@ -926,14 +1433,33 @@ class Engine:
                 tot += e
             if chunk:
                 chunks.append(chunk)
+        def nver():
+            idx = p.jload("clips/index.json", {})
+            return {i: len(idx.get(i, {}).get("versions", [])) for i in ids}
+
         for n, c in enumerate(chunks, 1):
             p.log(f"videos: chunk {n}/{len(chunks)} ({len(c)} clips, {self.free_ram_gb():.1f} GB RAM free)")
-            self.comfy(p, "stop")
-            self.need_ram(p, ram[sh[c[0]]["video"]["mode"]], f"video chunk {n}/{len(chunks)}")
-            self.comfy(p, "start")
-            with self.ram_watch(p, f"video chunk {n}/{len(chunks)}"):
-                self.sh(p, [SCRIPTS / "gen_videos.py", "--only", ",".join(c), "--seed-offset", offset]
-                        + self.size_args(p, "video"), env=self.style_env(p))
+            before = nver()
+            for attempt in (1, 2):
+                self.comfy(p, "stop")
+                self.need_ram(p, ram[sh[c[0]]["video"]["mode"]], f"video chunk {n}/{len(chunks)}")
+                self.comfy(p, "start")
+                try:
+                    with self.ram_watch(p, f"video chunk {n}/{len(chunks)}"):
+                        self.sh(p, [SCRIPTS / "gen_videos.py", "--only", ",".join(c), "--seed-offset", offset]
+                                + self.size_args(p, "video"), env=self.style_env(p))
+                    break
+                except RuntimeError:
+                    # ComfyUI under memory pressure fails mid-chunk (e.g. "HostBuffer.read_file_slice failed"
+                    # while streaming LTX weights with <1 GB RAM free): restart it once and redo only the clips
+                    # this chunk has not rendered yet
+                    now = nver()
+                    left = [i for i in c if now[i] == before[i]]
+                    if attempt == 2 or not left or self.stopping():
+                        raise
+                    p.log(f"videos: chunk {n} failed ({self.free_ram_gb():.1f} GB RAM free); restarting ComfyUI "
+                          f"and retrying {', '.join(left)}")
+                    c = left
 
     # -------- QC
     def sample_clip(self, clip, seconds):
@@ -966,25 +1492,67 @@ class Engine:
         pending = [sid for sid in shots if sid not in checked]
         if len(pending) < len(shots):
             p.log(f"QC {kind}: {len(shots) - len(pending)} shots already checked, {len(pending)} to check")
-        for attempt in range(MAX_QC_RETRIES + 1):
-            failed = []
+        index = "shots/frames/index.json" if kind == "frames" else "clips/index.json"
+
+        def nver(sid):
+            return len(p.jload(index, {}).get(sid, {}).get("versions", []))
+
+        # failed shots queued for a re-render when the job was stopped: render them now (unless the new version
+        # was already made before the stop), then check them again. Their fix is already in the prompt.
+        redo = [sid for sid in shots if sid in checked and checked[sid].get("redo") is not None]
+        first = 0
+        if redo:
+            first = 0 if pending else min(MAX_QC_RETRIES, min(checked[sid].get("attempt", 0) for sid in redo) + 1)
+            need = [sid for sid in redo if nver(sid) <= checked[sid]["redo"]]
+            p.log(f"QC {kind}: resuming {len(redo)} failed shots ({len(need)} still to re-render)")
+            if need:
+                off = 10 * (first or 1)
+                if kind == "frames":
+                    self.gen_frames(p, need, off)
+                else:
+                    self.render_clips(p, need, off)
+            pending += redo
+        for attempt in range(first, MAX_QC_RETRIES + 1):
+            failed, errors, streak, gave_up = [], 0, 0, None
             for sid in pending:
-                if self.cancel_flag:
+                if self.stopping():
                     raise Cancelled()
                 try:
                     r = self.qc_one(p, kind, shots[sid])
                 except Exception as e:
                     p.log(f"QC {sid}: error {e}")
+                    errors += 1
+                    streak += 1
+                    if streak >= QC_GIVE_UP:
+                        # the model itself is unavailable (no local model running, no Claude credit, ...): trying
+                        # every remaining shot only repeats the same error
+                        gave_up = str(e)[:200]
+                        break
                     continue
+                streak = 0
                 p.update(lambda st: st["qc"][kind].__setitem__(sid, dict(r, attempt=attempt)))
                 if not r["ok"]:
                     p.log(f"QC {kind} {sid} FAIL: {'; '.join(r['issues'])} | fix: {r['fix']}")
                     failed.append((sid, r))
-            p.log(f"QC {kind} round {attempt + 1}: {len(pending) - len(failed)}/{len(pending)} passed")
+            if gave_up:
+                checked_now = sum(1 for sid in pending if sid in p.load()["qc"][kind])
+                p.log(f"QC {kind}: stopped after {QC_GIVE_UP} errors in a row - the QC model is not available ({gave_up}). "
+                      f"{len(pending) - checked_now} shots stay unchecked and are checked on the next run: start "
+                      "Unsloth Studio (local model) or add Claude API credit, then run this step again")
+                if not failed:
+                    break
+            else:
+                p.log(f"QC {kind} round {attempt + 1}: {len(pending) - len(failed) - errors}/{len(pending)} passed"
+                      + (f", {errors} not checked (QC error; they stay unchecked and are retried next run)" if errors else ""))
             if not failed or attempt == MAX_QC_RETRIES:
                 break
-            # add the suggested fix to the prompt and re-render with a new seed
+            # add the suggested fix to the prompt and re-render with a new seed; "redo" marks the shot so a stop
+            # during the re-render resumes it instead of treating the failed result as final
+            for sid, _ in failed:
+                n = nver(sid)
+                p.update(lambda st: st["qc"][kind][sid].__setitem__("redo", n))
             for sid, r in failed:
+                r["fix"] = positive_fix(r.get("fix") or "")
                 if r["fix"]:
                     key = "frame" if kind == "frames" else "motion"
                     base = shots[sid]["frame"]["prompt"] if kind == "frames" else shots[sid]["video"]["prompt"]
@@ -1000,6 +1568,8 @@ class Engine:
 
     def stage_assemble(self, p):
         self.comfy(p, "stop")
+        if self.is_vj(p):
+            return self.vj_assemble(p)
         out = f"output/mv_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
         self.sh(p, [SCRIPTS / "assemble.py", "--shots", "shots/shots.json", "--audio", "audio/song.wav",
                     "--out", out, "--filler", self.filler(p)] + self.size_args(p, "out") + self.time_args(p)
@@ -1229,6 +1799,25 @@ class Engine:
         n = len(p.jload("clips/index.json", {}).get(sid, {}).get("versions", []))
         self.render_clips(p, [sid], 100 + n)
         p.update(lambda st: st["qc"]["clips"].pop(sid, None))
+
+    def task_qc(self, p, kind="clips"):
+        """Check the shots that were never checked (e.g. the QC model was unavailable when the stage ran) on a stage
+        that is already done. Failed shots are re-rendered as usual; when clips changed, the final cut is rebuilt."""
+        if kind not in ("frames", "clips"):
+            raise RuntimeError("kind must be frames or clips")
+        index = "shots/frames/index.json" if kind == "frames" else "clips/index.json"
+        before = {k: v.get("chosen") for k, v in p.jload(index, {}).items()}
+        if kind == "clips":
+            self.need_ram(p, RAM_FRAMES_GB, "clip QC")
+        self.qc_loop(p, kind)
+        changed = [k for k, v in p.jload(index, {}).items() if v.get("chosen") != before.get(k)]
+        if not changed:
+            return
+        p.log(f"QC {kind}: {len(changed)} shots re-made ({', '.join(changed)})")
+        if kind == "frames":
+            p.log("QC frames: these shots have a new first frame; redo their video clips (shot popup) to use it")
+        elif p.load().get("final"):
+            self._rerun_from(p, "assemble")
 
     def task_assemble(self, p):
         self._rerun_from(p, "assemble")

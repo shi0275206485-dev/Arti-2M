@@ -18,6 +18,10 @@
     <a href="#mv" data-page="mv"><svg viewBox="0 0 24 24"><path d="M3 6.5A2.5 2.5 0 0 1 5.5 4h9A2.5 2.5 0 0 1 17 6.5v1.8l4-2.3v12l-4-2.3v1.8a2.5 2.5 0 0 1-2.5 2.5h-9A2.5 2.5 0 0 1 3 17.5z"/></svg><span data-i18n>MV 制作</span></a>
     <a href="#mvlib" data-page="mvlib"><svg viewBox="0 0 24 24"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/></svg><span data-i18n>MV 库</span></a>
     <a href="#cast" data-page="cast"><svg viewBox="0 0 24 24"><path d="M9 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8zm-7 9c0-3.9 3.1-7 7-7s7 3.1 7 7zm15.5-9.5a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM18 13c-.7 0-1.3.1-1.9.3A8.9 8.9 0 0 1 18.9 20H23c0-3.9-2.3-7-5-7z"/></svg><span data-i18n>角色库</span></a>
+    <div class="navgroup">VJ</div>
+    <a href="#vj" data-page="vj"><svg viewBox="0 0 24 24"><path d="M12 2l2.4 6.6L21 9.5l-5.2 4.3L17.6 21 12 17.2 6.4 21l1.8-7.2L3 9.5l6.6-.9z"/></svg><span data-i18n>VJ 制作</span></a>
+    <a href="#vjlib" data-page="vjlib"><svg viewBox="0 0 24 24"><path d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z"/></svg><span data-i18n>VJ 库</span></a>
+    <a href="#models" data-page="models"><svg viewBox="0 0 24 24"><path d="M12 2l9 5v10l-9 5-9-5V7zm0 2.3L5.4 8 12 11.7 18.6 8zM5 9.7v6.1l6 3.4v-6.1zm14 0l-6 3.4v6.1l6-3.4z"/></svg><span data-i18n>模型库</span></a>
     <div class="navsep"></div>
     <a href="#settings" data-page="settings"><svg viewBox="0 0 24 24"><path d="M12 8.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7zm8.4 5.1-1.9 1.1.2 2.2-2.1 1.2-1.8-1.3-2 .8-.6 2.1h-2.4l-.6-2.1-2-.8-1.8 1.3-2.1-1.2.2-2.2-1.9-1.1v-2.4l1.9-1.1-.2-2.2 2.1-1.2 1.8 1.3 2-.8.6-2.1h2.4l.6 2.1 2 .8 1.8-1.3 2.1 1.2-.2 2.2 1.9 1.1z"/></svg><span data-i18n>设置</span></a>
   </nav>
@@ -102,22 +106,74 @@
     <div id="plist" class="projgrid"></div>
   </section>
 
+  <!-- VJ: audio-reactive visuals rendered with Blender (projects with vmode "vj") -->
+  <section id="pg-vj" class="page hidden">
+    <header class="pagehead"><h1 data-i18n>VJ 制作</h1></header>
+    <div class="panel newmv">
+      <h2 data-i18n>新建 VJ</h2>
+      <p class="muted small" data-i18n>抽象几何、粒子和 3D 模型跟着鼓点、低音律动；Blender 渲染，不用 AI 生成视频，整首几分钟。</p>
+      <div class="kv">
+        <div data-i18n>名称</div><input id="vtitle" data-i18n-ph placeholder="名称，例如 RESCUE">
+        <div data-i18n>歌曲</div><select id="vsong"></select>
+        <div data-i18n>主角模型</div><div><div id="vhero" class="heropick"></div>
+          <div class="muted small" data-i18n>主角会出现在每一段的画面中央，像 MV 的主角一样贯穿整首歌；每段换的是它周围的环境、材质、动作和配色。</div></div>
+        <div data-i18n>画幅</div><div class="row" id="vaspect"></div>
+        <div data-i18n>范围</div><select id="vrange"></select>
+        <div data-i18n>画面想法</div><div><textarea id="vbrief" rows="3" data-i18n-ph placeholder="画面想法（可选）：例如 霓虹隧道、激光、副歌时一圈机械骷髅……"></textarea>
+          <div class="muted small"><span data-i18n>想要特定物体：先到「模型库」上传或按描述生成，方案里的自定义场景会挑用。</span> <a href="#models" data-i18n>打开模型库</a></div></div>
+        <div data-i18n>模式</div><div class="row">
+          <label class="row"><input type="radio" name="vmode" value="review" checked> <span data-i18n>关键节点确认</span></label>
+          <label class="row"><input type="radio" name="vmode" value="auto"> <span data-i18n>全自动</span></label></div>
+      </div>
+      <div class="actions"><button id="vcreate" class="primary" data-i18n>开始</button></div>
+    </div>
+    <div class="sechead"><h2 data-i18n>最近的 VJ</h2><a href="#vjlib" class="more" data-i18n>全部</a></div>
+    <div id="hvjs" class="projgrid"></div>
+  </section>
+
+  <section id="pg-vjlib" class="page hidden">
+    <header class="pagehead"><h1 data-i18n>VJ 库</h1>
+      <div class="hdr-right"><a href="#vj" class="btn primary" data-i18n>新建 VJ</a></div></header>
+    <div id="vlist" class="projgrid"></div>
+  </section>
+
+  <section id="pg-models" class="page hidden">
+    <header class="pagehead"><h1 data-i18n>模型库</h1></header>
+    <p class="muted" data-i18n>VJ 自定义场景用的 3D 模型（真实灯光、反射）。可以上传，也可以写一句话让 AI 生成。</p>
+    <div id="modellib"></div>
+    <div id="rigedit"></div>
+  </section>
+
   <!-- cast library: members reused across MVs -->
   <section id="pg-cast" class="page hidden">
     <header class="pagehead"><h1 data-i18n>角色库</h1></header>
-    <p class="muted" data-i18n>在 MV 的「成员参考图」步骤把选好的成员存进来，以后新建 MV 时选上，就是同一张脸、同一身造型。</p>
+    <p class="muted" data-i18n>在这里直接新建角色，或在 MV 的「成员参考图」步骤把选好的成员存进来。以后新建 MV 时选上，就是同一张脸、同一身造型。</p>
+    <div class="panel newchar">
+      <h2 data-i18n>新建角色</h2>
+      <div class="kv">
+        <div data-i18n>类型</div><select id="chcat"></select>
+        <div data-i18n>画风</div><select id="chrender"></select>
+        <div data-i18n>名字</div><input id="chname" maxlength="40" data-i18n-ph placeholder="可选，不填由模型取名">
+        <div data-i18n>描述</div><textarea id="chdesc" rows="3" data-i18n-ph placeholder="例如：一只戴蓝色围巾的小橘狐，大眼睛，尾巴尖是白色的"></textarea>
+      </div>
+      <div class="actions"><button id="chgo" class="primary" data-i18n>生成参考图</button>
+        <span class="muted small" data-i18n>模型写外形，再出 4 张候选图（用显卡，约 2 分钟），你挑一张存进角色库</span></div>
+    </div>
+    <div id="chdrafts"></div>
+    <div id="castcats"></div>
     <div id="castlist" class="songgrid"></div>
   </section>
 
   <!-- one MV project -->
   <section id="pg-project" class="page hidden">
-    <a href="#mvlib" class="back" data-i18n>← MV 库</a>
+    <a href="#mvlib" id="projback" class="back" data-i18n>← MV 库</a>
     <div id="proj">
       <header>
         <h1 id="ptitle"></h1>
         <div class="hdr-right">
           <select id="pmode"><option value="review" data-i18n>关键节点确认</option><option value="auto" data-i18n>全自动</option></select>
           <button id="wfbtn" data-i18n data-i18n-title title="为每个生成环节选择 ComfyUI 工作流，或导入自己的 API 工作流">工作流</button>
+          <button id="softstop" data-i18n data-i18n-title title="等正在生成的首帧/视频镜头做完再停，之后用「从断点继续」接着跑">本镜头完成后停止</button>
           <button id="cancel" data-i18n>停止当前任务</button>
           <button id="pdelete" class="danger" data-i18n>删除</button>
         </div>
@@ -178,6 +234,7 @@
 <script src="/static/i18n.js"></script>
 <script src="/static/app.js"></script>
 <script src="/static/board.js"></script>
+<script src="/static/vj.js"></script>
 <script src="/static/studio.js"></script>
 <script src="/static/llm.js"></script>
 <script src="/static/publish.js"></script>

@@ -41,7 +41,10 @@ async function refreshSongs() {
 
 // the new-MV form's song picker
 function fillSongSelect(preselect) {
-  const sel = $("#nsong"); if (!sel) return;
+  for (const id of ["#nsong", "#vsong"]) fillOneSongSelect($(id), preselect);
+}
+function fillOneSongSelect(sel, preselect) {
+  if (!sel) return;
   sel.onchange = () => { sel.dataset.picked = "1"; };   // after a manual pick (even "none"), keep it across refreshes
   const keep = preselect ?? (sel.dataset.picked ? sel.value : sel.value || libSongs.find((s) => s.has_audio)?.id);
   sel.innerHTML = libSongs.filter((s) => s.has_audio).map((s) =>
@@ -317,6 +320,7 @@ function renderSong() {
       <div class="actions"><button id="s_save">${t("保存修改")}</button>`;
   }
   if (d.has_audio) h += `<button id="s_tomv" class="primary">${t("用这首做 MV")}</button>`;
+  if (d.has_audio) h += `<button id="s_tovj">${t("用这首做 VJ")}</button>`;
   h += `</div>`;
   if (d.used_by.length) h += `<p class="muted">${t("用在 MV 项目：")}${d.used_by.map((p) => `<a href="#" data-openp="${esc(p)}">${esc(p)}</a>`).join("，")}</p>`;
   h += `<details open><summary>${t("日志")}</summary><pre id="slog"></pre></details>`;
@@ -417,6 +421,11 @@ function renderSong() {
     const p = $("#c_prompt").value.trim();
     if (!p) return alert(t("先写提示词（或点「重新生成封面」让 Claude 写）"));
     runCover(e.target, p);
+  };
+  if ($("#s_tovj")) $("#s_tovj").onclick = () => {
+    location.hash = "#vj"; fillSongSelect(curSong);
+    if (!$("#vtitle").value) $("#vtitle").value = st.title;
+    setTimeout(() => $("#vbrief").focus(), 50);
   };
   if ($("#s_tomv")) $("#s_tomv").onclick = () => {
     location.hash = "#mv"; fillSongSelect(curSong);

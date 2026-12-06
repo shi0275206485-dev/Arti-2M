@@ -16,6 +16,24 @@ MED = ", framed from the waist up, arms relaxed, empty hands, no microphone, mou
 MED2 = ", framed from the waist up, arms relaxed, empty hands, no microphones, faces clearly visible and sharp"
 HANDS_CU = ", hands stay out of frame"
 HANDS_MED = ", arms stay relaxed with very little hand movement, no dancing"
+# non-human members (cast categories animal / creature / object / other): no hands, mouths or "person" wording
+NH_CU = ", close framing on its head, sharp detail"
+NH_CU_OBJ = ", close framing on it, sharp detail"
+NH_MED = ", the whole {n} clearly visible in the frame, sharp detail"
+NH_DUO = ", framed so both are fully visible and sharp"
+
+
+def nature(m):
+    """person / creature (has a face: animals, creatures) / object, from the member's cast category or noun."""
+    m = m or {}
+    cat = m.get("category")
+    if cat in ("human", "cartoon") or (not cat and (m.get("noun") or "woman") in ("woman", "man")):
+        return "person"
+    return "object" if cat == "object" else "creature"
+
+
+def can_lipsync(m):
+    return nature(m) != "object"   # a thing without a mouth cannot be driven by the vocal
 
 # ---- continuity rules adapted from Toonflow's episode-director method (github.com/HBAI-Ltd/Toonflow-app):
 # * every cut must change something visible (subject, shot size by >= 2 steps, or camera-angle family), otherwise
@@ -171,6 +189,9 @@ def _short(text, r, members_info):
     return _motion(text, members_info)
 
 
+MAX_MODEL_BARS = 4   # longest shot a model-written design may have (the brief asks for 1-2 bars)
+
+
 def validate(rows, beats, members, rng=None, locations=None):
     """Return (fixed_rows, errors). Small problems are fixed, structural ones reported.
     rng = (first_bar, last_bar): the rows must cover exactly these bars (default: the whole song).
@@ -276,7 +297,8 @@ def _angle(r, story=False):
     return a.replace(" from the stage edge", "") if story else a
 
 
-STAGE_SOLO = "standing on the raised stage, the stage floor under {p} feet and the back wall close behind {p}"
+STAGE_SOLO = "standing on the raised stage, the stage floor under {p} feet and the back wall close behind {o}"
+STAGE_OBJ = "resting on the raised stage floor, the back wall close behind it"
 STAGE_DUO = "both standing on the raised stage, the stage floor under their feet and the back wall close behind them"
 
 
@@ -286,22 +308,33 @@ def frame_prompt(r, lights, members_info, vmode="stage"):
     light = lights.get(r["light"], r["light"])
     action = _placeholders(r["action"], r["members"])
     one = r["members"][0] if r["members"] else None
-    pron = "his" if one and members_info[one].get("noun") == "man" else "her"
+    nat = nature(members_info.get(one)) if one else "person"
+    pron = "its" if nat != "person" else "his" if one and (members_info.get(one) or {}).get("noun") == "man" \
+        else "her"
     k = r["kind"]
     if k == "solo":
-        tail = CU if r["size"] in ("close-up", "medium close-up") else MED
+        close = r["size"] in ("close-up", "medium close-up")
+        if nat == "person":
+            tail = CU if close else MED
+        else:
+            tail = (NH_CU_OBJ if nat == "object" else NH_CU) if close else \
+                NH_MED.format(n=members_info[one].get("noun") or "character")
         if "{" + one + "}" not in action:
             action = "{" + one + "} " + action
-        where = "in the location" if story else STAGE_SOLO.format(p=pron)
-        return (f"{action}{_gaze(r)}, {_angle(r, story)}, {where}, {light}{tail}, "
-                f"{{{one}}} is the only person in the frame")
+        obj = {"her": "her", "his": "him", "its": "it"}[pron]
+        where = ("in the location" if story else STAGE_OBJ if nat == "object" else STAGE_SOLO.format(p=pron, o=obj))
+        gaze = "" if nat == "object" else _gaze(r)
+        return (f"{action}{gaze}, {_angle(r, story)}, {where}, {light}{tail}, "
+                f"{{{one}}} is the only {'person' if nat == 'person' else 'character'} in the frame")
     if k == "duo":
         a, b = r["members"][:2]
+        people = all(nature(members_info.get(x)) == "person" for x in (a, b))
         if "{" + a + "}" not in action:
             action = "{" + a + "} and {" + b + "} " + action
         where = "both in the location" if story else STAGE_DUO
         return (f"{action}{_layout(r, members_info)}{_gaze(r)}, {_angle(r, story)}, {where}, "
-                f"{light}{MED2}, exactly two people in the frame, two separate bodies with clear space between them")
+                f"{light}{MED2 if people else NH_DUO}, exactly two {'people' if people else 'characters'} in the "
+                f"frame, two separate bodies with clear space between them")
     if k == "stage_wide" and story:
         a, b = r["members"][:2]
         return (f"Wide establishing shot of {{{a}}} and {{{b}}} in the location{_layout(r, members_info)}, {action}, "
@@ -329,14 +362,22 @@ def motion_prompt(r, members_info, vmode="stage"):
     if r.get("end_state"):   # where the next shot of these members picks them up
         m = m.rstrip(" .") + ", the shot ends with " + _short(r["end_state"], r, members_info).rstrip(" .")
     k = r["kind"]
+    nats = [nature(members_info.get(x)) for x in r["members"]]
+    if k == "solo" and nats and nats[0] != "person":
+        n = members_info.get(r["members"][0], {}).get("noun") or "character"
+        return m + (", it moves all by itself" if nats[0] == "object" else f", natural {n} movement")
     if k == "solo":
         return m + (HANDS_CU if r["size"] in ("close-up", "medium close-up") else HANDS_MED)
+    if k == "duo" and any(x != "person" for x in nats):
+        return m + ", both stay in their places, the two bodies stay separate"
     if k == "duo":
         return m + HANDS_MED + ", both stay in their places, the two bodies stay separate"
     if k in ("stage_wide", "back_view"):
         return m + (", the two people stay in place, no dancing" if vmode == "story"
                     else ", the performers stand still on the stage, no dancing")
-    return m + (", no people" if vmode != "stage" else ", no people on the stage")
+    # LTX runs at cfg=1 and ignores negations ("no people" tends to ADD people): say it positively
+    return m + (", only the scenery and the objects already in the first frame move" if vmode != "stage"
+                else ", the stage stays empty, only the light and the set move")
 
 
 def write_design(path, rows, locations, lights, members_info, vmode="stage"):
@@ -348,7 +389,8 @@ def write_design(path, rows, locations, lights, members_info, vmode="stage"):
              f"LOCATIONS = {locations!r}", "DESIGN = {'all': ["]
     for r in rows:
         mem = tuple(r["members"])
-        lines.append(f" ({r['first_bar']}, {r['last_bar']}, {mem!r}, {r['lipsync']!r}, {r['size']!r},")
+        lip = r["lipsync"] if r["lipsync"] and can_lipsync(members_info.get(r["lipsync"])) else None
+        lines.append(f" ({r['first_bar']}, {r['last_bar']}, {mem!r}, {lip!r}, {r['size']!r},")
         lines.append(f"  {frame_prompt(r, lights, members_info, vmode)!r},")
         lines.append(f"  {motion_prompt(r, members_info, vmode)!r}),")
     lines.append("]}")
