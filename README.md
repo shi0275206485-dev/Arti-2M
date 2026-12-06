@@ -16,6 +16,17 @@ Music videos made with Arti-2M are on the **[Arti2M Music YouTube channel](https
 - [Trap T – Midnight Neon Drive](https://youtu.be/jcGq7NZagKs) (and the [Short](https://youtu.be/_QfkFWGgPUc))
 - [Panent ReLive – A Cinematic Journey of Rebirth](https://youtu.be/O_ABTkQAbyE)
 
+## What's new in v0.3
+
+- **VJ mode**: audio-reactive visuals rendered in **Blender** (EEVEE) instead of a video model. Every frame follows the kick, bass, vocals and song sections.
+- **3D model library**: upload a model (.glb / .fbx / .obj / .stl / .ply), or **describe one in a sentence** and generate it (4 candidate images → you pick one → TRELLIS 2 turns it into a 3D model).
+- **Lead model**: one model from the library is the star of the whole VJ, with its own arc from intro to outro, changing materials, motion and surroundings.
+- **It performs to the music**: eyes and mouth are marked automatically on a front view (and can be corrected by hand). The model sings with the vocals, fires **eye lasers**, headbangs, sways to the beat and glitches. In verses it stays calm; it powers up in the build, flashes on the drop and hits on every beat of the chorus.
+- **Spectrum trail sculpture**: a 24-band spectrum leaves a twisting trail of blocks over an LED floor.
+- **Custom VJ scenes**: describe a picture in a sentence; the model builds it from safe building blocks and checks it with test frames.
+- **Characters**: types (person, cartoon, animal, creature, object), create a character on its own, and side / back views for profile and from-behind shots. Animals, creatures and objects can be MV members.
+- **Better MVs**: lyrics stay in sync after the song jumps or repeats, empty shots no longer grow people or the lead character, and a kaleidoscope mirror effect for 3D-footage style.
+
 ## What it does
 
 A local web app (the "MV Agent") acts as the director. It writes songs, plans the storyboard, and checks every
@@ -44,8 +55,14 @@ The heavy lifting runs locally too: YuE2 for music, ComfyUI for images and video
 - **Publish to YouTube**: generated title, description, tags, thumbnail and a vertical Shorts cut; upload through the API or by hand.
 - **Two run modes**: review at each key step, or fully automatic.
 
+**VJ (Blender)**
+- **11 built-in looks**: particles, orbit, helix, synthwave terrain, cubes, ring spectrum, tunnel, grid, lasers, warp, spectrum trail, plus custom scenes.
+- **VJ plan editor**: the model writes a plan per section (look, palette, intensity, speed, camera); edit it, split / merge rows or revise it in one sentence.
+- **Lead model** from the library with materials (original, chrome, dark metal, glossy, neon rim), motions and performance moves (mouth, eyes, nod, glitch).
+- **Full-size render** straight after the plan, resumable after a stop; captions, beat effects, grades and mirroring work as for MVs.
+
 **Web app**
-- **Navigation**: Music maker · Music Lib · MV maker · MV Lib · Cast · Settings, with a bottom player.
+- **Navigation**: Music maker · Music Lib · MV maker · MV Lib · Cast · VJ maker · VJ Lib · Models · Settings, with a bottom player.
 - **Language**: English / Chinese interface.
 
 ## Pipeline
@@ -60,6 +77,8 @@ idea / category ──► LLM writes song ──► YuE2 / Suno / upload ──�
            ▼
   first frames (Qwen) ─► video clips (LTX-2.3 / H3) ─► beat-synced assembly + captions ─► YouTube
            │ QC                 │ QC
+           │
+           └─ VJ: audio curves ─► VJ plan + lead model ─► Blender render ─► assembly
 ```
 
 ## Requirements
@@ -72,6 +91,7 @@ idea / category ──► LLM writes song ──► YuE2 / Suno / upload ──�
 | Music | [YuE2](https://github.com/multimodal-art-projection/YuE) installed in WSL (`~/AI-Music/YuE`), run with `--low-vram --budget 8` |
 | Images / video | [ComfyUI](https://www.comfy.org/) (Desktop) with Qwen image, LTX-2.3 (and optionally MiniMax H3) models |
 | Tools | Python 3.13, `ffmpeg` on PATH |
+| VJ | [Blender](https://www.blender.org/) 5.x (found automatically, or set `BLENDER_EXE`); TRELLIS 2 in ComfyUI to generate 3D models |
 | LLM | [Unsloth Studio](https://unsloth.ai/) with a local model (tested: Gemma 4 26B-A4B), **or** an Anthropic API key, or both |
 | Optional | A Suno account; a Google Cloud OAuth client for API upload to YouTube |
 
@@ -115,12 +135,18 @@ python scripts/beat_fx.py --pulse 0.5 --punch 0.5
 python scripts/assemble.py --shots shots/shots.json --audio audio/song.wav --captions output/captions.ass --out output/mv.mp4
 python scripts/youtube_api.py login
 python scripts/comfy_server.py start | status | stop
+python scripts/vj_curves.py                          # per-frame audio curves for VJ
+python scripts/vj_render.py [--preview] [--start 0 --end 30]
+python scripts/gen_model3d.py images --prompt "..." --out-dir models/x/cands
+python scripts/gen_model3d.py mesh --image models/x/source.png --out models/x/model.glb
+python scripts/gen_views.py                          # side / back views of a cast member
 ```
 
 ## Project layout
 
 ```
-scripts/      pipeline scripts (music, analysis, lyric timing, frames, videos, assembly, captions, Suno and YouTube clients)
+scripts/      pipeline scripts (music, analysis, lyric timing, frames, videos, assembly, captions, Suno and YouTube clients,
+              Blender VJ renderer, 3D model generation)
 webagent/     the web app: FastAPI server, LLM "brain" (local or Claude), job engine, storyboard, publishing, static UI
 workflows/    ComfyUI workflows in API format + workflow library
 shots/        example shot design (shot_design.py), members and reference images
@@ -128,7 +154,7 @@ data/         built-in categories (genres_builtin.json) and MV style presets (mv
 CLAUDE.md     detailed working notes (Chinese): hardware, conventions, lessons learned
 ```
 
-Generated media (`songs/`, `projects/`, `music/`, `audio/`, `clips/`, `output/` …) and credentials
+Generated media (`songs/`, `projects/`, `models/`, `cast/`, `music/`, `audio/`, `clips/`, `output/` …) and credentials
 (`.suno/`, `.spotify/`, `.youtube/`, `.llm/`) are kept out of the repository by `.gitignore`.
 
 ## License
@@ -137,7 +163,7 @@ The code in this repository is released under the [MIT License](LICENSE).
 
 ## Notes
 
-- **Third-party licenses**: the MIT license covers this repository's code only. Model weights (YuE2, Qwen, LTX-2.3, MiniMax, Demucs, Whisper, Gemma …) and third-party services (Claude, Suno, YouTube) have their own licenses and terms. Check them before using generated content commercially.
+- **Third-party licenses**: the MIT license covers this repository's code only. Model weights (YuE2, Qwen, LTX-2.3, MiniMax, TRELLIS 2, Demucs, Whisper, Gemma …) and third-party services (Claude, Suno, YouTube) have their own licenses and terms. Check them before using generated content commercially.
 - **Song rights**: songs from Suno's free plan can't be used commercially, and uploaded audio must be yours to use. The publish panel shows a rights note for each song source.
 - **Suno**: download credits are only spent after you explicitly approve each download. Free-plan limits are respected; the app never works around them.
 - **YouTube**: uploads are private by default and marked as AI-generated content. Videos uploaded from an unverified Google Cloud project stay private until you publish them in YouTube Studio.

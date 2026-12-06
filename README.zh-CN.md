@@ -16,6 +16,17 @@
 - [Trap T – Midnight Neon Drive](https://youtu.be/jcGq7NZagKs)（另有 [Shorts 竖屏版](https://youtu.be/_QfkFWGgPUc)）
 - [Panent ReLive – A Cinematic Journey of Rebirth](https://youtu.be/O_ABTkQAbyE)
 
+## v0.3 新功能
+
+- **VJ 模式**：用 **Blender**（EEVEE）渲染跟着音乐动的视觉，不用视频模型。每一帧都跟着底鼓、贝斯、人声和歌曲段落变化。
+- **3D 模型库**：上传模型（.glb / .fbx / .obj / .stl / .ply），或者**用一句话描述**直接生成（先出 4 张候选图 → 你选一张 → TRELLIS 2 把它变成 3D 模型）。
+- **主角模型**：模型库里的一个模型作为整支 VJ 的主角，从前奏到尾奏有自己的弧线，材质、动作和周围环境随段落变化。
+- **跟着音乐表演**：在正面图上自动标出眼睛和嘴（也可以手动修正）。模型会跟着人声张嘴唱、**眼睛发射激光**、甩头、随节拍摇摆、故障错位；主歌时收着，build 时充能，drop 时白闪，副歌里每个重拍都有动作。
+- **频谱拖尾雕塑**：24 段频谱在 LED 地板上方留下一条扭转的方块拖尾。
+- **自定义 VJ 场景**：一句话描述画面，模型用安全的积木搭出场景，并用测试帧检查。
+- **角色**：角色类型（人物、卡通、动物、奇幻生物、物件），可以单独新建角色，自动生成侧面 / 背面图用于侧脸和背影镜头。动物、生物和物件也能当 MV 成员。
+- **MV 改进**：歌曲跳段或重复时歌词仍然对得上；空镜不再冒出人或主角；3D 素材画风加了万花筒镜像效果。
+
 ## 功能
 
 本地网页应用（MV Agent）担任导演：写歌、设计分镜、检查每一张首帧和每一段视频。
@@ -44,8 +55,14 @@
 - **发布到 YouTube**：自动写标题、简介、标签，生成缩略图和竖屏 Shorts；可以用 API 上传，也可以手动上传。
 - **两种运行模式**：每个关键节点等你确认，或者全自动。
 
+**VJ（Blender）**
+- **11 种内置画面**：粒子、环绕、螺旋、合成波山脉、方块、环形频谱、隧道、网格、激光、曲速、频谱拖尾，以及自定义场景。
+- **VJ 方案编辑器**：模型按段落写方案（画面、配色、强度、速度、镜头），可以修改、拆分 / 合并，或一句话让模型改。
+- **主角模型**：来自模型库，可选材质（原貌、铬、暗金属、亮面、霓虹描边）、动作和表演（张嘴、眼睛、点头、故障）。
+- **方案确认后直接渲染成片尺寸**，停止后可以断点续渲；字幕、鼓点效果、调色和镜像和 MV 一样能用。
+
 **网页**
-- **导航**：音乐创作 · 音乐库 · MV 制作 · MV 库 · 角色库 · 设置，底部有播放器。
+- **导航**：音乐创作 · 音乐库 · MV 制作 · MV 库 · 角色库 · VJ 制作 · VJ 库 · 模型库 · 设置，底部有播放器。
 - **语言**：界面支持中文 / 英文。
 
 ## 流程
@@ -60,6 +77,8 @@
           ▼
   首帧（Qwen）─► 视频片段（LTX-2.3 / H3）─► 按节拍剪辑 + 字幕 ─► YouTube
           │ 质检          │ 质检
+          │
+          └─ VJ：音频曲线 ─► VJ 方案 + 主角模型 ─► Blender 渲染 ─► 剪辑成片
 ```
 
 ## 环境要求
@@ -72,6 +91,7 @@
 | 音乐 | 在 WSL 中安装 [YuE2](https://github.com/multimodal-art-projection/YuE)（`~/AI-Music/YuE`），用 `--low-vram --budget 8` 运行 |
 | 图像 / 视频 | [ComfyUI](https://www.comfy.org/)（Desktop），装好 Qwen 图像、LTX-2.3 模型（MiniMax H3 可选） |
 | 工具 | Python 3.13，`ffmpeg` 在 PATH 中 |
+| VJ | [Blender](https://www.blender.org/) 5.x（自动查找，或设置 `BLENDER_EXE`）；生成 3D 模型需要 ComfyUI 里的 TRELLIS 2 |
 | 大模型 | [Unsloth Studio](https://unsloth.ai/) + 本地模型（已测试 Gemma 4 26B-A4B），**或** Anthropic API Key，也可以两个都配 |
 | 可选 | Suno 账号；用 API 上传 YouTube 需要 Google Cloud OAuth 客户端 |
 
@@ -115,12 +135,18 @@ python scripts/beat_fx.py --pulse 0.5 --punch 0.5
 python scripts/assemble.py --shots shots/shots.json --audio audio/song.wav --captions output/captions.ass --out output/mv.mp4
 python scripts/youtube_api.py login
 python scripts/comfy_server.py start | status | stop
+python scripts/vj_curves.py                          # VJ 用的逐帧音频曲线
+python scripts/vj_render.py [--preview] [--start 0 --end 30]
+python scripts/gen_model3d.py images --prompt "..." --out-dir models/x/cands
+python scripts/gen_model3d.py mesh --image models/x/source.png --out models/x/model.glb
+python scripts/gen_views.py                          # 角色的侧面 / 背面图
 ```
 
 ## 目录结构
 
 ```
-scripts/      流水线脚本（音乐、分析、歌词时间、首帧、视频、剪辑、字幕，Suno 和 YouTube 客户端）
+scripts/      流水线脚本（音乐、分析、歌词时间、首帧、视频、剪辑、字幕，Suno 和 YouTube 客户端，
+              Blender VJ 渲染器，3D 模型生成）
 webagent/     网页应用：FastAPI 服务、大模型「大脑」（本地或 Claude）、任务引擎、分镜、发布、前端页面
 workflows/    ComfyUI 工作流（API 格式）和工作流库
 shots/        示例分镜设计（shot_design.py）、成员定义和参考图
@@ -128,7 +154,7 @@ data/         内置分类表（genres_builtin.json）和 MV 画风预设（mv_s
 CLAUDE.md     详细的工作笔记：硬件、约定、踩过的坑
 ```
 
-生成的媒体文件（`songs/`、`projects/`、`music/`、`audio/`、`clips/`、`output/` 等）和凭证
+生成的媒体文件（`songs/`、`projects/`、`models/`、`cast/`、`music/`、`audio/`、`clips/`、`output/` 等）和凭证
 （`.suno/`、`.spotify/`、`.youtube/`、`.llm/`）都由 `.gitignore` 排除，不会进仓库。
 
 ## 许可证
@@ -137,7 +163,7 @@ CLAUDE.md     详细的工作笔记：硬件、约定、踩过的坑
 
 ## 说明
 
-- **第三方许可**：MIT 许可证只适用于本仓库的代码。各模型权重（YuE2、Qwen、LTX-2.3、MiniMax、Demucs、Whisper、Gemma 等）和第三方服务（Claude、Suno、YouTube）有各自的许可与条款。商用生成内容前请先确认。
+- **第三方许可**：MIT 许可证只适用于本仓库的代码。各模型权重（YuE2、Qwen、LTX-2.3、MiniMax、TRELLIS 2、Demucs、Whisper、Gemma 等）和第三方服务（Claude、Suno、YouTube）有各自的许可与条款。商用生成内容前请先确认。
 - **歌曲版权**：Suno 免费套餐生成的歌不能商用，上传的音频必须是你有权使用的。发布面板会按歌曲来源显示版权提示。
 - **Suno**：只有在你逐首明确批准后才会消耗下载额度。应用遵守免费套餐的限制，不会绕过。
 - **YouTube**：默认以「私享」上传，并标记为 AI 生成内容。未通过审核的 Google Cloud 项目上传的视频会一直锁定为私享，需要在 YouTube Studio 里手动公开。
