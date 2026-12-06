@@ -9,7 +9,7 @@ from pathlib import Path
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 
-from . import brain, cast, design, engine, llm_local, publish, studio, vj, workflows
+from . import brain, cast, design, engine, llm_local, models, publish, studio, vj, workflows
 
 sys.path.insert(0, str(engine.SCRIPTS))
 import spotify_genres  # noqa: E402
@@ -89,12 +89,17 @@ def projects():
 @app.post("/api/projects")
 def create(title: str = Body(...), brief: str = Body(""), mode: str = Body("review"),
            music_source: str | None = Body(None), song_id: str | None = Body(None), cast_ids: list[str] | None = Body(None),
-           vmode: str = Body("stage"), style: str | None = Body(None), aspect: str = Body("16:9"), rng: str = Body("full", alias="range")):
+           vmode: str = Body("stage"), style: str | None = Body(None), aspect: str = Body("16:9"), rng: str = Body("full", alias="range"),
+           hero: str | None = Body(None)):
     if mode not in ("review", "auto"):
         raise HTTPException(400, "mode must be review or auto")
     opts = _check_opts({"vmode": vmode, "style": style or None, "aspect": aspect, "range": rng})
     if vmode in ("visualizer", "vj") and cast_ids:
         raise HTTPException(400, "a visualizer has no people: don't pick cast members")
+    if hero:   # VJ: the lead 3D model, the subject of every part of the video
+        if vmode != "vj" or not models.get(hero):
+            raise HTTPException(400, "unknown lead model")
+        opts["hero"] = hero
     if song_id:
         if not song_obj(song_id).has_audio():
             raise HTTPException(400, "that song has no audio yet")
@@ -181,6 +186,9 @@ def project(pid: str, log_lines: int = 200):
     return {"state": st, "shots": shots, "refs": refs, "log": tail,
             "labels": engine.VJ_LABELS if is_vj else engine.LABELS,
             "vj": {"plan": p.jload("shots/vj_plan.json"), "templates": vj.TEMPLATES, "cameras": list(vj.CAMERAS),
+                   "hero_envs": list(vj.HERO_ENVS), "hero_motions": list(vj.HERO_MOTIONS), "materials": list(vj.MATERIALS),
+                   "hero_acts": list(vj.HERO_ACTS), "trail_shapes": list(vj.TRAIL_SHAPES),
+                   "hero": ENGINE.vj_hero(p) if is_vj else None,
                    "sections": [{k: x.get(k) for k in ("index", "name", "start", "end")}
                                 for x in (p.jload("analysis/beats.json") or {}).get("sections", [])],
                    "bars": [[b["index"], b["start"], b["section_index"]]
@@ -299,7 +307,7 @@ def vj_save(pid: str, plan: dict = Body(..., embed=True)):
         rows = [vj.clean_row(r) for r in rows]
     except (KeyError, TypeError, ValueError) as e:
         raise HTTPException(400, f"bad row: {e}")
-    ENGINE.submit(pid, "vj_save", plan={"idea": str(plan.get("idea") or "")[:500],
+    ENGINE.submit(pid, "vj_save", plan={"idea": str(plan.get("idea") or "")[:500], "hero": vj.clean_hero(plan.get("hero")),
                                         "background": plan.get("background"), "rows": rows})
     return {"ok": True}
 
@@ -716,6 +724,142 @@ def wf_project_set(pid: str, role: str = Body(...), id: str = Body(...)):
         raise HTTPException(400, str(e))
     p.log(f"workflow: {role} -> {workflows.entry(id)['name']}")
     return workflows.project_selection(p.dir)
+
+
+# ---------- 3D model library (VJ custom scenes)
+
+@app.get("/api/vj/models")
+def vj_models():
+    return models.list_models(drafts=True)
+
+
+@app.post("/api/vj/models/generate")
+def vj_model_generate(idea: str = Body(...), name: str = Body("")):
+    """A 3D model from a sentence: 4 candidate pictures first (about 2 minutes), then the user picks one."""
+    if not idea.strip():
+        raise HTTPException(400, "describe the model first")
+    m = models.create_draft(idea, name)
+    ENGINE.submit(f"model:{m['id']}", "images")
+    return m
+
+
+def _model_draft(mid):
+    m = models.get(mid, drafts=True)
+    if not m or not m.get("status"):
+        raise HTTPException(404, "no such model draft")
+    if jobs_for(f"model:{mid}"):
+        raise HTTPException(409, "this model is already being made")
+    return m
+
+
+@app.post("/api/vj/models/{mid}/regen")
+def vj_model_regen(mid: str, prompt: str | None = Body(None), idea: str | None = Body(None)):
+    """New candidate pictures: with the edited picture prompt, or a new prompt written from the (edited) idea."""
+    _model_draft(mid)
+    d = models.Draft(mid)
+    if idea is not None and idea.strip():
+        d.set(idea=idea.strip()[:1000], prompt="")
+    elif prompt is not None and prompt.strip():
+        d.set(prompt=prompt.strip()[:1500])
+    d.set(status="queued", msg="")
+    ENGINE.submit(f"model:{mid}", "images")
+    return {"ok": True}
+
+
+@app.post("/api/vj/models/{mid}/pick")
+def vj_model_pick(mid: str, k: int = Body(..., embed=True)):
+    """Turn candidate k into a 3D model with TRELLIS 2 (8-11 minutes on the GPU)."""
+    _model_draft(mid)
+    if not models.cand_path(mid, k).is_file():
+        raise HTTPException(400, "no such picture")
+    models.Draft(mid).set(status="queued", stage="mesh", msg="", picked=k)
+    ENGINE.submit(f"model:{mid}", "mesh", k=k)
+    return {"ok": True}
+
+
+@app.get("/modelfiles/{mid}/cand/{k}.png")
+def vj_model_cand(mid: str, k: int):
+    if not models.get(mid, drafts=True) or not models.cand_path(mid, k).is_file():
+        raise HTTPException(404)
+    return FileResponse(models.cand_path(mid, k), headers={"Cache-Control": "no-cache"})
+
+
+@app.post("/api/vj/models/upload")
+async def vj_model_upload(request: Request, name: str = "model.glb"):
+    ext = Path(name).suffix.lower()
+    if ext not in models.EXT or ext == ".gltf":
+        raise HTTPException(400, f"unsupported model type {ext or '(none)'}: use .glb, .fbx, .obj, .stl or .ply")
+    tmp = models.MODELS / f"_upload_{time.strftime('%Y%m%d_%H%M%S')}{ext}"
+    models.MODELS.mkdir(exist_ok=True)
+    size = 0
+    with open(tmp, "wb") as fh:
+        async for chunk in request.stream():
+            size += len(chunk)
+            if size > 500 * 1024 * 1024:
+                fh.close()
+                tmp.unlink(missing_ok=True)
+                raise HTTPException(413, "file too large (500 MB max)")
+            fh.write(chunk)
+    m = models.add_file(name, tmp)
+    models.thumbnail_async(m["id"])
+    ENGINE.submit(f"model:{m['id']}", "rig")   # eyes / mouth for the lead's performance in VJ
+    return m
+
+
+@app.post("/api/vj/models/{mid}")
+def vj_model_edit(mid: str, name: str = Body(None), desc: str = Body(None), yaw: int = Body(None)):
+    old = models.get(mid, drafts=True)
+    if not old:
+        raise HTTPException(404, "no such model")
+    m = models.update(mid, name, desc, yaw)
+    if yaw is not None and yaw % 360 != old.get("yaw", 0):
+        models.thumbnail_async(mid)
+        if not old.get("status") and not jobs_for(f"model:{mid}"):
+            ENGINE.submit(f"model:{mid}", "rig")   # the marks were made on the old front view
+    return m
+
+
+@app.post("/api/vj/models/{mid}/rig")
+def vj_model_rig(mid: str, rig: dict | None = Body(None), auto: bool = Body(False)):
+    """Eyes / mouth of a model: auto = the vision model marks them again (GPU queue); rig = marks set on the page
+    ({eyes: [[x, y], ...], mouth: [x, y] | null}, fractions of the front view)."""
+    m = models.get(mid)
+    if not m:
+        raise HTTPException(404, "no such model")
+    if auto:
+        if jobs_for(f"model:{mid}"):
+            raise HTTPException(409, "this model is busy")
+        models.Draft(mid).set(rig_status="queued", rig_msg="")
+        ENGINE.submit(f"model:{mid}", "rig")
+        return {"ok": True}
+    if rig is None:
+        raise HTTPException(400, "send rig or auto")
+    return models.set_rig(mid, {**rig, "auto": False})
+
+
+@app.get("/modelfiles/{mid}/front.jpg")
+def vj_model_front(mid: str):
+    if not models.get(mid) or not models.front_path(mid).is_file():
+        raise HTTPException(404)
+    return FileResponse(models.front_path(mid), headers={"Cache-Control": "no-cache"})
+
+
+@app.post("/api/vj/models/{mid}/delete")
+def vj_model_delete(mid: str):
+    if jobs_for(f"model:{mid}"):
+        raise HTTPException(409, "this model is being made: stop the job first")
+    try:
+        models.delete(mid)
+    except KeyError:
+        raise HTTPException(404, "no such model")
+    return {"ok": True}
+
+
+@app.get("/modelfiles/{mid}/thumb.jpg")
+def vj_model_thumb(mid: str):
+    if not models.get(mid) or not (models.MODELS / mid / "thumb.jpg").is_file():
+        raise HTTPException(404)
+    return FileResponse(models.MODELS / mid / "thumb.jpg", headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/files/{pid}/{path:path}")

@@ -61,10 +61,21 @@ def video_prompt(s):
     elif s["members"]:
         lip = " " + " ".join(f"{WHO[m].capitalize()} keeps the mouth closed, silent, not singing or speaking."
                              for m in s["members"] if NATURE.get(m, "person") != "object").rstrip()
-    style = STYLE
+    style = style_for(s["members"])
     if not s["members"]:   # an empty shot: words like "hair" make the video model add a person
         style = re.sub(r"\s*\b(gentle |flowing |moving )?hair( and| movement)?\b", "", style).replace("  ", " ")
     return f"{text}. Action: {motion}.{lip} {style}"
+
+
+def style_for(members):
+    """The project's style sentence(s) without the ones about members who are not in this shot: a concept whose
+    video_style said "The mammoth swings its halberd ..." put the mammoth into every empty shot (Fight the Bass
+    s001: "only cloud moving" + that sentence, 7 seeds, a mammoth walked in each time)."""
+    absent = [m for m in WHO if m not in members]
+    words = {w.lower() for m in absent for w in (m, NOUN.get(m, "")) if w and w not in ("woman", "man")}
+    keep = [x for x in re.split(r"(?<=[.!?])\s+", STYLE.strip())
+            if x and not any(re.search(rf"\b{re.escape(w)}s?\b", x.lower()) for w in words)]
+    return " ".join(keep) or "Cinematic, realistic motion, film grain."
 
 
 def cut_vocal(vocals, start, seconds, dest):

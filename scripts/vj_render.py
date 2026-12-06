@@ -31,6 +31,15 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+# Blender only prints an exception raised in a frame handler and goes on rendering: the picture then shows the
+# scene un-animated (a camera at the origin, inside the model). Treat that line as a failure.
+HANDLER_ERR = "Error in bpy.app.handlers"
+
+
+def check_handler(text, what):
+    if HANDLER_ERR in text:
+        i = text.index(HANDLER_ERR)
+        raise SystemExit(f"{what}: the frame update failed in Blender:\n{text[i:i + 1500]}")
 ROOT = HERE.parent
 
 
@@ -71,13 +80,20 @@ def main():
     ap.add_argument("--audio", default="audio/song.wav", help="muxed into --preview renders")
     ap.add_argument("--blender")
     ap.add_argument("--stills", help="directory for test stills (see above)")
+    ap.add_argument("--thumb", help="model file: render a thumbnail of it alone to --out (a .jpg)")
+    ap.add_argument("--yaw", type=float, default=0.0, help="--thumb / --rig: turn the model (degrees)")
+    ap.add_argument("--rig", help="model file: render its orthographic front view (for marking eyes / mouth) to --out")
     args = ap.parse_args()
 
     exe = find_blender(args.blender)
     if not exe:
         raise SystemExit("Blender not found: install it or set BLENDER_EXE / .blender/config.json {\"exe\": ...}")
+    if args.rig:
+        return rig(exe, args)
     if not Path(args.curves).exists():
         subprocess.run([sys.executable, str(HERE / "vj_curves.py"), "--out", args.curves], check=True)
+    if args.thumb:
+        return thumb(exe, args)
     if args.stills:
         return stills(exe, args)
     spec_text = Path(args.spec).read_text(encoding="utf-8")
@@ -128,13 +144,23 @@ def main():
             time.sleep(1)
 
     threading.Thread(target=watch, daemon=True).start()
-    tail = []
+    tail, bad = [], []
     for line in proc.stdout:
         line = line.rstrip()
         tail = (tail + [line])[-30:]
+        if HANDLER_ERR in line and not bad:
+            bad.append(line)
+            proc.kill()   # every later frame would be wrong too
+        elif bad and len(bad) < 25:
+            bad.append(line)
         if line.startswith("vj:") or "Error" in line or "Traceback" in line:
             print(line, flush=True)
     rc = proc.wait()
+    if bad:
+        bad_frames = sorted(frames.glob("f_*.jpg"), key=lambda q: q.stat().st_mtime)[-3:]
+        for q in bad_frames:   # rendered after (or while) the update failed
+            q.unlink(missing_ok=True)
+        raise SystemExit("vj: the frame update failed in Blender:\n" + "\n".join(bad))
     if stopped:
         print(f"vj: stopped; {len(list(frames.glob('f_*.jpg')))} frames kept for resuming", flush=True)
         sys.exit(3)
@@ -156,6 +182,30 @@ def main():
     print(f"vj: {f_to - f_from} frames, {W}x{H}, in {time.time() - t0:.0f}s -> {out}", flush=True)
 
 
+def rig(exe, args):
+    """Front view of a model for marking its eyes / mouth (orthographic, 768x768)."""
+    cmd = [exe, "-b", "--factory-startup", "-P", str(HERE / "blender_vj.py"), "--", "--rig", args.rig,
+           "--yaw", str(args.yaw), "--frames", str(Path(args.out).resolve()), "--width", "768",
+           "--samples", "16", "--spec", "-", "--curves", "-"]
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0 or not Path(args.out).exists():
+        print(chr(10).join((r.stdout + r.stderr).splitlines()[-20:]))
+        raise SystemExit("front view failed")
+    print(f"vj: front view -> {args.out}")
+
+
+def thumb(exe, args):
+    cmd = [exe, "-b", "--factory-startup", "-P", str(HERE / "blender_vj.py"), "--", "--thumb", args.thumb,
+           "--yaw", str(args.yaw), "--frames", str(Path(args.out).resolve()), "--width", "512", "--height", "512",
+           "--samples", "16", "--spec", "-", "--curves", "-"]
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode != 0 or not Path(args.out).exists():
+        print(chr(10).join((r.stdout + r.stderr).splitlines()[-20:]))
+        raise SystemExit("thumbnail failed")
+    check_handler(r.stdout + r.stderr, "thumbnail")
+    print(f"vj: thumbnail -> {args.out}")
+
+
 def stills(exe, args):
     W, H = preview_size(args.width, args.height)
     out = Path(args.stills)
@@ -172,6 +222,7 @@ def stills(exe, args):
     if r.returncode != 0:
         print(chr(10).join(lines[-30:]), flush=True)
         raise SystemExit(f"Blender exited with {r.returncode}")
+    check_handler(r.stdout + r.stderr, "stills")
     print(f"vj: stills in {time.time() - t0:.0f}s -> {out.as_posix()}", flush=True)
 
 

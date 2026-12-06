@@ -13,6 +13,15 @@ Curves (one value per video frame, 0..1):
   level  whole mix loudness
   phase  position inside the current bar (0 at the downbeat .. 1)
   sec    index of the section in beats.json
+  voice  syllables: the vocal stem with a fast release and a noise gate, so it falls back to 0 between words
+         (drives the lead's jaw; the smooth `vocal` stays up through a whole phrase)
+  snare  1 on each snare / clap (drum stem 1.5-5 kHz onsets away from the kicks), decaying in ~0.25 s
+  loud   1 inside the loud sections (chorus / drop), 0 elsewhere: effects that should stop between drops gate on it
+  build  0 -> 1 over the 2 bars before a loud section starts (the lead powers up)
+  drop   1 at the first frame of a loud section that follows a quieter one, decaying in ~0.5 s (a white flash)
+  bands  per frame a list of NBANDS values 0..1: the mix's spectrum in log-spaced bands from 40 Hz to 12 kHz
+         (low first), each band normalised on its own so the highs move as much as the bass; the "trail"
+         template turns their history into a sculpture
 Stems come from analyze_audio.py --stems; without them every curve is taken from the mix.
 """
 import argparse
@@ -23,6 +32,27 @@ import numpy as np
 
 HOP = 512
 SR = 22050
+NBANDS = 24
+
+
+def bands(path, n, fps, nb=NBANDS, lo=40.0, hi=12000.0):
+    """frames x nb: log-spaced band energies of the mix, each band compressed and normalised on its own."""
+    import librosa
+    y, _ = librosa.load(str(path), sr=SR, mono=True)
+    S = np.abs(librosa.stft(y, n_fft=2048, hop_length=HOP))
+    f = librosa.fft_frequencies(sr=SR, n_fft=2048)
+    edges = np.geomspace(lo, hi, nb + 1)
+    out = np.zeros((n, nb))
+    for b in range(nb):
+        m = (f >= edges[b]) & (f < edges[b + 1])
+        if not m.any():   # a low band narrower than one FFT bin: the nearest bin
+            m = np.zeros_like(f, dtype=bool)
+            m[np.argmin(np.abs(f - (edges[b] + edges[b + 1]) / 2))] = True
+        e = np.sqrt(S[m].mean(axis=0))   # compress: quiet bands still show some movement
+        x = resample(e, n, fps)
+        lo_p, hi_p = np.percentile(x, 10), np.percentile(x, 97)
+        out[:, b] = envelope(np.clip((x - lo_p) / max(hi_p - lo_p, 1e-6), 0, 1), 0.7, 0.18)
+    return out
 
 
 def rms(path, n, fps):
@@ -79,6 +109,37 @@ def impulses(times, n, fps, decay):
     return out
 
 
+def snare_times(drums, kicks, min_gap=0.12):
+    import librosa
+    y, sr = librosa.load(str(drums), sr=SR, mono=True)
+    S = np.abs(librosa.stft(y, n_fft=2048, hop_length=HOP))
+    f = librosa.fft_frequencies(sr=sr, n_fft=2048)
+    mid = librosa.amplitude_to_db(S[(f >= 1500) & (f < 5000)], ref=np.max)
+    env = librosa.onset.onset_strength(S=mid, sr=sr, hop_length=HOP)
+    fr = librosa.onset.onset_detect(onset_envelope=env, sr=sr, hop_length=HOP)
+    if not len(fr):
+        return []
+    keep = fr[env[fr] >= np.percentile(env[fr], 60)]
+    k = np.array(kicks or [-9.0])
+    out = []
+    for t in librosa.frames_to_time(keep, sr=sr, hop_length=HOP):
+        if np.min(np.abs(k - t)) > 0.06 and (not out or t - out[-1] >= min_gap):
+            out.append(float(t))
+    return out
+
+
+def voice_curve(vocals, n, fps):
+    """Syllable-level vocal: fast attack and release, gated at the quiet end of the singing."""
+    import librosa
+    y, _ = librosa.load(str(vocals), sr=SR, mono=True)
+    r = resample(librosa.feature.rms(y=y, frame_length=1024, hop_length=HOP // 2)[0], n, fps)
+    sung = r[r > np.percentile(r, 40)]
+    if not len(sung):
+        return r * 0
+    lo, hi = np.percentile(sung, 30), np.percentile(sung, 95)
+    return envelope(np.clip((r - lo) / max(hi - lo, 1e-6), 0, 1), 0.85, 0.45)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--beats", default="analysis/beats.json")
@@ -108,6 +169,8 @@ def main():
     vocal = envelope(rms(stem("vocals"), n, fps), 0.4, 0.08) if stem("vocals") else level * 0
     high = envelope(band(stem("drums") or mix, n, fps, 5000, 11000), 0.8, 0.25)
 
+    voice = voice_curve(stem("vocals"), n, fps) if stem("vocals") else vocal * 0
+    snares = snare_times(stem("drums"), kicks) if stem("drums") else []
     t = np.arange(n) / fps
     downs = np.array(beats["downbeats"] or [0.0])
     i = np.clip(np.searchsorted(downs, t, side="right") - 1, 0, len(downs) - 1)
@@ -119,15 +182,43 @@ def main():
         sec[(t >= s["start"]) & (t < s["end"])] = k
     sec[t >= beats["sections"][-1]["end"]] = len(beats["sections"]) - 1
 
+    # loud sections: clearly above the song's typical energy (relative: a quiet song still has its choruses)
+    en = np.array([s_.get("mean_energy", 0.5) for s_ in beats["sections"]])
+    thr = max(np.median(en) + 0.25 * (en.max() - np.median(en)), np.percentile(en, 40)) if len(en) > 1 else 2.0
+    med = float(np.median(en)) if len(en) else 0.5
+    def loud_sec(s_, e):   # choruses / drops by name, other sections only when clearly loud; never intro / outro
+        nm = str(s_.get("name", "")).lower()
+        if any(w in nm for w in ("intro", "outro", "break", "bridge")):
+            return bool(e >= en.max() - 0.02 and e > med + 0.1)
+        if any(w in nm for w in ("chorus", "drop", "hook")):
+            return bool(e >= med - 0.08)
+        return bool(e >= thr)
+    is_loud = [loud_sec(s_, e) for s_, e in zip(beats["sections"], en)]
+    loud, build, drop = np.zeros(n), np.zeros(n), np.zeros(n)
+    for k, s_ in enumerate(beats["sections"]):
+        a, b = int(round(s_["start"] * fps)), int(round(s_["end"] * fps))
+        if not is_loud[k]:
+            continue
+        loud[a:b] = 1
+        if k > 0 and not is_loud[k - 1]:
+            m = max(1, int(round(2 * bar_len * fps)))   # power up over the 2 bars before it
+            lo_ = max(0, a - m)
+            build[lo_:a] = np.linspace(0, 1, a - lo_, endpoint=False) ** 2 if a > lo_ else 0
+            d = max(1, int(round(0.5 * fps)))
+            drop[a:a + d] = np.maximum(drop[a:a + d], 1 - np.arange(min(d, n - a)) / d)
     r3 = lambda x: [round(float(v), 3) for v in x]
     out = {"fps": fps, "frames": n, "duration": dur, "kick_source": src,
            "kick": r3(impulses(kicks, n, fps, 0.3)), "beat": r3(impulses(beats["beats"], n, fps, 0.2)),
            "bass": r3(bass), "vocal": r3(vocal), "high": r3(high), "level": r3(level), "phase": r3(phase),
-           "sec": [int(x) for x in sec],
+           "sec": [int(x) for x in sec], "voice": r3(voice), "snare": r3(impulses(snares, n, fps, 0.25)),
+           "loud": r3(loud), "build": r3(build), "drop": r3(drop),
+           "bands": [[round(float(v), 2) for v in row] for row in bands(mix, n, fps)],
            "sections": [{"name": s["name"], "start": s["start"], "end": s["end"],
-                         "energy": s.get("mean_energy", 0.5)} for s in beats["sections"]]}
+                         "energy": s.get("mean_energy", 0.5), "loud": is_loud[k]}
+                        for k, s in enumerate(beats["sections"])]}
     Path(args.out).write_text(json.dumps(out), encoding="utf-8")
-    print(f"vj curves: {n} frames @ {fps} fps, {len(kicks)} kicks ({src}), {len(out['sections'])} sections -> {args.out}")
+    print(f"vj curves: {n} frames @ {fps} fps, {len(kicks)} kicks ({src}), {len(snares)} snares, "
+          f"{len(out['sections'])} sections ({sum(is_loud)} loud) -> {args.out}")
 
 
 if __name__ == "__main__":

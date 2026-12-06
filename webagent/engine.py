@@ -21,7 +21,7 @@ from pathlib import Path
 
 import psutil
 
-from . import brain, cast, design, llm_local, studio, vj
+from . import brain, cast, design, llm_local, models, studio, vj
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -34,7 +34,7 @@ CHECKPOINTS = {"concept", "music", "refs", "design", "frames", "videos"}
 LABELS = {"concept": "Concept & lyrics", "music": "Song", "analysis": "Beat / section analysis",
           "refs": "Member reference portraits", "design": "Shot design", "frames": "First frames + QC",
           "videos": "Video clips + QC", "assemble": "Final cut"}
-VJ_LABELS = {**LABELS, "refs": "Members (none in VJ mode)", "design": "VJ plan", "frames": "Low-res preview",
+VJ_LABELS = {**LABELS, "refs": "Members (none in VJ mode)", "design": "VJ plan", "frames": "Preview (skipped)",
              "videos": "Blender render"}
 MAX_QC_RETRIES = 2
 QC_GIVE_UP = 3            # consecutive QC errors after which the round stops (the model is unavailable)
@@ -42,6 +42,7 @@ QC_GIVE_UP = 3            # consecutive QC errors after which the round stops (t
 # MiniMax H3 needs ~20GB: a library entry may set "min_free_ram_gb"). Below this the job pauses (needs user)
 # instead of running into Claude Code / Windows killing processes when memory runs out.
 RAM_FRAMES_GB = 10
+SIDE_JOBS = ("song:", "cast:", "model:")   # queue targets that are not MV projects
 RAM_VIDEOS_GB = 16
 RAM_LOW_GB = 2.5     # logged once per run when free RAM falls below this while a script runs
 # Creation options (project st["opts"]): video mode, style preset, aspect ratio, part of the song.
@@ -181,6 +182,7 @@ def list_projects():
         try:
             st = json.loads(d.read_text(encoding="utf-8"))
             out.append({"id": st["id"], "title": st["title"], "mode": st["mode"],
+                        "vmode": (st.get("opts") or {}).get("vmode", "stage"),
                         "stages": {k: v["status"] for k, v in st["stages"].items()}})
         except Exception:
             pass
@@ -232,7 +234,7 @@ class Engine:
 
     def _stop_file(self, on):
         cur = self.current
-        if not cur or cur[0].startswith(("song:", "cast:")):
+        if not cur or cur[0].startswith(SIDE_JOBS):
             return
         f = PROJECTS / cur[0] / STOP_FILE
         if on:
@@ -264,6 +266,9 @@ class Engine:
                 continue
             if pid.startswith("cast:"):
                 self._cast_job(pid[5:], task, kw)
+                continue
+            if pid.startswith("model:"):
+                self._model_job(pid[6:], task, kw)
                 continue
             p = Project(pid)
             llm_local.LOG = p.log   # local-LLM load/unload messages go to this job's log
@@ -335,6 +340,73 @@ class Engine:
         d.set(status="pick", gens=c["gens"] + 1)
         d.log("portraits ready: pick one")
 
+    # -------- 3D models from a description (models/gen_*/, see webagent/models.py)
+    def _model_job(self, mid, task, kw):
+        try:
+            d = models.Draft(mid)
+            if not d.load():
+                return   # deleted while queued
+        except ValueError:
+            return
+        llm_local.LOG = d.log
+        # finding the eyes / mouth of a finished model must not turn it back into a draft
+        fail = (lambda m: d.set(rig_status="error", rig_msg=m)) if task == "rig" else \
+            (lambda m: d.set(status="error", msg=m))
+        try:
+            getattr(self, "model_" + task)(d, **kw)
+        except Cancelled:
+            d.log(f"{task}: cancelled")
+            fail("cancelled")
+        except Exception as e:
+            d.log(f"{task}: ERROR {e}\n{traceback.format_exc()}")
+            fail(str(e)[:500])
+        finally:
+            self.current = None
+            self.proc = None
+
+    def model_images(self, d, new_prompt=False):
+        """The model writes the picture prompt from the idea (unless the user edited it), then 4 candidates."""
+        m = d.set(status="running", msg="", stage="images")
+        if new_prompt or not m.get("prompt"):
+            try:
+                r = brain.model3d_prompt(m["idea"], m.get("name", ""))
+                m = d.set(prompt=r["prompt"], desc=m.get("desc") or r["desc"], name=m.get("name") or r["name"])
+                d.log(f"prompt: {m['prompt']}")
+            except Exception as e:   # no model available: the user's own words are the prompt
+                d.log(f"prompt: LLM unavailable ({str(e)[:150]}); using your description")
+                m = d.set(prompt=m["idea"], name=m.get("name") or m["idea"][:20])
+        self.need_ram(d, RAM_FRAMES_GB, "3D model pictures")
+        self._comfy_side_job(d, [SCRIPTS / "gen_model3d.py", "images", "--prompt", m["prompt"], "--out-dir", "cands",
+                                 "--n", models.N_CANDS, "--seed-base", 10 + 7 * m.get("gens", 0)])
+        d.set(status="pick", stage="", gens=m.get("gens", 0) + 1)
+        d.log("pictures ready: pick one")
+
+    def model_mesh(self, d, k):
+        """The picked picture -> textured GLB with TRELLIS 2 (8-11 minutes), then the thumbnail."""
+        m = d.set(status="running", msg="", stage="mesh")
+        shutil.copy(models.cand_path(d.id, k), d.dir / "source.png")
+        self.need_ram(d, RAM_FRAMES_GB, "image to 3D")
+        self._comfy_side_job(d, [SCRIPTS / "gen_model3d.py", "mesh", "--image", "source.png", "--out", "model.glb"])
+        name = m.get("name") or "model"
+        m = d.set(stage="", file="model.glb", name=name, desc=m.get("desc") or m.get("prompt", "")[:300])
+        m.pop("status", None)   # usable from now on (scenes, vocab)
+        models._write(m)
+        d.log("model ready: rendering the thumbnail")
+        models.thumbnail(d.id, log=d.log)
+        self.model_rig(d)
+
+    def model_rig(self, d):
+        """Front view + the vision model marks the eyes and mouth (for the lead's jaw / eye lasers in VJ)."""
+        m = d.set(rig_status="running", rig_msg="")
+        models.render_front(d.id, log=d.log)
+        r = brain.model_rig(models.front_path(d.id), m.get("desc") or m.get("name", ""))
+        rig = {"eyes": [[r["left_eye"]["x"], r["left_eye"]["y"]], [r["right_eye"]["x"], r["right_eye"]["y"]]]
+               if r.get("has_eyes") else [],
+               "mouth": [r["mouth"]["x"], r["mouth"]["y"]] if r.get("has_mouth") else None, "auto": True}
+        models.set_rig(d.id, rig)
+        d.set(rig_status=None, rig_msg="")
+        d.log(f"eyes / mouth: {models.get(d.id, drafts=True).get('rig')}")
+
     def _comfy_side_job(self, d, args):
         """A ComfyUI job outside an MV: start ComfyUI if needed and stop it again afterwards (unless an MV job
         is queued and will want it)."""
@@ -344,7 +416,7 @@ class Engine:
         try:
             self.sh(d, args)
         finally:
-            if not was_running and not any(not j[0].startswith(("song:", "cast:")) for j in self.queued()):
+            if not was_running and not any(not j[0].startswith(SIDE_JOBS) for j in self.queued()):
                 self.comfy(d, "stop")   # give the GPU/RAM back unless an MV job is waiting for ComfyUI
 
     def cast_views(self, d):
@@ -394,7 +466,7 @@ class Engine:
 
     def _complete(self, p, stage):
         st = p.load()
-        if st["mode"] == "review" and stage in CHECKPOINTS and not (stage == "refs" and self.is_vj(p)):
+        if st["mode"] == "review" and stage in CHECKPOINTS and not (stage in ("refs", "frames") and self.is_vj(p)):
             p.set_stage(stage, "waiting", "waiting for your review")
             p.log(f"{stage}: ready for review")
         else:
@@ -829,15 +901,33 @@ class Engine:
         self.sh(p, [SCRIPTS / "vj_curves.py"])
         rng = self.bar_range(p, beats)
         ctx = self.vj_context(p)
+        hero = self.vj_hero(p)
         try:
-            p.log(f"asking {brain.who('design')} for the VJ plan...")
-            plan = brain.vj_design(vj.bars_text(beats, rng), ctx, vj.TEMPLATES, vj.CAMERAS, feedback)
+            if hero:   # the lead model is the subject of every row
+                m = models.get(hero)
+                p.log(f"asking {brain.who('design')} for the VJ plan around the lead model '{m['name']}'...")
+                rig = m.get("rig") or {}
+                can = [a for a in vj.HERO_ACTS if (a != "mouth" or rig.get("mouth")) and (a != "eyes" or rig.get("eyes"))]
+                plan = brain.vj_hero_design(vj.bars_text(beats, rng), ctx, m.get("desc") or m["name"], vj.HERO_ENVS,
+                                            vj.HERO_MOTIONS, vj.CAMERAS, feedback, vj.HERO_ACTS, can)
+                plan["rows"] = [dict(r, template=vj.HERO) for r in plan.get("rows") or []]
+            else:
+                p.log(f"asking {brain.who('design')} for the VJ plan...")
+                plan = brain.vj_design(vj.bars_text(beats, rng), ctx, vj.TEMPLATES, vj.CAMERAS, feedback)
         except Exception as e:
             if feedback:
                 raise
             p.log(f"design: VJ plan from the model failed ({e}); using the default plan from section energy")
-            plan = vj.default_plan(beats, rng)
+            plan = vj.default_plan(beats, rng, hero)
+        if hero:
+            plan["hero"] = hero
         self.vj_write(p, plan, beats)
+
+    def vj_hero(self, p):
+        """The lead model: the one in the saved plan (changed on the plan page), else the one picked at creation."""
+        plan = p.jload("shots/vj_plan.json") or {}
+        h = plan["hero"] if "hero" in plan else self.opts(p).get("hero")
+        return vj.clean_hero(h)
 
     def vj_context(self, p):
         st, song = p.load(), self.library_song(p)
@@ -853,8 +943,10 @@ class Engine:
         (p.dir / "shots").mkdir(exist_ok=True)
         (p.dir / "shots/vj_plan.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False), encoding="utf-8")
         (p.dir / "shots/vj.json").write_text(json.dumps(vj.spec(plan, beats), indent=1), encoding="utf-8")
-        p.log(f"vj plan: {len(plan['rows'])} parts - " + ", ".join(
-            f"{r['first_bar']}-{r['last_bar']} {r['template']}" for r in plan["rows"]))
+        p.log(f"vj plan: {len(plan['rows'])} parts" + (f" around the lead model {plan['hero']}" if plan.get("hero")
+                                                       else "") + " - " + ", ".join(
+            f"{r['first_bar']}-{r['last_bar']} {r.get('env') if r['template'] == vj.HERO else r['template']}"
+            for r in plan["rows"]))
         for r in plan["rows"]:
             if r["template"] == vj.CUSTOM:
                 p.log(f"  custom {r['first_bar']}-{r['last_bar']}: {r.get('custom_idea', '')[:100]}")
@@ -1286,8 +1378,9 @@ class Engine:
 
     # -------- frames
     def stage_frames(self, p):
-        if self.is_vj(p):
-            return self.vj_render(p, preview=True)
+        if self.is_vj(p):   # no low-res preview (2026-12): the plan is reviewed, then the full render runs directly
+            p.log("frames: VJ goes straight from the plan to the full render (no low-res preview)")
+            return
         self.need_ram(p, RAM_FRAMES_GB, "first frames")
         self.ensure_comfy(p)
         idx = p.jload("shots/frames/index.json", {})

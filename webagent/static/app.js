@@ -27,9 +27,11 @@ async function refreshStatus() {
   } catch (e) { /* server restarting */ }
 }
 
+let projList = [];
+const projHash = (id) => (projList.find((p) => p.id === id)?.vmode === "vj" ? "#vj/" : "#mv/") + encodeURIComponent(id);
 async function refreshList() {
-  const list = await api("/api/projects");
-  const cards = list.map((p) => {
+  const list = projList = await api("/api/projects");
+  const card = (p) => {
     const st = Object.values(p.stages);
     const done = st.filter((x) => x === "done").length;
     const flag = st.includes("error") ? "出错" : st.includes("waiting") ? "等待确认" : st.includes("running") ? "进行中" : "";
@@ -40,10 +42,14 @@ async function refreshList() {
       <div class="st">${esc(p.title)}</div>
       <div class="bar"><i style="width:${Math.round(100 * done / st.length)}%"></i></div>
       <div class="sub">${t("{0}/{1} 步", done, st.length)} · ${p.mode === "auto" ? t("全自动") : t("确认模式")}</div></div>`;
-  });
-  $("#plist").innerHTML = cards.join("") || `<p class="muted">${t("还没有 MV 项目：去「MV 制作」新建一个。")}</p>`;
-  $("#hprojs").innerHTML = cards.slice(0, 4).join("") || `<p class="muted">${t("还没有 MV 项目。")}</p>`;
-  document.querySelectorAll("#plist .pcard, #hprojs .pcard").forEach((c) => c.onclick = (e) => {
+  };
+  // VJ projects (Blender) live in the VJ section, everything else in the MV section
+  const mvs = list.filter((p) => p.vmode !== "vj").map(card), vjs = list.filter((p) => p.vmode === "vj").map(card);
+  $("#plist").innerHTML = mvs.join("") || `<p class="muted">${t("还没有 MV 项目：去「MV 制作」新建一个。")}</p>`;
+  $("#hprojs").innerHTML = mvs.slice(0, 4).join("") || `<p class="muted">${t("还没有 MV 项目。")}</p>`;
+  $("#vlist").innerHTML = vjs.join("") || `<p class="muted">${t("还没有 VJ 项目：去「VJ 制作」新建一个。")}</p>`;
+  $("#hvjs").innerHTML = vjs.slice(0, 4).join("") || `<p class="muted">${t("还没有 VJ 项目。")}</p>`;
+  document.querySelectorAll("#plist .pcard, #hprojs .pcard, #vlist .pcard, #hvjs .pcard").forEach((c) => c.onclick = (e) => {
     const del = e.target.closest("[data-del]");
     if (del) { e.stopPropagation(); deleteItem("mv", del.dataset.del, del.dataset.title); return; }
     select(c.dataset.id);
@@ -239,7 +245,7 @@ function renderCastPick() {
 }
 
 function select(id) {   // the router (nav.js) shows the project page
-  const h = "#mv/" + encodeURIComponent(id);
+  const h = projHash(id);
   if (location.hash === h) { lastPanelKey = ""; refresh().catch(() => {}); } else location.hash = h;
 }
 
@@ -722,8 +728,7 @@ const VMODE_OPTS = [
   { id: "story", name: "故事", desc: "2–4 个场景，跟着歌曲讲一个简单的故事" },
   { id: "visualizer", name: "视觉化", desc: "没有人物，抽象画面跟随音乐" },
   { id: "lyric", name: "歌词视频", desc: "舞台画面 + 卡拉 OK 歌词字幕" },
-  { id: "vj", name: "VJ 视觉（Blender）", desc: "抽象几何与粒子跟着鼓点、低音律动；Blender 渲染，不用 AI 生成视频，快" },
-];
+];   // VJ (Blender) has its own maker page: #vj
 const ASPECT_OPTS = [["16:9", "横屏 16:9"], ["9:16", "竖屏 9:16"], ["1:1", "方形 1:1"]];
 const RANGE_OPTS = [["full", "整首歌"], ["chorus", "只做第一段副歌"], ["first45", "前 45 秒"]];
 let newOpts = { vmode: "stage", style: null, aspect: "16:9" };
@@ -741,11 +746,11 @@ async function renderNewOpts() {
   document.querySelectorAll("[data-nv]").forEach((b) => b.onclick = () => { newOpts.vmode = b.dataset.nv; renderNewOpts(); });
   document.querySelectorAll("[data-ns]").forEach((b) => b.onclick = () => { newOpts.style = b.dataset.ns || null; renderNewOpts(); });
   document.querySelectorAll("input[name=naspect]").forEach((r) => r.onchange = () => { newOpts.aspect = r.value; });
-  $("#ncast").closest("div").parentElement.style.opacity = ["visualizer", "vj"].includes(newOpts.vmode) ? ".4" : "";
-  // Blender VJ builds its own picture from the plan: an image style preset does not apply there
-  const vjm = newOpts.vmode === "vj";
-  $("#nstyle").style.display = vjm ? "none" : "";
-  $("#nstyle").previousElementSibling.style.display = vjm ? "none" : "";
+  $("#ncast").closest("div").parentElement.style.opacity = newOpts.vmode === "visualizer" ? ".4" : "";
+  // the VJ maker: aspect + range only (Blender builds its own picture, no style preset, no members)
+  $("#vaspect").innerHTML = ASPECT_OPTS.map(([k, l]) => `<label class="row"><input type="radio" name="vaspect" value="${k}" ${k === (document.querySelector("input[name=vaspect]:checked")?.value || "16:9") ? "checked" : ""}> ${t(l)}</label>`).join("");
+  const vr = $("#vrange").value || "full";
+  $("#vrange").innerHTML = RANGE_OPTS.map(([k, l]) => `<option value="${k}" ${k === vr ? "selected" : ""}>${t(l)}</option>`).join("");
 }
 renderNewOpts();
 
@@ -756,12 +761,23 @@ $("#create").onclick = async () => {
   const title = $("#ntitle").value.trim(), brief = $("#nbrief").value.trim(), song_id = $("#nsong").value;
   if (!title || (!brief && !song_id)) return alert(t(song_id ? "请填写名称" : "请填写名称和描述"));
   const mode = document.querySelector("input[name=nmode]:checked").value;
-  const cast_ids = ["visualizer", "vj"].includes(newOpts.vmode) ? [] : [...castPicked];
-  const o = { vmode: newOpts.vmode, style: newOpts.vmode === "vj" ? null : newOpts.style, aspect: newOpts.aspect, range: $("#nrange").value };
+  const cast_ids = newOpts.vmode === "visualizer" ? [] : [...castPicked];
+  const o = { vmode: newOpts.vmode, style: newOpts.style, aspect: newOpts.aspect, range: $("#nrange").value };
   let r;
   try { r = await api("/api/projects", song_id ? { title, brief, mode, song_id, cast_ids, ...o } : { title, brief, mode, music_source: "yue2", cast_ids, ...o }); }
   catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
   $("#ntitle").value = ""; $("#nbrief").value = ""; castPicked.clear(); renderCastPick();
+  await refreshList(); select(r.id);
+};
+$("#vcreate").onclick = async () => {
+  const title = $("#vtitle").value.trim(), brief = $("#vbrief").value.trim(), song_id = $("#vsong").value;
+  if (!title || (!brief && !song_id)) return alert(t(song_id ? "请填写名称" : "请填写名称和描述"));
+  const o = { title, brief, mode: document.querySelector("input[name=vmode]:checked").value, cast_ids: [], vmode: "vj", style: null, hero: vjHeroPick || null,
+    aspect: document.querySelector("input[name=vaspect]:checked")?.value || "16:9", range: $("#vrange").value };
+  let r;
+  try { r = await api("/api/projects", song_id ? { ...o, song_id } : { ...o, music_source: "yue2" }); }
+  catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
+  $("#vtitle").value = ""; $("#vbrief").value = "";
   await refreshList(); select(r.id);
 };
 $("#setkey").onclick = async () => { await api("/api/key", { key: $("#key").value }); $("#key").value = ""; refreshStatus(); };

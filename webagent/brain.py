@@ -128,7 +128,9 @@ Hard-won rules (from previous productions):
   outfit, glowing details). video_desc: a short identifying phrase, e.g. "the woman with the silver-white bob and
   black techwear jacket".
 - frame_style: style suffix for still frames (camera, lens, grain, "photorealistic, no text, no watermark").
-  video_style: one short sentence for the video model.
+  video_style: one short sentence for the video model about the LOOK only (camera feel, motion quality, grain,
+  colour): it is appended to every shot's motion prompt, including empty shots, so never name a member, a
+  creature or an action in it (a "the mammoth swings its halberd" here put the mammoth into every empty shot).
 - stage_plate: an EMPTY stage seen from the audience pit at the front edge of a raised stage, so performers are
   later placed ON the stage floor with the back wall close behind them. Include "empty stage with no people,
   no letters, no signage". Avoid screens that could show faces or text: describe their content as abstract light.
@@ -614,12 +616,16 @@ Rules:
   custom_idea: one concrete visual sentence - what is in the picture, how it moves, what reacts to the music. Use
   custom where the user's idea asks for it (their main subject should get a custom row in the key sections), at
   most 4 different custom ideas per song; repeated sections reuse the exact same custom_idea text. Other rows:
-  custom_idea ""."""
+  custom_idea "".
+- shape: only used by the trail template (triangle / square / circle tunnel, or a twisting ribbon); for other
+  templates write "circle". Repeated choruses that use trail keep the same shape; push looks down a tunnel's
+  inside (not for ribbon)."""
 
 VJ_SCHEMA = _obj({"idea": S, "background": S, "rows": {"type": "array", "items": _obj({
     "first_bar": {"type": "integer"}, "last_bar": {"type": "integer"},
     "template": {"type": "string", "enum": ["particles", "orbit", "helix", "terrain", "cubes", "spectrum", "tunnel",
-                                           "grid", "lasers", "warp", "custom"]},
+                                           "grid", "lasers", "warp", "trail", "custom"]},
+    "shape": {"type": "string", "enum": ["triangle", "ribbon", "circle", "square"]},
     "custom_idea": S,
     "palette": {"type": "array", "items": S}, "intensity": {"type": "number"}, "speed": {"type": "number"},
     "camera": {"type": "string", "enum": ["orbit", "push", "drift"]}})}})
@@ -639,6 +645,69 @@ def vj_design(sections_text, context, templates, cameras, feedback=None):
                  task="design")
 
 
+VJ_HERO_SYSTEM = """You are a VJ designing audio-reactive visuals for a whole song around ONE lead 3D model: {hero}.
+The lead is the protagonist of the video, like the singer of a music video: it is in the centre of every frame for
+the whole song, really lit (palette-coloured rim lights, reflections). Blender renders it; everything already reacts
+to the kick, bass, hi-hats, vocals and loudness. Over the bar grid you choose what surrounds the lead, how it looks
+and moves, its colours and how hard it hits - so the video tells a story with the lead.
+
+Surroundings (env):
+{envs}
+Lead finish (material): original (its own textures), chrome, dark_metal, glossy (palette colour), neon_rim (dark
+metal with glowing palette edges), glow (flat neon light)
+Lead motion (hero_motion):
+{motions}
+What the lead itself does (acts, any combination; only these are possible for this model: {can}):
+{acts}
+Cameras: {cameras}
+
+Rules:
+- rows cover every bar of the grid exactly once, in order (first_bar..last_bar inclusive, no gaps, no overlaps).
+  Every row has template "hero".
+- Change env at section boundaries; a long section (16+ bars) may be split once at a 4- or 8-bar boundary. Rows
+  are at least 4 bars long, except a short section. No two neighbouring rows with the same env.
+- An arc for the lead across the song: it appears quietly in the intro (calm env, dark_metal or original, float,
+  low intensity), shows itself in the verses (original / glossy, spin), is transformed in the choruses and drops
+  (chrome or neon_rim; warp / lasers / spectrum; intensity 0.8-1.0, speed 1.2-1.6), the final chorus is the
+  climax (crown: its glowing copies circle it), and it fades out in the outro. Repeated choruses keep the same env
+  and finish, but the last one is the most intense. tumble only for a short wild moment (it shows the back).
+- The lead performs like a singer: mouth in the parts with vocals (it sings them), nod where the beat drives,
+  eyes for the big moments (choruses, drops - not everywhere, so they stay special), glitch for builds and drops.
+  Quiet intros / outros: few or no acts.
+- palette: 2-4 saturated neon hex colours (#rrggbb) per row; ONE colour story for the song (2-3 related palettes
+  that come back); avoid white and pastel. background: a very dark hex.
+- Follow the user's visual idea if there is one. idea: one sentence describing the story of the lead."""
+
+VJ_HERO_SCHEMA = _obj({"idea": S, "background": S, "rows": {"type": "array", "items": _obj({
+    "first_bar": {"type": "integer"}, "last_bar": {"type": "integer"},
+    "template": {"type": "string", "enum": ["hero"]},
+    "env": {"type": "string", "enum": ["nebula", "halo", "rings", "sun", "cubes", "spectrum", "warp", "lasers",
+                                       "crown", "trail"]},
+    "material": {"type": "string", "enum": ["original", "chrome", "dark_metal", "glossy", "neon_rim", "glow"]},
+    "hero_motion": {"type": "string", "enum": ["spin", "float", "breathe", "still", "tumble"]},
+    "acts": {"type": "array", "items": {"type": "string", "enum": ["mouth", "eyes", "nod", "glitch"]}},
+    "palette": {"type": "array", "items": S}, "intensity": {"type": "number"}, "speed": {"type": "number"},
+    "camera": {"type": "string", "enum": ["orbit", "push", "drift"]}})}})
+
+
+def vj_hero_design(sections_text, context, hero, envs, motions, cameras, feedback=None, acts=None, can=None):
+    """A plan around the lead model (hero: its name and description; can: the acts this model supports).
+    Returns {idea, background, rows}."""
+    system = VJ_HERO_SYSTEM.format(hero=hero, envs="\n".join(f"- {k}: {v}" for k, v in envs.items()),
+                                   motions="\n".join(f"- {k}: {v}" for k, v in motions.items()),
+                                   acts="\n".join(f"- {k}: {v}" for k, v in (acts or {}).items()),
+                                   can=", ".join(can or []) or "none",
+                                   cameras=", ".join(f"{k} ({v})" for k, v in cameras.items()))
+    text = (f"Song: {context.get('title') or '(untitled)'}\nStyle: {context.get('style') or '(unknown)'}\n"
+            f"Visual idea from the user: {context.get('brief') or '(none: follow the music)'}\n"
+            + ("The song is instrumental.\n" if context.get("instrumental") else "")
+            + f"\nSections over the bar grid:\n{sections_text}")
+    if feedback:
+        text += f"\n\nThe user asks for these changes to the previous plan:\n{feedback}"
+    return _call(system, [{"type": "text", "text": text}], VJ_HERO_SCHEMA, effort="medium", max_tokens=16000,
+                 task="design")
+
+
 VJ_SCENE_SYSTEM = """You are a VJ building one audio-reactive scene for a music video in Blender, from layers of
 procedural building blocks. Everything glows (emission) on a dark background with bloom; the colours come from the
 section's palette.
@@ -652,6 +721,9 @@ Write a scene that shows the idea as clearly as these blocks allow:
   no text (e.g. "a translucent glowing jellyfish with long trailing tentacles, bioluminescent cyan and magenta,
   centered, pure black background"). At most one image layer; use camera front with it. Other layers:
   image_prompt "".
+- A subject that matches a model in the library -> a "model" layer (better than an image: real 3D light,
+  reflections and shadows; set model = its id). A single big model: camera front or orbit; a ring of copies
+  around a centre piece looks like festival VJ footage. Never invent model ids.
 - Abstract ideas -> geometry only (points / rings / wire / streaks / bars ...).
 - Give every layer 1-3 react bindings that make sense (kick -> radius or size for punch, bass -> height or size,
   vocal -> glow, high -> glow or jitter, level -> speed). amount 0-1.
@@ -662,7 +734,7 @@ Write a scene that shows the idea as clearly as these blocks allow:
 
 VJ_LAYER = _obj({"element": S, "layout": S, "shape": S, "count": {"type": "integer"}, "size": {"type": "number"},
                  "spread": {"type": "number"}, "motion": S, "motion_speed": {"type": "number"}, "color": S,
-                 "glow": {"type": "number"}, "image_prompt": S,
+                 "glow": {"type": "number"}, "image_prompt": S, "model": S, "material": S,
                  "react": {"type": "array", "items": _obj({"curve": S, "target": S, "amount": {"type": "number"}})}})
 VJ_SCENE_SCHEMA = _obj({"desc": S, "camera": S, "layers": {"type": "array", "items": VJ_LAYER}})
 
@@ -735,6 +807,44 @@ Write the user's idea faithfully; fill in what they left open so the character i
         r["name"] = name
     r["name"] = re.sub(r"[^\w-]", "", r["name"].replace(" ", ""))[:24] or "Char"
     return r
+
+
+def model3d_prompt(idea, name=""):
+    """Picture prompt for a 3D model generated from the user's sentence (Qwen Image -> TRELLIS 2 image-to-3D)."""
+    schema = _obj({"name": S, "desc": S, "prompt": S})
+    system = """You turn a user's idea into one object that will be made into a 3D model for VJ visuals: an image model
+draws it, then an image-to-3D model reconstructs it from that single picture.
+- prompt: one dense English sentence describing only the object: what it is, shape, materials, colours, surface
+  detail, glowing parts. One solid object (no scenes, rooms, landscapes, crowds, text, logos; no background, no
+  pose of a camera). Thin loose parts (hair strands, smoke, liquid, sparks) reconstruct badly: make them solid
+  sculpted forms. Keep the user's idea faithful and make it striking.
+- desc: a short English phrase saying what the model is, used later to choose models for scenes (e.g. "chrome
+  cyborg skull with violet circuit lines").
+- name: a short display name in the user's language (keep the user's name if they gave one)."""
+    text = (f"Name: {name}\n" if name else "") + f"Idea from the user:\n{idea}"
+    r = _call(system, [{"type": "text", "text": text}], schema, effort="low", max_tokens=4000, task="concept")
+    if name:
+        r["name"] = name
+    return r
+
+
+PT = _obj({"x": {"type": "number"}, "y": {"type": "number"}})
+RIG_SCHEMA = _obj({"has_eyes": {"type": "boolean"}, "left_eye": PT, "right_eye": PT,
+                   "has_mouth": {"type": "boolean"}, "mouth": PT})
+
+
+def model_rig(image, desc=""):
+    """Eyes and mouth on the front view of a 3D model, as fractions of the picture (x right, y down)."""
+    content = [_image_block(image, 768), {"type": "text", "text": (
+        (f"The model: {desc}\n" if desc else "") +
+        "This is a straight-on front view of a 3D model. Give the centre of each eye (or eye socket / lens / "
+        "glowing eye) and the centre of the mouth (the line where the lips meet, or the gap between the upper "
+        "and lower teeth / jaw), as fractions of the picture: x from 0 (left edge) to 1 (right edge), y from 0 "
+        "(top edge) to 1 (bottom edge). left_eye is the one on the left side of the picture. has_eyes / "
+        "has_mouth false when the model has none (e.g. an object, a helmet with a closed visor); then give 0.5, "
+        "0.5 for the missing points.")}]
+    return _call("You locate facial features on pictures precisely.", content, RIG_SCHEMA, effort="low",
+                 max_tokens=4000, task="qc")
 
 
 def pick_reference(look, paths):
