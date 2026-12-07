@@ -142,7 +142,7 @@ function bindPf(r, k) {
   });
   const prep = $("#pfprep");
   if (prep) prep.onclick = async () => {
-    const regen = !m || confirm(t("重新生成文案吗？（取消 = 保留现有文案，只重做封面和竖屏片段）"));
+    const regen = !m || await ask(t("重新生成文案吗？（取消 = 保留现有文案，只重做封面和竖屏片段）"));
     try { await api(`/api/projects/${cur}/publish/prepare`, { platform: k, regen_text: regen }); } catch (e) { return alert(pubErr(e)); }
     lastPanelKey = ""; refresh();
   };
@@ -245,7 +245,7 @@ function bindPublish(r) {
   };
   const prep = $("#pubprep");
   if (prep) prep.onclick = async () => {
-    const regen = !pub.meta || confirm(t("重新生成标题和简介吗？（取消 = 保留现有文案，只重做缩略图和 Shorts）"));
+    const regen = !pub.meta || await ask(t("重新生成标题和简介吗？（取消 = 保留现有文案，只重做缩略图和 Shorts）"));
     try { await api(`/api/projects/${cur}/publish/prepare`, { regen_text: regen }); } catch (e) { return alert(pubErr(e)); }
     lastPanelKey = ""; refresh();
   };
@@ -275,7 +275,7 @@ function bindPublish(r) {
     b.onclick = async () => {
       if (!$("#pubrights").checked) return alert(t("请先勾选权利确认。"));
       const m = readMeta(kind, pub[kind === "shorts" ? "shorts_meta" : "meta"]);
-      if (!confirm(t("上传到 YouTube：「{0}」，可见性 {1}。确定吗？", m.title, t((PRIV.find((x) => x[0] === m.privacy) || [, m.privacy])[1])))) return;
+      if (!await ask(t("上传到 YouTube：「{0}」，可见性 {1}。确定吗？", m.title, t((PRIV.find((x) => x[0] === m.privacy) || [, m.privacy])[1])))) return;
       try { await saveAll(); await api(`/api/projects/${cur}/publish/upload`, { kind, confirm_rights: true }); }
       catch (e) { return alert(pubErr(e)); }
       lastPanelKey = ""; refresh();

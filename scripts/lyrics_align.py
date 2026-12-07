@@ -64,7 +64,10 @@ def transcribe(vocals, model, cache, lang="en"):
             return c["words"]
     import librosa
     from transformers import pipeline
-    asr = pipeline("automatic-speech-recognition", model=model, device="cpu")
+    import torch
+    # float32 on purpose: the checkpoint is stored in float16, and recent transformers keep that dtype; on the CPU a
+    # float16 matmul falls back to a slow single-threaded kernel (a 3-minute song took over 40 minutes on an M5)
+    asr = pipeline("automatic-speech-recognition", model=model, device="cpu", torch_dtype=torch.float32)
     y, _ = librosa.load(str(vocals), sr=16000)
     # sequential long-form decoding: chunk_length_s snaps word times to the chunk edges
     r = asr(y.copy(), return_timestamps="word",

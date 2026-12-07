@@ -70,6 +70,8 @@ def start(args):
            "--output-directory", str(SHARED / "output")]
     if args.cache_none:
         cmd.append("--cache-none")
+    # extra ComfyUI flags. macOS default: chunked attention (Qwen edit2 frames ~10% faster with less swapping on 32 GB)
+    cmd += os.environ.get("COMFY_ARGS", "--use-quad-cross-attention" if sys.platform == "darwin" else "").split()
     LOG.parent.mkdir(exist_ok=True)
     log = open(LOG, "ab")
     flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS if os.name == "nt" else 0

@@ -138,12 +138,13 @@ def mv_styles():
 
 
 @app.post("/api/projects/{pid}/opts")
-def set_opts(pid: str, rng: str | dict | None = Body(None, alias="range"), aspect: str | None = Body(None)):
+def set_opts(pid: str, rng: str | dict | None = Body(None, alias="range"), aspect: str | None = Body(None),
+             qc_redo: bool | None = Body(None)):
     """Change the song range / aspect ratio of an existing MV; the page then redoes the shot design."""
     p = proj(pid)
     if jobs_for(pid):
         raise HTTPException(409, "this MV has a job running or queued: wait until it finishes")
-    new = {k: v for k, v in {"range": rng, "aspect": aspect}.items() if v is not None}
+    new = {k: v for k, v in {"range": rng, "aspect": aspect, "qc_redo": qc_redo}.items() if v is not None}
     _check_opts(new)
     p.update(lambda s: s.__setitem__("opts", {**engine.DEFAULT_OPTS, **(s.get("opts") or {}), **new}))
     return {"opts": ENGINE.opts(p)}
@@ -1015,16 +1016,18 @@ def song_delete(sid: str):
 
 @app.post("/api/songs/{sid}/run")
 def song_run(sid: str, task: str = Body(...), clip_id: str | None = Body(None), confirm: bool = Body(False),
-             new_seed: bool = Body(False), prompt: str | None = Body(None)):
+             new_seed: bool = Body(False), prompt: str | None = Body(None), lyrics_only: bool = Body(False)):
     so = song_obj(sid)
     if song_busy(sid):
         raise HTTPException(409, "this song already has a job running or queued")
     if task == "draft":
         st = so.load()
-        if not st["brief"].strip() and not st.get("genre"):
+        if not st["brief"].strip() and not st.get("genre") and not (lyrics_only and st["style"].strip()):
             raise HTTPException(400, "the song has no brief or category")
+        if lyrics_only and st.get("instrumental"):
+            raise HTTPException(400, "the song is instrumental")
         so.set(status="drafting", msg="")
-        ENGINE.submit(f"song:{sid}", "draft")
+        ENGINE.submit(f"song:{sid}", "draft", lyrics_only=lyrics_only)
     elif task == "generate":
         if so.load()["engine"] not in ("yue2", "suno"):
             raise HTTPException(400, "choose YuE2 or Suno first")

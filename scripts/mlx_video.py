@@ -55,14 +55,21 @@ def render(image, prompt, seconds, seed, width, height, out, audio=None, log=pri
     """Render one clip to `out` (.mp4). `audio`: wav slice that drives the clip (a2v) and is kept as its sound."""
     w, h = size(width, height)
     image, out = Path(image).resolve(), Path(out).resolve()   # the CLI runs in the runtime's folder
-    audio = audio and Path(audio).resolve()
+    frames = frames_for(seconds)
+    padded = None
+    if audio:
+        # frames round up to 8k+1, so the clip can be longer than the shot's audio slice (7.2 s shot -> 177 frames
+        # = 7.38 s) and a2v refuses audio shorter than the clip: pad the slice with silence past the clip's end
+        padded = out.with_name(out.stem + "_audio.wav")
+        subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(Path(audio).resolve()),
+                        "-af", f"apad=whole_dur={frames / FPS + 0.5:.3f}", str(padded)], check=True)
     cmd = [str(CLI), "a2v" if audio else "generate", "--distilled",
            "--model", str(MODEL), "--gemma", str(GEMMA),
            "-p", prompt, "--image", str(image), "0", "1.0",
-           "-W", str(w), "-H", str(h), "-f", str(frames_for(seconds)), "--frame-rate", str(FPS),
+           "-W", str(w), "-H", str(h), "-f", str(frames), "--frame-rate", str(FPS),
            "--seed", str(seed), "-o", str(out)]
     if audio:
-        cmd += ["--audio", str(audio)]
+        cmd += ["--audio", str(padded)]
     p = subprocess.Popen(cmd, cwd=RUNTIME, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          errors="replace")
     tail = []
@@ -73,6 +80,9 @@ def render(image, prompt, seconds, seed, width, height, out, audio=None, log=pri
                 log("    mlx " + part)
             if part:
                 tail = (tail + [part])[-15:]
-    if p.wait() != 0 or not out.exists():
+    p.wait()
+    if padded:
+        padded.unlink(missing_ok=True)
+    if p.returncode != 0 or not out.exists():
         raise RuntimeError(f"ltx-2-mlx exited with {p.returncode}:\n" + "\n".join(tail))
     return out

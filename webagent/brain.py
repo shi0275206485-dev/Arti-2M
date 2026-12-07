@@ -295,7 +295,8 @@ SONG_SYSTEM = """You are a songwriter for an AI music generator ({engine}). From
   When the user fixed some settings, use exactly those values and build style and lyrics around them."""
 
 
-def song_draft(brief, engine="YuE2", instrumental=False, genre=None, settings=None):
+def song_draft(brief, engine="YuE2", instrumental=False, genre=None, settings=None, keep=None):
+    """keep: {"title", "style"} the user already has: only the lyrics are new (title/style/settings come back as is)."""
     text = "Brief from the user:\n" + (brief or "(none: write an original song that fits the category below)")
     if genre:
         text += (f"\n\nMusic category chosen by the user (from Spotify's categories): {genre.get('name')}"
@@ -307,6 +308,10 @@ def song_draft(brief, engine="YuE2", instrumental=False, genre=None, settings=No
         text += "\n\nSettings the user already chose (keep these exactly): " + json.dumps(fixed, ensure_ascii=False)
     if instrumental:
         text += "\n\nThe user marked this song as INSTRUMENTAL: set instrumental=true and leave lyrics empty."
+    keep = {k: v for k, v in (keep or {}).items() if (v or "").strip()}
+    if keep:
+        text += ("\n\nONLY WRITE NEW LYRICS. The user keeps this title and style: return them exactly as given and "
+                 "write lyrics that fit them (language, vocal, mood, tempo): " + json.dumps(keep, ensure_ascii=False))
     length = (settings or {}).get("length") or "standard"
     r = _call(SONG_SYSTEM.format(engine=engine, length=LENGTHS[length]), [{"type": "text", "text": text}],
               _song_schema(), effort="medium", max_tokens=16000, task="song")

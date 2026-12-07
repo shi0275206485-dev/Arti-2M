@@ -171,7 +171,7 @@ function bindBoard() {
   $("#bropts").onclick = async () => {
     const rv = $("#brange").value;
     const range = rv === "custom" ? { bars: [+$("#bfrom").value, +$("#bto").value] } : rv;
-    if (!confirm(t("改范围/画幅会重新设计分镜，之后的首帧和视频都要重新生成（旧文件保留）。继续？"))) return;
+    if (!await ask(t("改范围/画幅会重新设计分镜，之后的首帧和视频都要重新生成（旧文件保留）。继续？"))) return;
     try { await api(`/api/projects/${cur}/opts`, { range, aspect: $("#baspect").value }); }
     catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
     await api(`/api/projects/${cur}/action`, { task: "regen_design" });
@@ -184,13 +184,13 @@ function bindBoard() {
     setTimeout(() => { lastPanelKey = ""; refresh(); }, 2500);
   };
   $("#banim").onclick = async () => {
-    if (board.dirty && !confirm(t("有未保存的修改：预览用的是已保存的分镜。继续？"))) return;
+    if (board.dirty && !await ask(t("有未保存的修改：预览用的是已保存的分镜。继续？"))) return;
     await api(`/api/projects/${cur}/action`, { task: "animatic" }); board.msg = t("正在生成预览（约 10–30 秒）…"); renderBoard();
   };
   $("#bchatgo").onclick = async () => {
     const m = $("#bchat").value.trim();
     if (!m) return;
-    if (board.dirty && !confirm(t("有未保存的修改：模型会在已保存的分镜上修改。继续？"))) return;
+    if (board.dirty && !await ask(t("有未保存的修改：模型会在已保存的分镜上修改。继续？"))) return;
     try { await api(`/api/projects/${cur}/board/chat`, { message: m }); }
     catch (e) { let x = e.message; try { x = JSON.parse(x).detail || x; } catch (_) { /* text */ } return alert(x); }
     board.msg = t("模型正在修改分镜（本地模型约 2 分钟）…"); renderBoard();

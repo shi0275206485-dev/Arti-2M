@@ -289,7 +289,7 @@ const EN = {
   "描述": "Brief", "给 Claude 的描述（重写歌词时用）": "Brief for Claude (used when rewriting)", "用 YuE2 生成": "Generate with YuE2",
   "让 Claude 重写歌词": "Have Claude rewrite", "歌词（可选，MV 用来挂歌词）": "Lyrics (optional; the MV uses them to place lyrics)",
   "用这首做 MV": "Make an MV with this song", "用在 MV 项目：": "Used in MV projects: ",
-  "让 Claude 按描述重写歌名、曲风和歌词？当前内容会被替换。": "Have Claude rewrite the title, style and lyrics from the brief? The current text will be replaced.",
+  "让 Claude 按描述、歌名和曲风重写歌词？当前歌词会被替换（歌名和曲风不变）。": "Have Claude rewrite the lyrics from the brief, title and style? The current lyrics will be replaced (title and style stay).",
   "先写曲风和歌词（或让 Claude 写）": "Write a style and lyrics first (or let Claude write them)", "用 Suno 生成 2 首？会消耗 Suno 积分。": "Generate 2 songs with Suno? This spends Suno credits.",
   "删除": "Delete", "没有删除：{0}": "Not deleted: {0}", "任务进行中，不能删除": "A job is running; can't delete now",
   "删除歌曲「{0}」？\n文件夹会移到 trash/songs/（需要时可以手动移回来）。已经用这首歌做的 MV 不受影响。": "Delete the song \"{0}\"?\nIts folder moves to trash/songs/ (you can move it back by hand). MVs already made with it are not affected.",

@@ -51,7 +51,8 @@ ASPECTS = {"16:9": None,
            "9:16": {"frame": (768, 1344), "video": (704, 1280), "out": (720, 1280)},
            "1:1": {"frame": (1024, 1024), "video": (960, 960), "out": (1080, 1080)}}
 RANGES = ("full", "chorus", "first45")
-DEFAULT_OPTS = {"vmode": "stage", "style": None, "aspect": "16:9", "range": "full"}
+# qc_redo: re-render shots that fail QC (up to MAX_QC_RETRIES); False = check once, flag failures, re-render nothing
+DEFAULT_OPTS = {"vmode": "stage", "style": None, "aspect": "16:9", "range": "full", "qc_redo": True}
 STYLES_FILE = ROOT / "data" / "mv_styles.json"
 # post-production (st["post"]): captions, music-driven effects, colour grade, upscale; per-shot offset/transition
 # live in st["overrides"][sid] next to the prompt overrides
@@ -1128,6 +1129,12 @@ class Engine:
         # was already made before the stop), then check them again. Their fix is already in the prompt.
         redo = [sid for sid in shots if sid in checked and checked[sid].get("redo") is not None]
         first = 0
+        redo_on = self.opts(p).get("qc_redo", True)
+        if redo and not redo_on:   # re-renders switched off after a stop: keep the failed results as they are
+            p.log(f"QC {kind}: re-render off, {len(redo)} failed shots kept as they are")
+            for sid in redo:
+                p.update(lambda st: st["qc"][kind][sid].pop("redo", None))
+            redo = []
         if redo:
             first = 0 if pending else min(MAX_QC_RETRIES, min(checked[sid].get("attempt", 0) for sid in redo) + 1)
             need = [sid for sid in redo if nver(sid) <= checked[sid]["redo"]]
@@ -1172,6 +1179,9 @@ class Engine:
                 p.log(f"QC {kind} round {attempt + 1}: {len(pending) - len(failed) - errors}/{len(pending)} passed"
                       + (f", {errors} not checked (QC error; they stay unchecked and are retried next run)" if errors else ""))
             if not failed or attempt == MAX_QC_RETRIES:
+                break
+            if not redo_on:
+                p.log(f"QC {kind}: re-render off - {len(failed)} failed shots kept; redo them one by one if needed")
                 break
             # add the suggested fix to the prompt and re-render with a new seed; "redo" marks the shot so a stop
             # during the re-render resumes it instead of treating the failed result as final
@@ -1253,12 +1263,18 @@ class Engine:
         self._after_new_song(p)
 
     # song jobs (run on the same single worker: YuE2 needs the GPU)
-    def song_draft(self, s):
+    def song_draft(self, s, lyrics_only=False):
+        """Write title, style and lyrics from the brief; lyrics_only: keep the song's title, style and settings."""
         st = s.load()
         s.set(status="drafting", msg="")
-        s.log(f"asking {brain.who('song')} to write the song...")
+        s.log(f"asking {brain.who('song')} to write the {'lyrics' if lyrics_only else 'song'}...")
         r = brain.song_draft(st["brief"], "Suno" if st["engine"] == "suno" else "YuE2", st.get("instrumental"),
-                             st.get("genre"), st.get("settings"))
+                             st.get("genre"), st.get("settings"),
+                             keep={"title": st["title"], "style": st["style"]} if lyrics_only else None)
+        if lyrics_only:
+            s.set(lyrics=r["lyrics"], status="draft")
+            s.log(f"lyrics: {len(r['lyrics'].splitlines())} lines")
+            return
         s.set(title=r["title"], style=r["style"], lyrics="" if r["instrumental"] else r["lyrics"],
               instrumental=r["instrumental"], settings=studio.clean_settings(r["settings"]), style_custom=False,
               status="draft")

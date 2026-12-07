@@ -106,7 +106,10 @@ async function refreshSong() {
   const log = $("#slog");
   const key = JSON.stringify([LANG, songData.state, songData.has_audio, songData.busy, songData.used_by, songData.cover_busy, songData.has_cover]);
   if (savesPending) return;   // a redraw now would drop clicks that are still being saved
-  if (key !== songKey && !document.activeElement?.closest?.("#songview .edit")) { songKey = key; renderSong(); }
+  // a finished draft replaces the form even while a field has focus: otherwise the next save would write the
+  // stale (empty) title/style/lyrics back over what the model just wrote
+  const drafted = renderedStatus === "drafting" && songData.state.status !== "drafting";
+  if (key !== songKey && (drafted || !document.activeElement?.closest?.("#songview .edit"))) { songKey = key; renderSong(); }
   else if (log) { const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 20; log.textContent = songData.log.join("\n"); if (atBottom) log.scrollTop = log.scrollHeight; }
 }
 
@@ -230,7 +233,7 @@ function bindSettings(V, changed, save) {
   V.querySelectorAll("[name=st_len]").forEach((r) => r.onchange = save);   // length only steers Claude's lyrics
   V.querySelectorAll("[name^=y_], #y_long, #y_seed").forEach((r) => r.onchange = save);
   if ($("#st_reset")) $("#st_reset").onclick = async () => {
-    if (!confirm(t("清空音乐设定？（曲风提示词保留，之后 Claude 写歌会重新选）"))) return;
+    if (!await ask(t("清空音乐设定？（曲风提示词保留，之后 Claude 写歌会重新选）"))) return;
     V.querySelectorAll("[data-set]").forEach((el) => { el.value = ""; });
     V.querySelectorAll(".chip.on").forEach((b) => b.classList.remove("on"));
     auto.checked = true; bpm.disabled = true; $("#st_bpmv").textContent = "";
@@ -238,8 +241,10 @@ function bindSettings(V, changed, save) {
   };
 }
 
+let renderedStatus = "";
 function renderSong() {
   const d = songData, st = d.state, V = $("#songview");
+  renderedStatus = st.status;
   const working = d.busy || ["drafting", "generating"].includes(st.status);
   const cur0 = st.current || {};
   let h = `<header><h1>${esc(st.title || t("（未命名）"))}</h1><div class="hdr-right"><span class="pill">${t(SONG_STATUS[st.status] || st.status)}</span>
@@ -309,7 +314,7 @@ function renderSong() {
     }
     const gen = d.has_audio || st.runs.length ? (st.engine === "suno" ? t("重新生成（消耗 Suno 积分）") : t("换种子重新生成")) : (st.engine === "suno" ? t("用 Suno 生成（消耗 Suno 积分）") : t("用 YuE2 生成"));
     h += `<div class="actions"><button id="s_save">${t("保存修改")}</button>
-      <button id="s_draft" ${working || !(st.brief || st.genre) ? "disabled" : ""}>${t("让 Claude 重写歌词")}</button>
+      <button id="s_draft" ${working || st.instrumental || !(st.brief || st.genre || st.style) ? "disabled" : ""}>${t("让 Claude 重写歌词")}</button>
       <button id="s_gen" class="${d.has_audio ? "" : "primary"}" ${working ? "disabled" : ""}>${gen}</button>`;
   } else {
     h += `<div class="edit"><div class="kv"><div>${t("标题")}</div><input id="s_title" value="${esc(st.title)}"></div>
@@ -348,35 +353,35 @@ function renderSong() {
   if ($("#s_engine")) $("#s_engine").onchange = async () => { await save(); songKey = ""; refreshSong(); };
   if ($("#s_genre")) $("#s_genre").onchange = async () => { await save(); songKey = ""; refreshSong(); };
   if ($("#s_inst")) $("#s_inst").onchange = async () => {
-    if (!styleCustom) recompose();
+    if (!styleCustom) await recompose();
     await save(); songKey = ""; refreshSong();
   };
   // settings -> style prompt (only overwrites a hand-written style after asking once)
   let askedOverwrite = false;
-  const recompose = () => {
+  const recompose = async () => {
     const s = composeStyle(readSettings(), $("#s_inst").checked);
     if (!s) return true;
     if (styleCustom && $("#s_style").value.trim() && !askedOverwrite) {
       askedOverwrite = true;
-      if (!confirm(t("曲风是手动写的。按设定重新生成会覆盖它，继续？"))) return false;
+      if (!await ask(t("曲风是手动写的。按设定重新生成会覆盖它，继续？"))) return false;
     }
     $("#s_style").value = s; styleCustom = false; $("#s_stylenote").classList.add("hidden");
     return true;
   };
-  const settingsChanged = async () => { if (recompose()) await save(); };
+  const settingsChanged = async () => { if (await recompose()) await save(); };
   if ($("#s_style")) $("#s_style").oninput = () => { styleCustom = true; };
   bindSettings(V, settingsChanged, save);
   if ($("#y_seed_rand")) $("#y_seed_rand").onclick = async () => { $("#y_seed").value = Math.floor(Math.random() * 2147483647); await save(); };
   if ($("#s_draft")) $("#s_draft").onclick = async () => {
-    if (!confirm(t("让 Claude 按描述重写歌名、曲风和歌词？当前内容会被替换。"))) return;
-    try { await save(); await api(`/api/songs/${curSong}/run`, { task: "draft" }); }
+    if ($("#s_lyrics").value.trim() && !await ask(t("让 Claude 按描述、歌名和曲风重写歌词？当前歌词会被替换（歌名和曲风不变）。"))) return;
+    try { await save(); await api(`/api/songs/${curSong}/run`, { task: "draft", lyrics_only: true }); }
     catch (e) { return alert(t("没有开始：{0}", e.message || e)); }
     songKey = ""; refreshSong();
   };
   if ($("#s_gen")) $("#s_gen").onclick = async () => {
     const f = fields();
     if (!f.style.trim() || (!f.instrumental && !f.lyrics.trim())) return alert(t(f.instrumental ? "先写曲风（或让 Claude 写）" : "先写曲风和歌词（或让 Claude 写）"));
-    if (f.engine === "suno" && !confirm(t("用 Suno 生成 2 首？会消耗 Suno 积分。"))) return;
+    if (f.engine === "suno" && !await ask(t("用 Suno 生成 2 首？会消耗 Suno 积分。"))) return;
     const seedEdited = $("#y_seed") && Number($("#y_seed").value) !== st.seed;   // a seed the user typed is used as-is
     const b = $("#s_gen"), label = b.textContent; b.disabled = true; b.textContent = t("提交中…");
     try {
@@ -389,7 +394,7 @@ function renderSong() {
     songKey = ""; refreshSong();
   };
   V.querySelectorAll("[data-sdl]").forEach((b) => b.onclick = async () => {
-    if (!confirm(t("确定消耗 1 个 Suno 下载额度下载这首歌？"))) return;
+    if (!await ask(t("确定消耗 1 个 Suno 下载额度下载这首歌？"))) return;
     b.disabled = true;
     try { await api(`/api/songs/${curSong}/run`, { task: "suno_download", clip_id: b.dataset.sdl, confirm: true }); }
     catch (e) { b.disabled = false; return alert(t("没有开始：{0}", e.message || e)); }

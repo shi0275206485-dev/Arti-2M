@@ -158,7 +158,7 @@ function renderDrafts() {
       delete draftSel[cid]; refreshCast();
     });
     el.querySelector("[data-chdel]")?.addEventListener("click", async () => {
-      if (!confirm(t("删除这个未完成的角色？文件夹会移到 trash/cast/。"))) return;
+      if (!await ask(t("删除这个未完成的角色？文件夹会移到 trash/cast/。"))) return;
       try { await api(`/api/cast/${encodeURIComponent(cid)}/delete`, {}); } catch (e) { alert(e.message); }
       refreshCast();
     });
@@ -194,7 +194,7 @@ function renderCastLib() {
       <div class="sub muted small">${c.from?.title ? esc(t("来自：{0}", c.from.title)) : ""}${c.used_in?.length ? " · " + esc(t("用于 {0} 个 MV", c.used_in.length)) : ""}</div></div>`).join("")
     || `<p class="muted">${t("角色库是空的：在 MV 的「成员参考图」步骤点「存入角色库」。")}</p>`;
   $("#castlist").querySelectorAll("[data-castdel]").forEach((b) => b.onclick = async () => {
-    if (!confirm(t("从角色库删除「{0}」？\n文件夹会移到 trash/cast/。已经用它做的 MV 不受影响。", b.dataset.title))) return;
+    if (!await ask(t("从角色库删除「{0}」？\n文件夹会移到 trash/cast/。已经用它做的 MV 不受影响。", b.dataset.title))) return;
     try { await api(`/api/cast/${encodeURIComponent(b.dataset.castdel)}/delete`, {}); }
     catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } alert(t("没有删除：{0}", m)); }
     refreshCast();
@@ -292,7 +292,7 @@ function bindCommon() {
   $("#panel").querySelectorAll("[data-approve]").forEach((b) => b.onclick = async () => { await api(`/api/projects/${cur}/approve/${b.dataset.approve}`, {}); view = null; refresh(); });
   $("#panel").querySelectorAll("[data-run]").forEach((b) => b.onclick = async () => { await api(`/api/projects/${cur}/run/${b.dataset.run}`, {}); refresh(); });
   $("#panel").querySelectorAll("[data-act]").forEach((b) => b.onclick = async () => {
-    if (b.dataset.confirm && !window.confirm(b.dataset.confirm)) return;
+    if (b.dataset.confirm && !await ask(b.dataset.confirm)) return;
     await api(`/api/projects/${cur}/action`, { task: b.dataset.act, ...(b.dataset.sid ? { sid: b.dataset.sid } : {}) }); refresh();
   });
 }
@@ -517,7 +517,7 @@ function bindMusic(st) {
   $("#panel").querySelectorAll("[data-opensong]").forEach((a) => a.onclick = (e) => { e.preventDefault(); selectSong(a.dataset.opensong); });
   const sg = $("#swapgo");
   if (sg) sg.onclick = async () => {
-    if (!confirm(t("换成这首歌？分析及之后的步骤会重新开始。"))) return;
+    if (!await ask(t("换成这首歌？分析及之后的步骤会重新开始。"))) return;
     await api(`/api/projects/${cur}/action`, { task: "use_song", song_id: $("#swapsong").value }); lastPanelKey = ""; refresh();
   };
   $("#panel").querySelectorAll("[data-src]").forEach((b) => b.onclick = async () => {
@@ -525,7 +525,7 @@ function bindMusic(st) {
   });
   $("#panel").querySelectorAll("[data-sunodl]").forEach((b) => b.onclick = async () => {
     const credit = !!b.dataset.credit;
-    if (credit && !window.confirm(t("确定消耗 1 个 Suno 下载额度下载这首歌？"))) return;
+    if (credit && !await ask(t("确定消耗 1 个 Suno 下载额度下载这首歌？"))) return;
     b.disabled = true;
     await api(`/api/projects/${cur}/action`, { task: "suno_download", clip_id: b.dataset.sunodl, confirm: credit });
     refresh();
@@ -691,7 +691,7 @@ function renderMapping(info, role, wf, existing) {
   };
   const del = $("#wfdel");
   if (del) del.onclick = async () => {
-    if (!confirm(t("从工作流库移除？（文件保留，已在用的项目仍保留自己的副本）"))) return;
+    if (!await ask(t("从工作流库移除？（文件保留，已在用的项目仍保留自己的副本）"))) return;
     await api("/api/workflows/remove", { id: existing.id });
     await api(`/api/projects/${cur}/workflows`, { role, id: `builtin:${role}` }); openWorkflows();
   };
@@ -754,7 +754,7 @@ $("#create").onclick = async () => {
 };
 $("#setkey").onclick = async () => { await api("/api/key", { key: $("#key").value }); $("#key").value = ""; refreshStatus(); };
 $("#pmode").onchange = async () => { await api(`/api/projects/${cur}/mode`, { mode: $("#pmode").value }); refreshList(); };
-$("#cancel").onclick = async () => { if (confirm(t("立即停止当前任务？正在生成的这个镜头会作废（想不浪费请用「本镜头完成后停止」）。"))) await api("/api/cancel", {}); };
+$("#cancel").onclick = async () => { if (await ask(t("立即停止当前任务？正在生成的这个镜头会作废（想不浪费请用「本镜头完成后停止」）。"))) await api("/api/cancel", {}); };
 $("#softstop").onclick = async () => {
   await api("/api/cancel", { soft: true });
   const b = $("#softstop"); b.textContent = t("将在本镜头完成后停止…"); setTimeout(() => { b.textContent = t("本镜头完成后停止"); }, 8000);
