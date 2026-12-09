@@ -115,7 +115,11 @@
       <div class="kv">
         <div data-i18n>名称</div><input id="vtitle" data-i18n-ph placeholder="名称，例如 RESCUE">
         <div data-i18n>歌曲</div><select id="vsong"></select>
-        <div data-i18n>主角模型</div><div><div id="vhero" class="heropick"></div>
+        <div data-i18n>VJ 类型</div><div class="row">
+          <label class="row"><input type="radio" name="vkind" value="" checked> <span data-i18n>抽象视觉 / 主角模型</span></label>
+          <label class="row"><input type="radio" name="vkind" value="lightshow"> <span data-i18n>灯光秀（伪3D场景）</span></label>
+          <div class="muted small" id="vkindhint" data-i18n>灯光秀：按「画面想法」生成一个空场景（不写就由模型按歌曲风格设计），全程黑暗，灯光随节奏和段落照亮场景。</div></div>
+        <div data-i18n class="vheroRow">主角模型</div><div class="vheroRow"><div id="vhero" class="heropick"></div>
           <div class="muted small" data-i18n>主角会出现在每一段的画面中央，像 MV 的主角一样贯穿整首歌；每段换的是它周围的环境、材质、动作和配色。</div></div>
         <div data-i18n>画幅</div><div class="row" id="vaspect"></div>
         <div data-i18n>范围</div><select id="vrange"></select>

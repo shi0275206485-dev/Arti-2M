@@ -12,6 +12,8 @@ of the whole video. Rows use the template "hero" {env, material, hero_motion}: t
 reflective, with an environment from HERO_ENVS around it. The scene is built here in code (hero_scene, no model
 call), so the lead is in every frame; only its surroundings, material, motion and colours follow the song.
 """
+import hashlib
+import json
 import re
 
 from . import models
@@ -37,11 +39,49 @@ TEMPLATES = {   # name: what it looks like (energy it suits)
              "floor; the inside glows in the palette when the music gets loud. shape: triangle / square / circle "
              "tunnel or a flat twisting ribbon; camera push looks down inside the tunnel (medium - high; clean, "
              "minimal, architectural)",
+    "lightshow": "club light show in a pseudo-3D room: one picture of an empty venue (the plan's backdrop) turned "
+                 "into a depth mesh, black until hidden fixtures light parts of it - colour stripes up the back wall, "
+                 "pools on the floor, pillars raked one by one, a spot on the centrepiece, colour floods, windows "
+                 "glowing - firing on the beat in chases / mirrors / alternations, few at a time when quiet, two "
+                 "banks when loud, white strobes on the build, everything on the drop; the camera cuts between "
+                 "framings in short blackouts (any energy: it follows the music by itself)",
 }
+LIGHTSHOW = "lightshow"
+BACKDROP_DIR = re.compile(r"^shots/vj_backdrops/[0-9a-f]{12}$")
+DEFAULT_BACKDROP = ("Huge abandoned industrial warehouse concert hall, black steel roof trusses, a row of tall factory "
+                    "windows with steel grid frames across the back wall, rough concrete pillars along both side walls, "
+                    "a low wide stage platform with a DJ desk in the middle, above it on the back wall a large "
+                    "geometric triangle emblem with an eye shape, worn concrete floor")
+# club palettes for the light show: quiet sections use the first, loud ones the second (two colours + white)
+# the light show changes room per part of the song: one variant of the base room per kind of part (all choruses in
+# the same one), intro / outro in the base room itself. The keys are the rows' "room" values.
+ROOM_LABELS = {"verse": "主歌", "prechorus": "导歌", "chorus": "副歌", "bridge": "桥段 / 间奏", "drop": "drop"}
+ROOM_KEY = re.compile(r"^[a-z][a-z0-9_-]{0,23}$")
+MAX_ROOMS = 6
+# when the model is not there: materials per kind of part (the model writes the whole room instead)
+ROOM_MATERIALS = {
+    "verse": "built of warm pale sandstone: sand-coloured carved stone blocks and slabs on every wall, pillar and "
+             "centrepiece, a matte sandstone floor, pale timber beams overhead",
+    "prechorus": "clad in pale corrugated metal and perforated steel panels, a matte light concrete floor with painted "
+                 "lines, pale grey steel overhead",
+    "chorus": "clad in white ceramic and pale blue: small white square tiles on the walls, pale blue painted steel "
+              "pillars, the centrepiece in white frosted glass panels in a thin blue frame, a matte light-grey floor",
+    "bridge": "overgrown and quiet: pale weathered stone with moss and ivy climbing the walls and pillars, sand and "
+              "small plants on the floor",
+    "drop": "clad in bright white faceted panels and ribbed white plaster, the centrepiece in polished white stone, a "
+            "matte white floor",
+}
+SHOW_PALETTES = [(["#ff1a2e", "#2b6bff", "#ffffff"], ["#2b6bff", "#ff1a2e", "#ffffff"]),
+                 (["#7a00ff", "#ff2bd6", "#ffffff"], ["#ff2bd6", "#00e5ff", "#ffffff"]),
+                 (["#ff5a00", "#ffd400", "#ffffff"], ["#ff1a2e", "#ffd400", "#ffffff"]),
+                 (["#00b3ff", "#00ffa3", "#ffffff"], ["#00e5ff", "#1a00ff", "#ffffff"])]
 TRAIL_SHAPES = ("triangle", "ribbon", "circle", "square")
 CUSTOM = "custom"   # template of a row whose scene the model composed from layers
 HERO = "hero"       # template of a row built around the lead model (plan["hero"])
 HERO_ENVS = {   # what surrounds the lead (energy it suits)
+    "stage": "nothing but darkness and a thin haze: the lead alone, lit only by stage lights whose look changes "
+             "(silhouette, top light, side slashes, uplight, scanner); the framing cuts in the blackouts between "
+             "shots (calm - high; the home scene the video keeps coming back to)",
     "nebula": "a cloud of glowing dust around it that bursts outward on kicks (calm - medium)",
     "halo": "a big wireframe ring turning around it, with a little dust (calm - medium)",
     "rings": "small neon rings tumbling around it (calm - medium)",
@@ -63,7 +103,7 @@ HERO_ACTS = {   # what the lead itself does (needs the model's eyes / mouth mark
     "nod": "its head dips on every kick, like headbanging",
     "glitch": "slices of it jump sideways on strong kicks (digital glitch)",
 }
-HERO_FALLBACK = {"nebula": "particles", "halo": "orbit", "rings": "orbit", "sun": "terrain", "cubes": "cubes",
+HERO_FALLBACK = {"stage": "particles", "nebula": "particles", "halo": "orbit", "rings": "orbit", "sun": "terrain", "cubes": "cubes",
                  "spectrum": "spectrum", "warp": "warp", "lasers": "lasers", "crown": "orbit",
                  "trail": "trail"}   # lead deleted
 TPL_TO_ENV = {"particles": "nebula", "orbit": "halo", "helix": "rings", "terrain": "sun", "cubes": "cubes",
@@ -201,7 +241,7 @@ def bars_text(beats, rng=None):
 
 def hero_scene(r, hero):
     """The scene of a lead-model row: the lead (single, centred, framed with room around it) + its environment."""
-    env = r.get("env") if r.get("env") in HERO_ENVS else "nebula"
+    env = r.get("env") if r.get("env") in HERO_ENVS else "stage"
     lead = {"element": "model", "model": hero, "layout": "single", "count": 1, "size": 1, "spread": 1,
             "motion": r.get("hero_motion") if r.get("hero_motion") in HERO_MOTIONS else "spin", "motion_speed": 0.6,
             "material": r.get("material") if r.get("material") in MATERIALS else "original", "color": "all",
@@ -213,6 +253,7 @@ def hero_scene(r, hero):
     dust = lay("points", layout="cloud", count=1500, spread=1.6, motion="float", glow=0.4,
                react=[{"curve": "high", "target": "glow", "amount": 0.4}])
     env_layers = {
+        "stage": [lay("points", layout="cloud", count=300, spread=1.8, size=0.45, motion="float", motion_speed=0.2, glow=0.0)],
         "nebula": [lay("points", layout="shell", count=5000, spread=1.5, motion_speed=0.3,
                        react=[{"curve": "kick", "target": "radius", "amount": 0.5},
                               {"curve": "vocal", "target": "glow", "amount": 0.4}])],
@@ -237,13 +278,18 @@ def hero_scene(r, hero):
     }[env]
     if env == "crown":
         lead["motion"] = "spin" if lead["motion"] == "tumble" else lead["motion"]
-    return {"desc": f"lead model with {env}", "camera": r.get("camera") or "orbit", "layers": [lead] + env_layers}
+    # the dark stage is a light show: light cues in the dark, blackouts between shots, the framing cuts in them
+    # (the other surroundings glow themselves and keep the steady rim lighting: cue lighting loses the lead in them)
+    sc = {"desc": f"lead model with {env}", "camera": r.get("camera") or "orbit", "layers": [lead] + env_layers}
+    if env == "stage":
+        sc.update(lights="show", haze=1.0)
+    return sc
 
 
 def default_hero_rows(beats, rng=None):
     """Lead-model plan without a model call: one row per section, the surroundings and finish by energy."""
-    pools = {"calm": (("nebula", "dark_metal", "float"), ("halo", "original", "spin"), ("rings", "original", "breathe")),
-             "mid": (("cubes", "original", "spin"), ("spectrum", "glossy", "spin"), ("sun", "chrome", "float")),
+    pools = {"calm": (("stage", "original", "float"), ("nebula", "dark_metal", "float"), ("stage", "dark_metal", "still")),
+             "mid": (("stage", "original", "spin"), ("spectrum", "glossy", "spin"), ("stage", "chrome", "float")),
              "loud": (("warp", "chrome", "spin"), ("trail", "chrome", "float"), ("lasers", "neon_rim", "spin"),
                       ("crown", "chrome", "breathe"))}
     rows, k = [], 0
@@ -285,6 +331,112 @@ def default_plan(beats, rng=None, hero=None):
     return {"idea": "default plan from section energy", "background": "#05020c", "rows": clip_rows(rows, beats, rng)}
 
 
+BACKDROP_VERSION = 2   # scripts/vj_backdrop.py VERSION: 2 = 4x upscaled texture + a mesh point for every pixel
+
+
+def backdrop_dir(prompt, aspect):
+    return f"shots/vj_backdrops/{hashlib.sha1((prompt + '|' + aspect).encode()).hexdigest()[:12]}"
+
+
+def backdrop_ready(path):
+    """The room in <path> is complete and of the current version (an older one is brought up to date by running
+    vj_backdrop.py again on it: same picture, new texture and mesh)."""
+    try:
+        meta = json.loads((path / "meta.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return meta.get("version", 1) >= BACKDROP_VERSION and (path / "mesh.glb").exists()
+
+
+def room_key(section_name):
+    """Which room a part of the song is in: '' (the base room) for intro / outro, otherwise its kind of part."""
+    n = re.sub(r"[^a-z]+", " ", str(section_name or "").lower()).strip()
+    if not n or any(w in n for w in ("intro", "outro", "ending", "end", "coda")):
+        return ""
+    if "pre" in n and "chorus" in n.replace(" ", "") or n.startswith("pre"):
+        return "prechorus"
+    for key, words in (("chorus", ("chorus", "hook", "refrain")), ("drop", ("drop",)),
+                       ("bridge", ("bridge", "break", "interlude", "solo", "instrumental")), ("verse", ("verse", "rap"))):
+        if any(w in n for w in words):
+            return key
+    return re.sub(r"[^a-z0-9]+", "_", n)[:24].strip("_") or ""
+
+
+def bar_rooms(beats):
+    """{bar index: room key of its section}."""
+    names = {x["index"]: x.get("name") for x in beats["sections"]}
+    return {b["index"]: room_key(names.get(b.get("section_index"))) for b in beats["bars"]}
+
+
+def variant_dir(base_dir, prompt):
+    """A variant's folder: from the base room and the variant's description (a new base room means new variants)."""
+    return f"shots/vj_backdrops/{hashlib.sha1((base_dir + '|' + prompt).encode()).hexdigest()[:12]}"
+
+
+def default_variant(key, base_prompt):
+    """The variant's description without the model: the base layout with another set of materials."""
+    mat = ROOM_MATERIALS.get(key) or ROOM_MATERIALS["drop"]
+    return (f"The same room with the same layout and every structure in the same place, but {mat}. "
+            f"The layout: {base_prompt}")[:800]
+
+
+def clean_backdrop(b):
+    """{prompt, dir, variants {room: {prompt, dir}}}: the picture prompt of the light show's room, where its picture /
+    mesh are, and the same room in other materials for other parts of the song."""
+    if not isinstance(b, dict):
+        return None
+    prompt = str(b.get("prompt") or "").strip()[:800]
+    if not prompt:
+        return None
+    out = {"prompt": prompt}
+    if isinstance(b.get("dir"), str) and BACKDROP_DIR.match(b["dir"]):
+        out["dir"] = b["dir"]
+    vs = {}
+    for k, v in (b.get("variants") or {}).items() if isinstance(b.get("variants"), dict) else ():
+        if not (isinstance(k, str) and ROOM_KEY.match(k) and isinstance(v, dict)) or len(vs) >= MAX_ROOMS:
+            continue
+        vp = str(v.get("prompt") or "").strip()[:800]
+        vs[k] = {"prompt": vp} if vp else {}
+        if vp and isinstance(v.get("dir"), str) and BACKDROP_DIR.match(v["dir"]):
+            vs[k]["dir"] = v["dir"]
+    if vs:
+        out["variants"] = vs
+    return out
+
+
+def room_dir(plan, room):
+    """The backdrop folder for a row's room: its variant when that one is made, else the base room."""
+    bd = plan.get("backdrop") or {}
+    v = (bd.get("variants") or {}).get(room or "") or {}
+    return v.get("dir") or bd.get("dir")
+
+
+def lightshow_plan(beats, rng=None, prompt=None, palette=0):
+    """Light-show plan without a model: one row per section; colours and strength by energy (the template itself reads
+    quiet / loud / build / drop from the curves). Each row's room: the base room for intro / outro, a variant of it per
+    kind of part otherwise (room_key)."""
+    calm, loud = SHOW_PALETTES[palette % len(SHOW_PALETTES)]
+    rows = []
+    for s in beats["sections"]:
+        idx = [b["index"] for b in beats["bars"] if b["section_index"] == s["index"]]
+        if not idx:
+            continue
+        e = s.get("mean_energy", 0.5)
+        rows.append({"first_bar": idx[0], "last_bar": idx[-1], "template": LIGHTSHOW,
+                     "palette": loud if e >= 0.6 else calm, "intensity": round(min(1.0, 0.45 + 0.6 * e), 2),
+                     "speed": 1.0, "camera": "drift", "room": room_key(s.get("name"))})
+    rows = clip_rows(rows, beats, rng)
+    keys = list(dict.fromkeys(r["room"] for r in rows if r["room"]))[:MAX_ROOMS]
+    for r in rows:
+        if r["room"] not in keys:
+            r["room"] = ""
+    bd = {"prompt": prompt or DEFAULT_BACKDROP}
+    if keys:
+        bd["variants"] = {k: {} for k in keys}   # descriptions: the model (engine.vj_backdrop) or default_variant
+    return {"idea": "light show: one room, transformed per part of the song", "background": "#000000",
+            "kind": LIGHTSHOW, "backdrop": bd, "rows": rows}
+
+
 def clip_rows(rows, beats, rng):
     if not rng:
         return rows
@@ -301,6 +453,9 @@ def clean_row(r):
             "intensity": round(max(0.1, min(1.0, float(r.get("intensity", 0.6)))), 2),
             "speed": round(max(0.4, min(2.0, float(r.get("speed", 1.0)))), 2),
             "camera": r.get("camera") if r.get("camera") in CAMERAS else "orbit"}
+    if row["template"] == LIGHTSHOW:
+        room = r.get("room")
+        row["room"] = room if isinstance(room, str) and ROOM_KEY.match(room) else ""
     if row["template"] == "trail":
         row["shape"] = r.get("shape") if r.get("shape") in TRAIL_SHAPES else             TRAIL_SHAPES[row["first_bar"] // 8 % len(TRAIL_SHAPES)]
     if row["template"] == HERO:
@@ -359,13 +514,19 @@ def normalize(plan, beats, rng=None):
     out = split_long(out, notes)
     bg = plan.get("background") if isinstance(plan.get("background"), str) and HEX.match(plan["background"]) \
         else "#05020c"
-    return {"idea": plan.get("idea") or "", "background": bg, "hero": hero, "rows": out}, notes
+    res = {"idea": plan.get("idea") or "", "background": bg, "hero": hero, "rows": out}
+    if plan.get("kind") == LIGHTSHOW:
+        res["kind"] = LIGHTSHOW
+    bd = clean_backdrop(plan.get("backdrop"))
+    if bd or any(r["template"] == LIGHTSHOW for r in out):
+        res["backdrop"] = bd or {"prompt": DEFAULT_BACKDROP}
+    return res, notes
 
 
 LONG_ROW = 16   # bars; a longer row gets a camera change every 8 bars (same template and colours)
 # a long lead-model row also changes the lead's surroundings every 8 bars, to one of the same energy
 HERO_NEXT = {"warp": "lasers", "lasers": "spectrum", "spectrum": "trail", "trail": "warp", "crown": "lasers", "nebula": "halo",
-             "halo": "rings", "rings": "nebula", "sun": "cubes", "cubes": "sun"}
+             "halo": "rings", "rings": "nebula", "sun": "cubes", "cubes": "sun", "stage": "stage"}
 
 
 TRAIL_NEXT = {"triangle": "ribbon", "ribbon": "square", "square": "circle", "circle": "triangle"}
@@ -381,7 +542,7 @@ def split_long(rows, notes):
         lim = 11 if r["template"] in (HERO, "trail") else LONG_ROW
         shape = r.get("shape")
         extra = lambda: ({"env": env} if r["template"] == HERO else {"shape": shape} if r["template"] == "trail" else {})  # noqa: E731
-        while r["last_bar"] - a + 1 > lim:
+        while r["template"] != LIGHTSHOW and r["last_bar"] - a + 1 > lim:
             out.append(dict(r, first_bar=a, last_bar=a + 7, camera=cams[k % len(cams)], **extra()))
             a, k = a + 8, k + 1
             env = HERO_NEXT.get(env, env)
@@ -410,6 +571,12 @@ def spec(plan, beats, seed=7):
                 secs[-1].update(template=CUSTOM, scene=scene_for_render(hero_scene(r, hero), r["camera"]))
             else:   # the lead was deleted from the library
                 secs[-1]["template"] = HERO_FALLBACK.get(r.get("env"), "particles")
+        if r["template"] == LIGHTSHOW:
+            d = room_dir(plan, r.get("room"))
+            if d:
+                secs[-1].update(backdrop=d, haze=1.0)
+            else:   # no room picture yet
+                secs[-1]["template"] = "lasers"
         if r["template"] == CUSTOM:
             if r.get("scene"):
                 secs[-1]["scene"] = scene_for_render(r["scene"], r["camera"])

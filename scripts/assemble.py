@@ -195,6 +195,7 @@ def assemble_shots(args):
              "-ss", f"{t_from:.3f}", "-t", f"{t_to - t_from:.3f}", "-i", args.audio,
              "-map", "0:v", "-map", "1:a", *vcodec, "-c:a", "aac", "-b:a", "320k",
              "-t", f"{t_to - t_from:.3f}", str(out)], check=True)
+    split_pass(args, out, t_from)
     if post:
         print(f"finishing: {', '.join(p.split('=')[0] for p in post)}")
     print(f"{len(parts)} parts ({used['clip']} clips, {used['still']} stills, {used['black']} black, "
@@ -241,9 +242,27 @@ def finishing(args):
     if args.upscale:
         uw, uh = args.upscale.split("x")
         post.append(f"scale={uw}:{uh}:flags=lanczos")
-    if args.captions and Path(args.captions).exists():
+    if args.captions and Path(args.captions).exists() and not splitting(args):   # split: captions after it
         post.append(f"subtitles={Path(args.captions).as_posix()}")
     return post
+
+
+def splitting(args):
+    return bool(getattr(args, "split", None) and Path(args.split).exists())
+
+
+def split_pass(args, out, t_from):
+    """Split screen (scripts/split_fx.py) on the finished cut, then the captions, so they stay whole."""
+    if not splitting(args):
+        return
+    import split_fx
+    tmp = out.with_name(out.stem + "_presplit" + out.suffix)
+    out.replace(tmp)
+    vf = f"subtitles={Path(args.captions).as_posix()}" if args.captions and Path(args.captions).exists() else None
+    try:
+        split_fx.apply(tmp, out, args.split, t_from, vf)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def assemble_video(args):
@@ -285,6 +304,7 @@ def assemble_video(args):
                         "-ss", f"{t_from:.3f}", "-t", f"{t_to - t_from:.3f}", "-i", args.audio,
                         "-map", "0:v", "-map", "1:a", "-vf", vf, "-c:v", "libx264", "-preset", "medium", "-crf", "17",
                         "-c:a", "aac", "-b:a", "320k", "-t", f"{t_to - t_from:.3f}", str(out)], check=True)
+    split_pass(args, out, t_from)
     if post:
         print(f"finishing: {', '.join(p.split('=')[0] for p in post)}")
     print(f"single video {src.name} ({dur_v:.2f}s){', music effects' if fx else ''}, {t_from:.2f}-{t_to:.2f}s -> {out}")
@@ -307,6 +327,7 @@ def main():
     ap.add_argument("--captions", help="ASS subtitle file to burn in (scripts/captions.py)")
     ap.add_argument("--grade", choices=sorted(GRADES), help="colour grade preset")
     ap.add_argument("--mirror", help="mirror / kaleidoscope spec {ranges: [[start, end, lr|quad]]} (song timeline)")
+    ap.add_argument("--split", help="split screen spec {keys: [[t, k]], dur} (song timeline; scripts/split_fx.py)")
     ap.add_argument("--upscale", help="scale the finished cut, e.g. 1920x1080 (plain lanczos, not AI)")
     ap.add_argument("--beats")
     ap.add_argument("--clips")

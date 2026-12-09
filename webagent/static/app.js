@@ -269,7 +269,7 @@ async function refresh() {
   const log = $("#log"); const atBottom = log.scrollTop + log.clientHeight >= log.scrollHeight - 20;
   log.textContent = data.log.join("\n"); if (atBottom) log.scrollTop = log.scrollHeight;
   // only re-render the panel when something relevant changed (keeps edits in text areas)
-  const key = JSON.stringify([LANG, v, st.stages, st.music, st.qc, st.refs, st.final, st.animatic, st.board_proposal?.t, st.publish?.job, st.publish?.uploads?.length, st.publish?.assets?.t, st.vj, data.vj?.plan, Object.entries(st.publish?.pf || {}).map(([k, x]) => [k, x.assets?.t, !!x.meta]),
+  const key = JSON.stringify([LANG, v, st.stages, st.music, st.qc, st.refs, st.final, st.animatic, st.board_proposal?.t, st.publish?.job, st.publish?.uploads?.length, st.publish?.assets?.t, st.vj, data.vj?.plan, data.vj?.busy, Object.entries(st.publish?.pf || {}).map(([k, x]) => [k, x.assets?.t, !!x.meta]),
     data.shots.map((s) => [s.id, s.bars, s.frame_file, s.clip_file])]);
   // hold the re-render only while text is being typed: a select / slider / checkbox keeps the focus after use and
   // used to freeze the panel (a new final cut did not show up)
@@ -769,10 +769,15 @@ $("#create").onclick = async () => {
   $("#ntitle").value = ""; $("#nbrief").value = ""; castPicked.clear(); renderCastPick();
   await refreshList(); select(r.id);
 };
+const vjKind = () => document.querySelector("input[name=vkind]:checked")?.value || "";
+document.querySelectorAll("input[name=vkind]").forEach((el) => el.onchange = () => {
+  document.querySelectorAll(".vheroRow").forEach((x) => x.classList.toggle("hidden", vjKind() === "lightshow"));
+});
 $("#vcreate").onclick = async () => {
   const title = $("#vtitle").value.trim(), brief = $("#vbrief").value.trim(), song_id = $("#vsong").value;
   if (!title || (!brief && !song_id)) return alert(t(song_id ? "请填写名称" : "请填写名称和描述"));
-  const o = { title, brief, mode: document.querySelector("input[name=vmode]:checked").value, cast_ids: [], vmode: "vj", style: null, hero: vjHeroPick || null,
+  const o = { title, brief, mode: document.querySelector("input[name=vmode]:checked").value, cast_ids: [], vmode: "vj", style: null,
+    ...(vjKind() ? { vjkind: vjKind() } : { hero: vjHeroPick || null }),
     aspect: document.querySelector("input[name=vaspect]:checked")?.value || "16:9", range: $("#vrange").value };
   let r;
   try { r = await api("/api/projects", song_id ? { ...o, song_id } : { ...o, music_source: "yue2" }); }

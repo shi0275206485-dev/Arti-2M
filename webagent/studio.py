@@ -16,7 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SONGS = ROOT / "songs"
-ENGINES = ("yue2", "suno", "upload")
+ENGINES = ("yue2", "suno", "upload", "remix")
 _locks = defaultdict(threading.RLock)
 
 # Click-to-choose song settings. Values are the English tags the generators understand (YuE2's style field

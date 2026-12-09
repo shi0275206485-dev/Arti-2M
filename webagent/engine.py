@@ -58,7 +58,8 @@ STYLES_FILE = ROOT / "data" / "mv_styles.json"
 # post-production (st["post"]): captions, music-driven effects, colour grade, upscale; per-shot offset/transition
 # live in st["overrides"][sid] next to the prompt overrides
 DEFAULT_POST = {"captions": {"on": False, "style": "classic"}, "fx": {"pulse": 0.0, "punch": 0.0, "where": "all"},
-                "grade": "none", "upscale": False, "mirror": "off"}
+                "grade": "none", "upscale": False, "mirror": "off", "split": "off"}
+SPLITS = ("off", "loud", "all")   # split screen 1 -> 4 -> 9 -> 4 -> 1 per 4 bars: off / loud sections / everywhere
 MIRRORS = ("off", "lr", "quad", "auto")   # mirror / kaleidoscope in the cut; auto: lr in verses, quad in choruses
 UPSCALE = {"16:9": "1920x1080", "9:16": "1080x1920", "1:1": None}   # 1:1 is already 1080x1080
 SHOT_EDIT_KEYS = ("offset", "trans")
@@ -902,6 +903,16 @@ class Engine:
         rng = self.bar_range(p, beats)
         ctx = self.vj_context(p)
         hero = self.vj_hero(p)
+        if self.vj_kind(p) == vj.LIGHTSHOW and not feedback:   # one room, lit by the music: no model plan needed
+            old = (p.jload("shots/vj_plan.json") or {}).get("backdrop") or {}
+            prompt = old.get("prompt") or self.vj_backdrop_prompt(p)
+            plan = vj.lightshow_plan(beats, rng, prompt, palette=sum(map(ord, p.dir.name)) % len(vj.SHOW_PALETTES))
+            if old.get("prompt") == prompt:   # same room: keep its picture and the variants' descriptions
+                if old.get("dir"):
+                    plan["backdrop"]["dir"] = old["dir"]
+                for k, v in (plan["backdrop"].get("variants") or {}).items():
+                    v.update({"prompt": x} if (x := ((old.get("variants") or {}).get(k) or {}).get("prompt")) else {})
+            return self.vj_write(p, plan, beats)
         try:
             if hero:   # the lead model is the subject of every row
                 m = models.get(hero)
@@ -913,6 +924,9 @@ class Engine:
                 plan["rows"] = [dict(r, template=vj.HERO) for r in plan.get("rows") or []]
             else:
                 p.log(f"asking {brain.who('design')} for the VJ plan...")
+                if feedback and self.vj_kind(p) == vj.LIGHTSHOW:
+                    feedback += (" This VJ is a light show in one room: keep the template 'lightshow' for every row "
+                                 "unless the user asks for other visuals; change palettes / intensity as asked.")
                 plan = brain.vj_design(vj.bars_text(beats, rng), ctx, vj.TEMPLATES, vj.CAMERAS, feedback)
         except Exception as e:
             if feedback:
@@ -921,7 +935,137 @@ class Engine:
             plan = vj.default_plan(beats, rng, hero)
         if hero:
             plan["hero"] = hero
+        old = p.jload("shots/vj_plan.json") or {}   # a rewrite keeps the light show's room and kind
+        for k in ("backdrop", "kind"):
+            if old.get(k) and not plan.get(k):
+                plan[k] = old[k]
+        rooms = vj.bar_rooms(beats)   # light show rows from the model: each part in its own room
+        for r in plan.get("rows") or []:
+            if isinstance(r, dict) and r.get("template") == vj.LIGHTSHOW and "room" not in r:
+                r["room"] = rooms.get(r.get("first_bar"), "")
         self.vj_write(p, plan, beats)
+
+    def vj_kind(self, p):
+        """'lightshow' (one pseudo-3D room lit by the music) or None (templates / custom scenes / lead model)."""
+        plan = p.jload("shots/vj_plan.json") or {}
+        return plan.get("kind") or self.opts(p).get("vjkind")
+
+    def vj_backdrop_prompt(self, p):
+        brief = (p.load().get("brief") or "").strip()
+        try:
+            p.log(f"asking {brain.who('concept')} for the light show's room...")
+            prompt = brain.vj_backdrop_prompt(brief, self.vj_context(p)).strip()
+            if prompt:
+                p.log(f"  room: {prompt}")
+                return prompt
+        except Exception as e:
+            p.log(f"  the room prompt failed ({str(e)[:200]}); using the default warehouse hall")
+        return vj.DEFAULT_BACKDROP
+
+    def vj_backdrop(self, p, plan):
+        """The light show's rooms: the base room (t2i picture + MoGe depth mesh) and, for each kind of part the rows
+        use (row "room": verse / chorus / ...), the same room in other materials (image-to-image from the base
+        picture, its own mesh). Folders shots/vj_backdrops/<key>/, reused per description and aspect."""
+        bd = plan.get("backdrop")
+        rows = [r for r in plan["rows"] if r["template"] == vj.LIGHTSHOW]
+        if not bd or not rows:
+            return
+        aspect = self.opts(p)["aspect"]
+        w, h = {"9:16": (928, 1664), "1:1": (1328, 1328)}.get(aspect, (1664, 928))
+        d = vj.backdrop_dir(bd["prompt"], aspect)
+        bd["dir"] = d
+        used = list(dict.fromkeys(r.get("room") for r in rows if r.get("room")))[:vj.MAX_ROOMS]
+        vs = {k: (bd.get("variants") or {}).get(k) or {} for k in used}
+        if vs:
+            bd["variants"] = vs
+        else:
+            bd.pop("variants", None)
+        missing = [k for k in used if not vs[k].get("prompt")]
+        if missing:   # the descriptions first: a local model needs the GPU, ComfyUI comes after
+            got = {}
+            try:
+                p.log(f"asking {brain.who('concept')} how the room changes for: {', '.join(missing)}...")
+                got = brain.vj_room_variants(bd["prompt"], missing, self.vj_context(p))
+            except Exception as e:
+                p.log(f"  the model failed ({str(e)[:200]}); using preset materials")
+            for k in missing:
+                vs[k]["prompt"] = (got.get(k) or vj.default_variant(k, bd["prompt"]))[:800]
+                p.log(f"  {k}: {vs[k]['prompt']}")
+        todo = [(None, d)] if not vj.backdrop_ready(p.dir / d) else []
+        for k in used:
+            vs[k]["dir"] = vj.variant_dir(d, vs[k]["prompt"])
+            if not vj.backdrop_ready(p.dir / vs[k]["dir"]):
+                todo.append((k, vs[k]["dir"]))
+        if not todo:
+            return
+        p.log(f"light show: {len(todo)} room(s) to draw / bring up to date (about 1 minute each)...")
+        self.ensure_comfy(p)
+        try:
+            for k, vd in todo:
+                what = "the base room" if k is None else f"the room for the {k}"
+                p.log(f"light show: {what}" + (" (bringing it up to date, same picture)"
+                                                if (p.dir / vd / "image.png").exists() else ""))
+                cmd = [SCRIPTS / "vj_backdrop.py", "--prompt", bd["prompt"] if k is None else vs[k]["prompt"],
+                       "--dir", vd, "--width", w, "--height", h]
+                if k is not None:
+                    if "dir" not in bd:
+                        vs[k].pop("dir", None)
+                        continue
+                    cmd += ["--base", str(p.dir / d / "image.png")]
+                try:
+                    self.sh(p, cmd)
+                except (Cancelled, NeedsUser):
+                    raise
+                except Exception as e:
+                    if k is None:
+                        p.log(f"light show: the room failed ({str(e)[:200]}); those parts fall back to lasers")
+                        bd.pop("dir", None)
+                    else:
+                        p.log(f"light show: the {k} room failed ({str(e)[:200]}); that part stays in the base room")
+                        vs[k].pop("dir", None)
+        finally:
+            self.comfy(p, "stop")
+
+    def task_vj_backdrop(self, p, prompt=None, idea=None, room=None):
+        """A new room for the light show (the user's prompt, or the model's from the user's words); with room, only
+        that part's variant of the room changes."""
+        plan = p.jload("shots/vj_plan.json")
+        if not plan:
+            raise NeedsUser("no VJ plan yet")
+        bd = plan.get("backdrop") or {}
+        if room:
+            if not bd.get("prompt"):
+                raise NeedsUser("no light show room yet")
+            if idea:
+                try:
+                    p.log(f"asking {brain.who('concept')} for the {room} room: {idea[:100]}")
+                    got = brain.vj_room_variants(bd["prompt"], [room], self.vj_context(p), idea).get(room)
+                    if not got:
+                        p.log("  the model gave no description for this part; using the prompt in the box")
+                    prompt = got or prompt
+                except Exception as e:
+                    if not prompt:
+                        raise
+                    p.log(f"  the model failed ({str(e)[:200]}); using the prompt as written")
+            if not prompt:
+                raise NeedsUser("write how the room looks in this part")
+            bd.setdefault("variants", {})[room] = {"prompt": prompt.strip()[:800]}
+            p.log(f"  {room}: {prompt}")
+            plan["backdrop"] = bd
+        else:
+            if idea:
+                try:
+                    p.log(f"asking {brain.who('concept')} for the room: {idea[:100]}")
+                    prompt = brain.vj_backdrop_prompt(idea, self.vj_context(p)).strip() or prompt
+                    p.log(f"  room: {prompt}")
+                except Exception as e:
+                    if not prompt:
+                        raise
+                    p.log(f"  the model failed ({str(e)[:200]}); using the prompt as written")
+            # a new base room: the variants described the old one, so they are written again for the new one
+            plan["backdrop"] = {"prompt": prompt}
+        self.vj_write(p, plan)
+        self._vj_invalidate(p)
 
     def vj_hero(self, p):
         """The lead model: the one in the saved plan (changed on the plan page), else the one picked at creation."""
@@ -940,6 +1084,7 @@ class Engine:
         for n in notes:
             p.log(f"  vj plan: {n}")
         self.vj_scenes(p, plan, beats, redo, feedback)
+        self.vj_backdrop(p, plan)
         (p.dir / "shots").mkdir(exist_ok=True)
         (p.dir / "shots/vj_plan.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False), encoding="utf-8")
         (p.dir / "shots/vj.json").write_text(json.dumps(vj.spec(plan, beats), indent=1), encoding="utf-8")
@@ -1088,6 +1233,15 @@ class Engine:
 
     def vj_render(self, p, preview):
         """Blender render of shots/vj.json: a low-res preview with the song, or the full-size picture."""
+        plan = p.jload("shots/vj_plan.json") or {}
+        bd = plan.get("backdrop") or {}
+        dirs = [x.get("dir") for x in [bd, *(bd.get("variants") or {}).values()] if x.get("dir")]
+        if not preview and any((p.dir / x / "image.png").exists() and not vj.backdrop_ready(p.dir / x) for x in dirs):
+            # older rooms: same pictures, sharper texture and mesh (same folders); a failure changes the spec
+            self.vj_backdrop(p, plan)
+            beats = p.jload("analysis/beats.json")
+            (p.dir / "shots/vj_plan.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False), encoding="utf-8")
+            (p.dir / "shots/vj.json").write_text(json.dumps(vj.spec(plan, beats), indent=1), encoding="utf-8")
         self.comfy(p, "stop")   # free the GPU (and the local LLM) for Blender
         w, h = vj.VJ_SIZES[self.opts(p)["aspect"]]
         out = f"clips/vj/{'preview' if preview else 'vj'}_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
@@ -1164,6 +1318,8 @@ class Engine:
             args += ["--grade", post["grade"]]
         if post.get("mirror") in MIRRORS[1:]:
             args += ["--mirror", self.mirror_spec(p, post["mirror"])]
+        if post.get("split") in SPLITS[1:]:
+            args += ["--split", self.split_spec(p, post["split"])]
         if post["captions"].get("on"):
             if (p.dir / "lyrics.txt").exists() and (p.dir / "lyrics.txt").read_text(encoding="utf-8").strip():
                 w, h = (int(x) for x in up.split("x")) if up else vj.VJ_SIZES[o["aspect"]] if o["vmode"] == "vj" \
@@ -1174,6 +1330,30 @@ class Engine:
             elif log:
                 p.log("captions: the song has no lyrics, skipped")
         return args
+
+    SPLIT_PATTERN = (2, 3, 2, 1)   # grid per bar of each 4-bar phrase: 4 -> 9 -> 4 -> merged back to one
+
+    def split_spec(self, p, mode):
+        """analysis/split.json {keys: [[t, k]], dur}: in the chosen sections every 4-bar phrase (from the section
+        start) splits into 2x2 on its first downbeat, 3x3 on the next, 2x2, and merges back on the fourth;
+        the last bar of a section is always whole so the next section starts clean."""
+        beats = p.jload("analysis/beats.json")
+        loud = lambda sec: (("chorus" in sec["name"].lower().replace("-", "") and "pre" not in sec["name"].lower())
+                            or sec.get("mean_energy", 0) >= 0.6)
+        keys, cur = [], 1
+        for sec in beats["sections"]:
+            on = mode == "all" or loud(sec)
+            bars = [b for b in beats["bars"] if b.get("section_index") == sec["index"] and b["end"] - b["start"] > 0.2]
+            for n, b in enumerate(bars):
+                k = self.SPLIT_PATTERN[n % 4] if on and n < len(bars) - 1 else 1
+                if k != cur:
+                    keys.append([round(b["start"], 3), k])
+                    cur = k
+        if cur != 1:
+            keys.append([round(beats["duration"], 3), 1])
+        dur = min(0.25, 0.5 * 60.0 / max(60.0, beats.get("tempo_bpm") or 120))   # half a beat, at most 0.25 s
+        p.jsave("analysis/split.json", {"keys": keys, "dur": round(dur, 3)})
+        return "analysis/split.json"
 
     def mirror_spec(self, p, mode):
         """analysis/mirror.json: [start, end, lr|quad] on the song timeline; auto = quad (kaleidoscope) in choruses
@@ -1740,6 +1920,77 @@ class Engine:
         if rc != 0:
             raise RuntimeError("Suno download failed (see the log)")
         self._song_ready(s, {"source": "suno", "clip_id": clip_id})
+
+    REMIX_DEFAULT_STYLE = ("club remix, punchy four-on-the-floor drums, deep sub bass, warm synth chords, "
+                           "bright plucks, energetic, modern production")
+
+    def song_remix(self, s, new_seed=False):
+        """Sample remix (scripts/remix.py): vocal samples cut from the uploaded recording over a new YuE2 backing
+        at the recording's tempo and key. The samples are cut once per source; a new seed only redoes the backing
+        and the mix."""
+        st = s.load()
+        rx = st.get("remix") or {}
+        if not rx.get("source"):
+            raise NeedsUser("upload the recording to remix first")
+        if new_seed:
+            st = s.set(seed=st["seed"] + 1)
+        s.set(status="generating", msg="", needs=None)
+        suno = rx.get("via") == "suno"
+        if not suno:
+            self.comfy(s, "stop")   # Demucs and YuE2 want the GPU
+        if not suno and (rx.get("prepped") != rx["source"] or not (s.dir / "remix/samples.json").exists()):
+            s.log("remix: separating the recording and picking vocal samples (about 1 minute)...")
+            lines = []
+            self.sh(s, [SCRIPTS / "remix.py", "prep", "--source", rx["source"]], capture=lines)
+            info = self._tagged(lines, "REMIX_INFO") or {}
+            rx = s.update(lambda x: x["remix"].update(info=info, prepped=rx["source"]))["remix"]
+        info = rx.get("info") or {}
+        if not st["style"].strip():
+            try:
+                s.log(f"asking {brain.who('song')} for the backing's style...")
+                r = brain.remix_style(st.get("brief") or "", st.get("genre"),
+                                      dict(info, name=Path(rx["source"]).stem), suno=suno)
+                style = r["style"].strip() or self.REMIX_DEFAULT_STYLE
+                if r.get("title") and not st.get("title_custom"):
+                    s.set(title=r["title"].strip()[:80])
+            except Exception as e:
+                s.log(f"  the model failed ({str(e)[:160]}); a default club style")
+                style = (st.get("genre") or {}).get("style") or self.REMIX_DEFAULT_STYLE
+            st = s.set(style=style)
+            s.log(f"  backing style: {style}")
+        if suno:   # Suno cover: the upload in the new style, its transcribed lyrics sung to keep the vocals
+            lines = []
+            rc = self.sh(s, [SCRIPTS / "suno_music.py", "--root", ".", "cover", rx["source"], "--style", st["style"],
+                             "--title", st["title"] or "Remix"], check=False, capture=lines)
+            run = self._tagged(lines, "SUNO_RUN")
+            if run:
+                s.set(suno=run)
+            if rc == 3:
+                return self._song_needs(s, lines)
+            if rc != 0:
+                why = next((l.strip() for l in reversed(lines) if "Suno could not" in l or "Suno's" in l), "")
+                if "copyright" in why.lower():
+                    raise RuntimeError("Suno refused the upload: it matched copyrighted music (Suno blocks covers of "
+                                       "commercial recordings). Use audio you made or own, or the local sample remix.")
+                raise RuntimeError(f"the Suno cover failed: {why}" if why else "the Suno cover failed (see the log)")
+            s.set(status="needs", needs={"reason": "pick"}, msg="pick")
+            s.log("Suno made the cover takes: listen on suno.com, then pick one on the song page")
+            return
+        tags = [t for t in (f"{info['bpm']:.0f} BPM" if info.get("bpm") else "", info.get("key") or "", "instrumental")
+                if t and t.lower() not in st["style"].lower()]
+        full = ", ".join([st["style"].strip().rstrip(",")] + tags)
+        s.log(f"remix: the backing with YuE2 (about 2 minutes): {full}")
+        t0 = time.time() - 2
+        self.sh(s, [SCRIPTS / "gen_music.py", "--root", ".", "--id", "remix_backing", "--style", full,
+                    "--seed", st["seed"], "--instrumental"] + studio.yue_flags(st.get("yue"), True), check=False)
+        song = s.dir / "audio/song.wav"
+        if not song.exists() or song.stat().st_mtime < t0:
+            raise RuntimeError("YuE2 produced no backing (see the log)")
+        self.sh(s, [SCRIPTS / "remix.py", "mix", "--backing", "audio/song.wav"])
+        rep = s.dir / "remix/remix.json"
+        if rep.exists():
+            s.update(lambda x: x["remix"].update(report=json.loads(rep.read_text(encoding="utf-8"))))
+        self._song_ready(s, {"source": "remix", "seed": st["seed"]})
 
     def song_import(self, s, path, clip_id=None):
         self.sh(s, [SCRIPTS / "suno_music.py", "--root", ".", "import", path])

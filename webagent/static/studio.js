@@ -3,7 +3,7 @@
 let tab = "create", curSong = null, songData = null, songKey = "", libSongs = [], genres = { categories: [] };
 
 const SONG_STATUS = { drafting: "Claude 写歌词中", draft: "草稿", generating: "生成中", needs: "等待你处理", ready: "可用", error: "出错" };
-const ENGINE_LABEL = { yue2: "本地 YuE2", suno: "Suno", upload: "导入的文件" };
+const ENGINE_LABEL = { yue2: "本地 YuE2", suno: "Suno", upload: "导入的文件", remix: "采样 Remix" };
 const SF = (p) => `/songfiles/${curSong}/${p}`;
 const fmtDur = (s) => s ? `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}` : "";
 
@@ -241,6 +241,63 @@ function bindSettings(V, changed, save) {
   };
 }
 
+// Suno's takes (a generation or a cover): listen on suno.com, pick one; download it (credit) or import it
+function sunoClips(st, d, working, cur0) {
+  let h2 = "";
+  const clips = st.suno?.clips || [];
+  if (clips.length) {
+    const credits = sunoInfo?.signed_in ? sunoInfo.download_credits : null;
+    const canDownload = credits > 0, pick = st.suno?.pick;
+    h2 += `<div class="label">${t("Suno 生成的 2 首：先在 suno.com 试听，再选一首")}</div>
+      <p class="muted small">${credits == null ? t("正在读取下载额度…")
+        : canDownload ? t("你有 {0} 个下载额度：选中的那首由应用下载（消耗 1 个）。", credits)
+        : t("你的 Suno 账户没有下载额度（免费版）：选中后在 suno.com 自己下载 MP3，再导入到这首歌。")}</p><div class="clips">` + clips.map((c) => {
+      const used = cur0.source === "suno" && cur0.clip_id === c.id && d.has_audio;
+      const picked = !used && pick === c.id && !canDownload;
+      const btn = used ? `<span class="badge ok">${t("正在使用")}</span>` : c.status !== "complete" ? `<span class="muted">${esc(c.status)}</span>`
+        : canDownload ? `<button class="primary" data-sdl="${esc(c.id)}" ${working ? "disabled" : ""}>${t("用这首（下载，消耗 1 个下载额度）")}</button>`
+        : picked ? `<button data-unpick="1" class="link">${t("换一首")}</button>`
+        : `<button data-pick="${esc(c.id)}" ${working || credits == null ? "disabled" : ""}>${t("选这首")}</button>`;
+      return `<div class="clip ${used || picked ? "chosen" : ""}">${c.cover ? `<img src="${esc(c.cover)}" alt="">` : ""}<div style="flex:1">
+        <b>${esc(c.title || c.id.slice(0, 8))}</b> <span class="muted">${c.duration ? fmtDur(c.duration) : ""}</span><br>
+        ${c.song_url ? `<a href="${esc(c.song_url)}" target="_blank" rel="noopener">${t("在 suno.com 试听 ↗")}</a>` : ""} ${btn}
+        ${picked ? `<div class="importbox">
+          <ol><li>${t("在 suno.com 打开这首（上面的链接）→ 「⋯」→ 下载 → MP3")}</li>
+            <li>${t("选择下载好的文件，导入到这首歌：")}</li></ol>
+          <input type="file" data-impclip="${esc(c.id)}" accept="audio/*,.mp3,.wav,.flac,.m4a,.ogg">
+          <p class="muted small">${t("如果 suno.com 也不让你下载这首，免费版就只能在线听；可以换 YuE2 本地生成。")}</p></div>` : ""}</div></div>`;
+    }).join("") + `</div>`;
+  }
+  return h2;
+}
+
+// sample remix: vocal samples cut from the upload over a new YuE2 backing (scripts/remix.py)
+function remixPanel(st, d, working) {
+  const rx = st.remix || {}, info = rx.info || {}, rep = rx.report || {}, suno = rx.via === "suno";
+  const used = {};
+  (rep.placed || []).forEach((p) => used[p.sample] = (used[p.sample] || 0) + 1);
+  const NAMES = { hook: t("副歌 hook（重复最多的一句）"), chop: t("切片（用来做 stutter 连打）") };
+  const samples = (info.samples || []).map((x) => `<div class="rmxs"><b>${esc(NAMES[x.name] || t("乐句 {0}", x.name.replace("phrase", "")))}</b>
+      <span class="muted small">${t("原曲第 {0}–{1} 小节", x.bar + 1, x.bar + x.bars)}${used[x.name] ? " · " + t("用了 {0} 次", used[x.name]) : ""}</span>
+      <audio controls preload="none" src="${SF("remix/samples/" + x.name + ".wav")}"></audio></div>`).join("");
+  let h = `<div class="edit"><div class="kv">
+      <div>${t("标题")}</div><input id="s_title" value="${esc(st.title)}">
+      <div>${t("原音频")}</div><div class="muted">${esc((rx.source || "").split("/").pop())}${info.bpm ? ` · ${info.bpm} BPM · ${esc(info.key)}` : ""}
+        ${rep.backing ? ` → ${t("新伴奏")} ${rep.backing.bpm} BPM · ${esc(rep.backing.key)}${rep.semitones ? ` · ${t("人声移调 {0} 半音", (rep.semitones > 0 ? "+" : "") + rep.semitones)}` : ""}` : ""}</div>
+      <div>${t("做法")}</div><select id="s_rxvia" ${working ? "disabled" : ""}>
+        <option value="local" ${suno ? "" : "selected"}>${t("本地采样 Remix（人声采样 + YuE2 新伴奏）")}</option>
+        <option value="suno" ${suno ? "selected" : ""}>${t("Suno 翻唱（上传到 Suno，按新风格重新演唱，消耗积分）")}</option></select>
+      <div>${t("想要的风格")}</div><textarea id="s_brief" rows="2" placeholder="${esc(t("例如：深夜 deep house，温暖的贝斯，钢琴和弦"))}">${esc(st.brief)}</textarea></div>
+    <div class="label">${suno ? t("翻唱曲风（英文，给 Suno）") : t("伴奏曲风（英文，给 YuE2）")} <span class="muted small">${t("清空后，下次生成时由模型按上面的描述重写")}</span></div>
+    <textarea id="s_style" rows="2">${esc(st.style)}</textarea>
+    ${samples && !suno ? `<div class="label">${t("从原音频切出的人声采样")}</div><div class="rmxsamples">${samples}</div>` : ""}
+    ${suno ? sunoClips(st, d, working, st.current || {}) : ""}
+    <p class="muted small">${suno ? t("做法：把原音频上传到你的 Suno 曲库（Suno 会识别歌词），再用新风格翻唱并唱同样的歌词，一次出 2 首；在 suno.com 试听后选一首。上传会把这段音频交给 Suno，只用你有权使用的音频。") : t("做法：Demucs 拆出原曲人声 → 找出重复最多的 hook 和其他乐句 → YuE2 按原曲速度和调性生成新的纯音乐伴奏 → 人声按新伴奏的小节对齐、变速移调（保留音色）→ 副歌放 hook，主歌放乐句，过渡放连打。只用你有权使用的音频。")}</p></div>
+    <p class="muted small">${t("Remix 功能已下架：这首歌保留可听、可用来做 MV，但不能再重新生成。")}</p>
+    <div class="actions"><button id="s_save">${t("保存修改")}</button>`;
+  return h;
+}
+
 function renderSong() {
   const d = songData, st = d.state, V = $("#songview");
   const working = d.busy || ["drafting", "generating"].includes(st.status);
@@ -265,11 +322,12 @@ function renderSong() {
       (cur0.source && cur0.source !== "yue2" ? ` · ${t("无乐谱，MV 分析只按音频切小节/段落")}` : ` · ${t("带乐谱（小节/段落更准）")}`) + `</p>`;
   }
   if (st.status === "drafting") h += `<p class="muted">${t("Claude 正在根据描述写歌名、曲风和歌词…")}</p>`;
-  if (st.status === "generating") h += `<p class="muted">${st.engine === "suno" ? t("Suno 生成中（一次 2 首，约 1–3 分钟）…") : st.engine === "upload" ? t("导入中…") : t("YuE2 生成中（约 2–4 分钟，会先关闭 ComfyUI）…")}</p>`;
+  if (st.status === "generating") h += `<p class="muted">${st.engine === "suno" ? t("Suno 生成中（一次 2 首，约 1–3 分钟）…") : st.engine === "upload" ? t("导入中…") : st.engine === "remix" ? t("Remix 生成中：拆人声和挑采样约 1 分钟，YuE2 伴奏约 2 分钟，混音约 20 秒…") : t("YuE2 生成中（约 2–4 分钟，会先关闭 ComfyUI）…")}</p>`;
   if (st.status === "needs") h += `<div class="issues">${esc(st.needs ? t(SONG_NEEDS[st.needs.reason] || "Suno 无法下载这首歌（{0}）：请在 suno.com 自己下载后导入。", st.needs.reason) : st.msg)}</div>`;
   if (st.status === "error") h += `<div class="issues">${esc(st.msg)}</div>`;
 
-  if (st.engine !== "upload") {
+  if (st.engine === "remix") h += remixPanel(st, d, working);
+  else if (st.engine !== "upload") {
     h += `<div class="edit"><div class="kv">
       <div>${t("标题")}</div><input id="s_title" value="${esc(st.title)}">
       <div>${t("引擎")}</div><select id="s_engine"><option value="yue2">${t("本地 YuE2")}</option><option value="suno">Suno</option></select>
@@ -286,30 +344,7 @@ function renderSong() {
     // Suno makes 2 takes per generation: listen on suno.com (clips carry no playable audio of their own), pick one.
     // With download credits the app downloads it (1 credit, after you confirm); without (Free plan) you download it
     // on suno.com and import the file into this song.
-    const clips = st.suno?.clips || [];
-    if (clips.length) {
-      const credits = sunoInfo?.signed_in ? sunoInfo.download_credits : null;
-      const canDownload = credits > 0, pick = st.suno?.pick;
-      h += `<div class="label">${t("Suno 生成的 2 首：先在 suno.com 试听，再选一首")}</div>
-        <p class="muted small">${credits == null ? t("正在读取下载额度…")
-          : canDownload ? t("你有 {0} 个下载额度：选中的那首由应用下载（消耗 1 个）。", credits)
-          : t("你的 Suno 账户没有下载额度（免费版）：选中后在 suno.com 自己下载 MP3，再导入到这首歌。")}</p><div class="clips">` + clips.map((c) => {
-        const used = cur0.source === "suno" && cur0.clip_id === c.id && d.has_audio;
-        const picked = !used && pick === c.id && !canDownload;
-        const btn = used ? `<span class="badge ok">${t("正在使用")}</span>` : c.status !== "complete" ? `<span class="muted">${esc(c.status)}</span>`
-          : canDownload ? `<button class="primary" data-sdl="${esc(c.id)}" ${working ? "disabled" : ""}>${t("用这首（下载，消耗 1 个下载额度）")}</button>`
-          : picked ? `<button data-unpick="1" class="link">${t("换一首")}</button>`
-          : `<button data-pick="${esc(c.id)}" ${working || credits == null ? "disabled" : ""}>${t("选这首")}</button>`;
-        return `<div class="clip ${used || picked ? "chosen" : ""}">${c.cover ? `<img src="${esc(c.cover)}" alt="">` : ""}<div style="flex:1">
-          <b>${esc(c.title || c.id.slice(0, 8))}</b> <span class="muted">${c.duration ? fmtDur(c.duration) : ""}</span><br>
-          ${c.song_url ? `<a href="${esc(c.song_url)}" target="_blank" rel="noopener">${t("在 suno.com 试听 ↗")}</a>` : ""} ${btn}
-          ${picked ? `<div class="importbox">
-            <ol><li>${t("在 suno.com 打开这首（上面的链接）→ 「⋯」→ 下载 → MP3")}</li>
-              <li>${t("选择下载好的文件，导入到这首歌：")}</li></ol>
-            <input type="file" data-impclip="${esc(c.id)}" accept="audio/*,.mp3,.wav,.flac,.m4a,.ogg">
-            <p class="muted small">${t("如果 suno.com 也不让你下载这首，免费版就只能在线听；可以换 YuE2 本地生成。")}</p></div>` : ""}</div></div>`;
-      }).join("") + `</div>`;
-    }
+    h += sunoClips(st, d, working, cur0);
     const gen = d.has_audio || st.runs.length ? (st.engine === "suno" ? t("重新生成（消耗 Suno 积分）") : t("换种子重新生成")) : (st.engine === "suno" ? t("用 Suno 生成（消耗 Suno 积分）") : t("用 YuE2 生成"));
     h += `<div class="actions"><button id="s_save">${t("保存修改")}</button>
       <button id="s_draft" ${working || !(st.brief || st.genre) ? "disabled" : ""}>${t("让 Claude 重写歌词")}</button>
@@ -330,8 +365,10 @@ function renderSong() {
 
   let styleCustom = !!st.style_custom;
   const fields = () => {
-    const o = { title: $("#s_title").value, lyrics: $("#s_lyrics").value };
-    if ($("#s_style")) Object.assign(o, { style: $("#s_style").value, brief: $("#s_brief").value, engine: $("#s_engine").value,
+    const o = { title: $("#s_title").value };
+    if ($("#s_lyrics")) o.lyrics = $("#s_lyrics").value;
+    if (st.engine === "remix") Object.assign(o, { style: $("#s_style").value, brief: $("#s_brief").value });
+    else if ($("#s_style")) Object.assign(o, { style: $("#s_style").value, brief: $("#s_brief").value, engine: $("#s_engine").value,
       instrumental: $("#s_inst").checked, settings: readSettings(), style_custom: styleCustom });
     if ($("#y_seed")) Object.assign(o, { yue: readYue(), seed: Number($("#y_seed").value) || 0 });
     const gsel = $("#s_genre")?.value;   // "" clears; an id no longer in the list keeps the stored category
@@ -410,6 +447,17 @@ function renderSong() {
     songKey = ""; refreshSong();
   });
   $("#s_delete").onclick = () => deleteItem("song", st.id, st.title);
+  if ($("#s_rxvia")) $("#s_rxvia").onchange = async (e) => {
+    await api(`/api/songs/${curSong}`, { remix_via: e.target.value }); songKey = ""; refreshSong();
+  };
+  if ($("#s_remix")) $("#s_remix").onclick = async () => {
+    const suno = st.remix?.via === "suno";
+    if (suno && !confirm(t("把这段音频上传到你的 Suno 账户并生成 2 首翻唱？会消耗 Suno 积分。"))) return;
+    const b = $("#s_remix"); b.disabled = true;
+    try { await save(); await api(`/api/songs/${curSong}/run`, { task: "remix", new_seed: !suno && (d.has_audio || st.runs.length > 0) }); }
+    catch (e) { b.disabled = false; return alert(t("没有开始：{0}", e.message || e)); }
+    songKey = ""; refreshSong();
+  };
   const runCover = async (b, prompt) => {
     b.disabled = true;
     try { await api(`/api/songs/${curSong}/run`, { task: "cover", prompt }); }
@@ -433,7 +481,7 @@ function renderSong() {
     setTimeout(() => $("#nbrief").focus(), 50);
   };
   V.querySelectorAll("[data-openp]").forEach((a) => a.onclick = (e) => { e.preventDefault(); select(a.dataset.openp); });
-  if (st.engine === "suno") {
+  if (st.engine === "suno" || st.remix?.via === "suno") {
     const known = sunoInfo != null;   // the take buttons depend on the download credits: redraw once they are known
     loadSuno(false).then(() => { if (!known && (st.suno?.clips || []).length) { songKey = ""; refreshSong().catch(() => {}); } });
   }

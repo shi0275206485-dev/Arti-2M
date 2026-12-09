@@ -3,14 +3,14 @@
 // on the server and marks preview / render / final cut as out of date.
 const VJ_TPL_LABEL = { particles: "粒子星云", orbit: "几何轨道", helix: "DNA 螺旋", terrain: "合成波山脉",
   cubes: "漂浮方块", spectrum: "环形频谱", tunnel: "霓虹隧道", grid: "LED 方块阵列", lasers: "激光秀", warp: "超空间跃迁",
-  trail: "频谱拖尾雕塑", custom: "自定义场景" };
+  trail: "频谱拖尾雕塑", custom: "自定义场景", lightshow: "灯光秀（伪3D场景）" };
 const VJ_SHAPE_LABEL = { triangle: "三角隧道", ribbon: "扭转丝带", circle: "圆形隧道", square: "方形隧道" };
 const VJ_EL_LABEL = { model: "3D 模型", points: "光点", cubes: "方块", streaks: "光线", rings: "光环", wire: "线框体", beams: "激光",
   terrain: "山脉", sun: "太阳", bars: "频谱条", trail: "频谱拖尾", floor: "LED 地板", image: "图片马赛克" };
 const VJ_CAM_LABEL = { orbit: "环绕", push: "推近", drift: "摇摆" };
 // lead model (plan.hero): every "hero" row shows it in the centre; the row picks its surroundings, finish and motion
 VJ_TPL_LABEL.hero = "主角场景";
-const VJ_ENV_LABEL = { nebula: "星尘", halo: "线框光环", rings: "霓虹圆环", sun: "复古太阳", cubes: "方块漂浮", spectrum: "环形频谱",
+const VJ_ENV_LABEL = { stage: "黑暗舞台（灯光秀）", nebula: "星尘", halo: "线框光环", rings: "霓虹圆环", sun: "复古太阳", cubes: "方块漂浮", spectrum: "环形频谱",
   warp: "光速穿梭", lasers: "激光", crown: "分身环绕", trail: "频谱拖尾隧道" };
 const VJ_MAT_LABEL = { original: "原贴图", chrome: "镜面铬", dark_metal: "暗金属", glossy: "亮漆", neon_rim: "霓虹描边", glow: "发光体" };
 const VJ_MOT_LABEL = { spin: "左右摆动", float: "漂浮", breathe: "呼吸", still: "静止", tumble: "翻转" };
@@ -71,11 +71,33 @@ function renderVj() {
   const tpls = [...(plan.hero ? ["hero"] : []), ...Object.keys(data.vj.templates), "custom"];
   const opt = (list, val, lab) => list.map((k) => `<option value="${k}" ${k === val ? "selected" : ""}>${esc(t(lab[k] || k))}</option>`).join("");
   const ready = vjModels.filter((m) => !m.status), lead = ready.find((m) => m.id === plan.hero);
-  let h = `<div class="vjlead">${lead && lead.thumb ? `<img src="/modelfiles/${encodeURIComponent(lead.id)}/thumb.jpg">` : ""}
+  const show = plan.kind === "lightshow" || plan.rows.some((r) => r.template === "lightshow");
+  const bd = plan.backdrop || {};
+  const rl = data.vj.room_labels || {}, roomName = (k) => k ? t(rl[k] || k) : t("原始场景");
+  const usedBy = (k) => plan.rows.filter((r) => r.template === "lightshow" && (r.room || "") === k).map((r) => `${r.first_bar}–${r.last_bar}`).join(", ");
+  let h = show ? `<div class="vjbackdrop">
+      ${bd.dir ? `<img src="${F(bd.dir + "/image.png")}" title="${esc(t("灯光秀的场景（伪3D背景）"))}">` : `<div class="muted">${t("场景还没生成：保存方案时生成。")}</div>`}
+      <div class="col" style="flex:1;min-width:280px">
+        <b>${t("灯光秀场景")} · ${roomName("")}</b> <span class="muted small">${usedBy("") ? t("小节") + " " + esc(usedBy("")) : ""}</span>
+        <span class="muted small">${t("一张空场景图转成伪3D，全程黑暗，隐藏的灯随节奏照亮墙、柱子、地面、窗户和中央的标志；安静段少量灯慢慢走，高能段两组灯快切 + 频闪，drop 全亮。主歌、副歌等每种段落用同一个房间换一套材质（下面），前奏 / 尾奏用原始场景；换场景都在黑场里切。")}</span>
+        <textarea id="vjbdprompt" rows="3" placeholder="${esc(t("场景提示词（英文，描述空的室内空间）"))}">${esc(bd.prompt || "")}</textarea>
+        <div class="row"><input id="vjbdidea" placeholder="${esc(t("一句话换场景，例如：哥特教堂、废弃地铁站、未来机库"))}" style="flex:1;min-width:220px">
+          <button id="vjbdgo" ${data.vj.busy ? "disabled" : ""}>${data.vj.busy ? t("正在生成场景…（约 1.5 分钟，见下方日志）") : t("重新生成场景")}</button></div>
+        ${bd.variants ? `<span class="muted small">${t("换原始场景后，各段落的变体会按新房间重新生成。")}</span>` : ""}
+      </div></div>
+    ${Object.entries(bd.variants || {}).map(([k, v]) => `<div class="vjbackdrop vjvariant" data-room="${esc(k)}">
+      ${v.dir ? `<img src="${F(v.dir + "/image.png")}">` : `<div class="muted">${t("还没生成：保存方案时生成（约 1 分钟）。")}</div>`}
+      <div class="col" style="flex:1;min-width:280px">
+        <b>${esc(roomName(k))}</b> <span class="muted small">${usedBy(k) ? t("小节") + " " + esc(usedBy(k)) : t("没有段落用它")}</span>
+        <textarea data-vprompt rows="3" placeholder="${esc(t("这个段落的房间（英文：同一个房间，换材质）"))}">${esc(v.prompt || "")}</textarea>
+        <div class="row"><input data-videa placeholder="${esc(t("一句话改，例如：长满藤蔓、全是镜面瓷砖、红砖教堂风"))}" style="flex:1;min-width:220px">
+          <button data-vgo ${data.vj.busy ? "disabled" : ""}>${data.vj.busy ? t("正在生成场景…（约 1 分钟，见下方日志）") : t("重新生成这个场景")}</button></div>
+      </div></div>`).join("")}` : "";
+  h += (show && !plan.hero) ? "" : `<div class="vjlead">${lead && lead.thumb ? `<img src="/modelfiles/${encodeURIComponent(lead.id)}/thumb.jpg">` : ""}
     <label>${t("主角模型")} <select id="vjhero"><option value="">${t("不用主角（纯抽象）")}</option>
     ${ready.map((m) => `<option value="${esc(m.id)}" ${m.id === plan.hero ? "selected" : ""}>${esc(m.name)}</option>`).join("")}</select></label>
-    <span class="muted small">${plan.hero ? t("「主角场景」的段落里主角在画面中央；换主角后保存即可。") : t("选一个模型做主角，让它贯穿整首。")}</span></div>
-    <p class="muted">${esc(plan.idea || "")}</p>
+    <span class="muted small">${plan.hero ? t("「主角场景」的段落里主角在画面中央；换主角后保存即可。") : t("选一个模型做主角，让它贯穿整首。")}</span></div>`;
+  h += `<p class="muted">${esc(plan.idea || "")}</p>
     <div class="boardbar"><input id="vjchat" placeholder="${esc(t("一句话让模型改方案，例如：副歌更炸，整体换成红橙色"))}" style="flex:1;min-width:260px">
     <button id="vjchatgo">${t("让模型改")}</button>
     <label class="row">${t("背景")} <input type="color" id="vjbg" value="${esc(plan.background || "#05020c")}"></label></div>
@@ -90,6 +112,12 @@ function renderVj() {
       <td><select data-k="camera">${opt(cams, r.camera, VJ_CAM_LABEL)}</select></td>
       <td>${r.last_bar > r.first_bar ? `<button data-split title="${esc(t("从中间拆成两段"))}">✂</button>` : ""}${i > 0 ? `<button data-merge title="${esc(t("并入上一段"))}">⤒</button>` : ""}</td></tr>`;
     if (r.template === "custom") h += vjCustomRow(r, i);
+    if (r.template === "lightshow" && bd.prompt) {
+      const keys = [...new Set(["", ...Object.keys(bd.variants || {}), ...Object.keys(rl)])];
+      h += `<tr class="vjcustom" data-h="${i}"><td></td><td colspan="8"><div class="row">
+        <label>${t("场景")} <select data-hk="room">${keys.map((k) => `<option value="${esc(k)}" ${k === (r.room || "") ? "selected" : ""}>${esc(roomName(k))}${k && !(bd.variants || {})[k] ? " " + t("（保存时生成）") : ""}</option>`).join("")}</select></label>
+        <span class="muted small">${t("同一种段落用同一个场景；换成还没有的场景，保存时由模型写材质并生成。")}</span></div></td></tr>`;
+    }
     if (r.template === "trail") h += `<tr class="vjcustom" data-h="${i}"><td></td><td colspan="8"><div class="row">
       <label>${t("形状")} <select data-hk="shape">${opt(data.vj.trail_shapes || [], r.shape, VJ_SHAPE_LABEL)}</select></label>
       <span class="muted small">${t("每一刻的频谱是一圈方块，越早的越远并扭转；镜头选「推近」时从隧道里面往里看。")}</span></div></td></tr>`;
@@ -123,7 +151,7 @@ function renderVj() {
     };
     tr.querySelectorAll("[data-k=template]").forEach((el) => el.addEventListener("change", () => {
       if (r.template === "custom" && !r.custom_idea) r.custom_idea = "";
-      if (r.template === "hero") { r.env ||= "nebula"; r.material ||= "original"; r.hero_motion ||= "spin"; }
+      if (r.template === "hero") { r.env ||= "stage"; r.material ||= "original"; r.hero_motion ||= "spin"; }
       if (r.template === "trail") r.shape ||= "triangle";
       renderVj();
     }));
@@ -151,14 +179,33 @@ function renderVj() {
       r.acts = [...tr.querySelectorAll("[data-act]:checked")].map((x) => x.dataset.act); touch(); $("#vjsave").disabled = false;
     });
   });
-  $("#vjhero").onchange = (e) => {
+  $("#vjbdgo") && ($("#vjbdgo").onclick = async () => {
+    if (vjEdit.dirty) return alert(t("先保存方案，再换场景。"));
+    const idea = $("#vjbdidea").value.trim(), prompt = $("#vjbdprompt").value.trim();
+    if (!idea && !prompt) return;
+    try { await api(`/api/projects/${cur}/vj/backdrop`, idea ? { idea } : { prompt }); }
+    catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
+    $("#vjbdgo").disabled = true; $("#vjbdgo").textContent = t("正在生成场景…（约 1.5 分钟，见下方日志）");
+  });
+  box.querySelectorAll(".vjvariant").forEach((el) => {
+    const go = el.querySelector("[data-vgo]");
+    go.onclick = async () => {
+      if (vjEdit.dirty) return alert(t("先保存方案，再换场景。"));
+      const room = el.dataset.room, idea = el.querySelector("[data-videa]").value.trim(), prompt = el.querySelector("[data-vprompt]").value.trim();
+      if (!idea && !prompt) return;
+      try { await api(`/api/projects/${cur}/vj/backdrop`, idea ? { idea, room, prompt } : { prompt, room }); }
+      catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
+      go.disabled = true; go.textContent = t("正在生成场景…（约 1 分钟，见下方日志）");
+    };
+  });
+  $("#vjhero") && ($("#vjhero").onchange = (e) => {
     plan.hero = e.target.value || null;
     // a new lead with no lead scenes yet: offer to put it in every part (surroundings from each part's template)
     if (plan.hero && !plan.rows.some((r) => r.template === "hero") && confirm(t("把所有段落都换成主角场景？（每段按原模板换成对应的主角环境）"))) {
       plan.rows.forEach((r) => Object.assign(r, { template: "hero", env: VJ_TPL_ENV[r.template] || "nebula", material: r.material || "original", hero_motion: r.hero_motion || "spin" }));
     }
     touch(); renderVj();
-  };
+  });
   $("#vjbg").oninput = (e) => { plan.background = e.target.value; touch(); $("#vjsave").disabled = false; };
   $("#vjundo") && ($("#vjundo").onclick = () => { vjEdit = null; initVj(); });
   $("#vjsave").onclick = async () => {

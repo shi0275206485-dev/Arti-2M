@@ -297,6 +297,12 @@ button.danger:hover:not(:disabled) { background:var(--bad); color:#fff; }
 .heroc img, .heroc .vjmnothumb { width:96px; height:96px; object-fit:cover; border-radius:8px; background:#000; }
 .heroc.on { border-color:#8a7bff; box-shadow:0 0 0 2px #8a7bff55; }
 .heroc span { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.vjbackdrop { display:flex; gap:14px; align-items:flex-start; flex-wrap:wrap; margin-bottom:10px; }
+.vjbackdrop img { width:320px; max-width:100%; border-radius:8px; background:#000; }
+.vjbackdrop .col { display:flex; flex-direction:column; gap:6px; }
+.vjbackdrop textarea { width:100%; }
+.vjvariant { padding-left:18px; border-left:3px solid var(--line, #333); }
+.vjvariant img { width:240px; }
 .vjlead { display:flex; align-items:center; gap:12px; margin-bottom:8px; flex-wrap:wrap; }
 .vjlead img { width:64px; height:64px; border-radius:8px; object-fit:cover; background:#000; }
 
@@ -308,3 +314,9 @@ button.danger:hover:not(:disabled) { background:var(--bad); color:#fff; }
 .rigdot.eye { border-color:#ff3355; }
 .rigdot.mouth { border-color:#33ff88; }
 .rigedit .col { display:flex; flex-direction:column; gap:8px; }
+
+/* sample remix: the vocal samples cut from the upload */
+.rmxsamples { display: grid; gap: 6px; margin: 4px 0 8px; }
+.rmxs { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.rmxs audio { height: 30px; flex: 1; min-width: 220px; }
+label.btn.disabled { opacity: .5; pointer-events: none; }

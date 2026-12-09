@@ -318,6 +318,38 @@ def song_draft(brief, engine="YuE2", instrumental=False, genre=None, settings=No
     return r
 
 
+# ---------------------------------------------------------------- sample remix
+REMIX_SCHEMA = _obj({"title": S, "style": S})
+
+
+def remix_style(brief, genre, src, suno=False):
+    """The new backing track of a sample remix: YuE2 style tags (English) from the user's words / category and
+    the uploaded recording's tempo and key, plus a title. The backing is instrumental; the vocals are samples.
+    suno: the style of a Suno cover instead (the whole song, its vocals included)."""
+    if suno:
+        system = """You write the style for a Suno cover of the user's uploaded recording: Suno re-performs the
+whole song (melody and lyrics kept) in the new style. Write:
+- style: Suno style tags in English, comma-separated (genre, vocal style, instruments, mood, energy), 6-14 tags.
+  The user's words may be in Chinese: translate the intent.
+- title: a short title in the user's language, e.g. "<original idea> (Jazz Version)"."""
+        text = (f"Uploaded recording: {src.get('name') or 'a song'}.\n"
+                f"What the user wants: {brief or '(nothing: pick a fresh contrasting style)'}\n"
+                + (f"Category: {genre.get('name')} (typical tags: {genre.get('style') or '-'})\n" if genre else ""))
+        return _call(system, [{"type": "text", "text": text}], REMIX_SCHEMA, effort="low", max_tokens=3000,
+                     task="song")
+    text = (f"Uploaded recording: {src.get('name') or 'a song'}"
+            + (f", {src.get('bpm')} BPM, {src.get('key')}" if src.get("bpm") else "") + ".\n"
+            f"What the user wants the remix to sound like: {brief or '(nothing: pick a fitting club remix style)'}\n"
+            + (f"Category: {genre.get('name')} (typical tags: {genre.get('style') or '-'})\n" if genre else ""))
+    system = """You produce sample-based remixes. The vocal samples come from the uploaded recording; a music model
+makes a NEW instrumental backing track for them. Write:
+- style: the backing's style tags for the music model, in English, comma-separated (genre, drums, bass, synths or
+  instruments, mood, energy), 8-16 tags. Instrumental only: no vocals, no singer, no lyrics words. Do not write a
+  tempo or key (they are added from the recording). The user's words may be in Chinese: translate the intent.
+- title: a short remix title in the user's language, e.g. "<original idea> (House Remix)"."""
+    return _call(system, [{"type": "text", "text": text}], REMIX_SCHEMA, effort="low", max_tokens=3000, task="song")
+
+
 # ---------------------------------------------------------------- song cover art
 COVER_SCHEMA = _obj({"prompt": S, "idea": S})
 COVER_SYSTEM = """You are an album-cover art director. From a song's title, style and lyrics, design ONE striking
@@ -664,8 +696,12 @@ Cameras: {cameras}
 Rules:
 - rows cover every bar of the grid exactly once, in order (first_bar..last_bar inclusive, no gaps, no overlaps).
   Every row has template "hero".
+- "stage" is the home scene: the lead alone in the dark, a light show - stage lights change look in the dark and
+  the framing (wide / close / low / high / profile) cuts in short blackouts between shots, on the bar grid. Use it
+  for most of the song (intro, verses, bridge, outro: at least half the bars) and come back to it; the other envs
+  are add-ons for choruses and drops.
 - Change env at section boundaries; a long section (16+ bars) may be split once at a 4- or 8-bar boundary. Rows
-  are at least 4 bars long, except a short section. No two neighbouring rows with the same env.
+  are at least 4 bars long, except a short section. No two neighbouring rows with the same env, except stage.
 - An arc for the lead across the song: it appears quietly in the intro (calm env, dark_metal or original, float,
   low intensity), shows itself in the verses (original / glossy, spin), is transformed in the choruses and drops
   (chrome or neon_rim; warp / lasers / spectrum; intensity 0.8-1.0, speed 1.2-1.6), the final chorus is the
@@ -681,7 +717,7 @@ Rules:
 VJ_HERO_SCHEMA = _obj({"idea": S, "background": S, "rows": {"type": "array", "items": _obj({
     "first_bar": {"type": "integer"}, "last_bar": {"type": "integer"},
     "template": {"type": "string", "enum": ["hero"]},
-    "env": {"type": "string", "enum": ["nebula", "halo", "rings", "sun", "cubes", "spectrum", "warp", "lasers",
+    "env": {"type": "string", "enum": ["stage", "nebula", "halo", "rings", "sun", "cubes", "spectrum", "warp", "lasers",
                                        "crown", "trail"]},
     "material": {"type": "string", "enum": ["original", "chrome", "dark_metal", "glossy", "neon_rim", "glow"]},
     "hero_motion": {"type": "string", "enum": ["spin", "float", "breathe", "still", "tumble"]},
@@ -826,6 +862,59 @@ draws it, then an image-to-3D model reconstructs it from that single picture.
     if name:
         r["name"] = name
     return r
+
+
+def vj_backdrop_prompt(idea, ctx):
+    """Picture prompt for the light show's room: an empty venue, photographed evenly lit (the lights come later)."""
+    schema = _obj({"prompt": S})
+    system = """You describe the room for a VJ light show. An image model draws it once, a depth model turns the
+picture into 3D, and in the video the room is black until hidden stage lights hit parts of it: walls, pillars,
+windows, a centrepiece, the floor. Write one dense English sentence describing ONLY the empty space:
+- an interior (hall, warehouse, club, church, tunnel, hangar, temple, greenhouse...) seen from the audience straight
+  at the back wall, with a clear floor, back wall, side walls and ceiling structure;
+- strong architecture the lights can pick out: rows of pillars or arches, tall windows or grid panels, ribs,
+  trusses, steps, a stage platform, one striking centrepiece on the back wall (emblem, sculpture, circle, screen
+  frame);
+- materials and colours of the surfaces (light-coloured surfaces catch coloured light best).
+No people, no crowd, no lights switched on, no beams, no fog, no text or letters. Follow the user's idea and the
+song's mood; without an idea, invent a striking venue that suits the song."""
+    text = (f"Song: {ctx.get('title') or ''} ({ctx.get('style') or ''}). "
+            f"User's idea for the visuals: {idea or '(none)'}")
+    return _call(system, [{"type": "text", "text": text}], schema, effort="low", max_tokens=4000,
+                 task="concept")["prompt"]
+
+
+def vj_room_variants(base_prompt, rooms, ctx, idea=""):
+    """The light show's room transformed for each kind of part of the song: {room key: full picture prompt}. The
+    picture is redrawn from the base room's picture (image-to-image), so only the materials / surfaces may change."""
+    schema = _obj({"rooms": {"type": "array", "items": _obj({"room": S, "prompt": S})}})
+    system = """A VJ light show plays in one pseudo-3D room; for each part of the song the room transforms. The image
+model redraws the base room's picture from your description, keeping its layout, so every variant must be THE SAME
+ROOM: the same architecture, the same structures in the same places with the same shapes and sizes, the same
+viewpoint. Change only materials, colours, surface patterns and finishes (stone, tiles, wood, metal panels, glass,
+plaster ribs, moss...). For each requested part write one dense English sentence describing the whole room (floor,
+back wall, centrepiece, pillars / side walls, ceiling structure) in its new materials, naming each structure exactly
+as the base description does.
+- The parts build a journey: verse / pre-chorus calmer and more textured, chorus / drop the most striking, bridge
+  something unexpected (overgrown, ruined, crystalline...). Each part clearly different from the others.
+- Matte surfaces (no mirror or wet floors, no gloss) unless the user's wish asks for mirrors / glass / metal
+  shine: then follow the wish. Light and mid tones, so the coloured stage lights show.
+- Still empty and unlit: no people, no lights switched on, no beams, no fog, no screens, no text or letters."""
+    text = (f"Song: {ctx.get('title') or ''} ({ctx.get('style') or ''}).\nBase room: {base_prompt}\n"
+            f"Parts that need a variant: {', '.join(rooms)}\n"
+            + (f"THE USER'S WISH (it may be in Chinese; it overrides the journey suggestions above): {idea}\n"
+               "Every requested part MUST visibly show this wish in its materials and surfaces, written out in "
+               "English (e.g. vines -> thick green vines and ivy covering the walls and pillars). Do not fall back "
+               "to plain metal or concrete.\n" if idea else ""))
+    out = _call(system, [{"type": "text", "text": text}], schema, effort="low", max_tokens=6000, task="concept")
+    got = [(re.sub(r"[^a-z]", "", str(r.get("room") or "").lower()), (r.get("prompt") or "").strip())
+           for r in out.get("rooms") or []]
+    got = [(k, v) for k, v in got if v]
+    norm = {re.sub(r"[^a-z]", "", k): k for k in rooms}
+    res = {norm[k]: v for k, v in got if k in norm}
+    if not res and len(rooms) == 1 and got:   # one part asked for: its key may come back as "Verse", "pre-chorus"...
+        res = {rooms[0]: got[0][1]}
+    return res
 
 
 PT = _obj({"x": {"type": "number"}, "y": {"type": "number"}})

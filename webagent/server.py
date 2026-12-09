@@ -90,7 +90,7 @@ def projects():
 def create(title: str = Body(...), brief: str = Body(""), mode: str = Body("review"),
            music_source: str | None = Body(None), song_id: str | None = Body(None), cast_ids: list[str] | None = Body(None),
            vmode: str = Body("stage"), style: str | None = Body(None), aspect: str = Body("16:9"), rng: str = Body("full", alias="range"),
-           hero: str | None = Body(None)):
+           hero: str | None = Body(None), vjkind: str | None = Body(None)):
     if mode not in ("review", "auto"):
         raise HTTPException(400, "mode must be review or auto")
     opts = _check_opts({"vmode": vmode, "style": style or None, "aspect": aspect, "range": rng})
@@ -100,6 +100,11 @@ def create(title: str = Body(...), brief: str = Body(""), mode: str = Body("revi
         if vmode != "vj" or not models.get(hero):
             raise HTTPException(400, "unknown lead model")
         opts["hero"] = hero
+    if vjkind:   # VJ: "lightshow" = one pseudo-3D room lit by the music
+        if vmode != "vj" or vjkind != vj.LIGHTSHOW:
+            raise HTTPException(400, "unknown VJ kind")
+        opts["vjkind"] = vjkind
+        opts.pop("hero", None)
     if song_id:
         if not song_obj(song_id).has_audio():
             raise HTTPException(400, "that song has no audio yet")
@@ -187,8 +192,8 @@ def project(pid: str, log_lines: int = 200):
             "labels": engine.VJ_LABELS if is_vj else engine.LABELS,
             "vj": {"plan": p.jload("shots/vj_plan.json"), "templates": vj.TEMPLATES, "cameras": list(vj.CAMERAS),
                    "hero_envs": list(vj.HERO_ENVS), "hero_motions": list(vj.HERO_MOTIONS), "materials": list(vj.MATERIALS),
-                   "hero_acts": list(vj.HERO_ACTS), "trail_shapes": list(vj.TRAIL_SHAPES),
-                   "hero": ENGINE.vj_hero(p) if is_vj else None,
+                   "hero_acts": list(vj.HERO_ACTS), "trail_shapes": list(vj.TRAIL_SHAPES), "room_labels": vj.ROOM_LABELS,
+                   "hero": ENGINE.vj_hero(p) if is_vj else None, "busy": bool(jobs_for(pid)),
                    "sections": [{k: x.get(k) for k in ("index", "name", "start", "end")}
                                 for x in (p.jload("analysis/beats.json") or {}).get("sections", [])],
                    "bars": [[b["index"], b["start"], b["section_index"]]
@@ -308,7 +313,9 @@ def vj_save(pid: str, plan: dict = Body(..., embed=True)):
     except (KeyError, TypeError, ValueError) as e:
         raise HTTPException(400, f"bad row: {e}")
     ENGINE.submit(pid, "vj_save", plan={"idea": str(plan.get("idea") or "")[:500], "hero": vj.clean_hero(plan.get("hero")),
-                                        "background": plan.get("background"), "rows": rows})
+                                        "background": plan.get("background"), "rows": rows,
+                                        **({"kind": vj.LIGHTSHOW} if plan.get("kind") == vj.LIGHTSHOW else {}),
+                                        **({"backdrop": bd} if (bd := vj.clean_backdrop(plan.get("backdrop"))) else {})})
     return {"ok": True}
 
 
@@ -323,6 +330,22 @@ def vj_chat(pid: str, message: str = Body(..., embed=True)):
     if not brain.ready("design"):
         raise HTTPException(400, "no model for the design task (settings)")
     ENGINE.submit(pid, "vj_revise", message=message)
+    return {"ok": True}
+
+
+@app.post("/api/projects/{pid}/vj/backdrop")
+def vj_backdrop(pid: str, prompt: str = Body(""), idea: str = Body(""), room: str = Body("")):
+    """A new room for the light show: the prompt as written, or (idea) the model writes one from the user's words.
+    With room (verse / chorus / ...): only that part's variant of the room."""
+    p = proj(pid)
+    if not ENGINE.is_vj(p) or not p.jload("shots/vj_plan.json"):
+        raise HTTPException(400, "no VJ plan yet")
+    prompt, idea = (prompt or "").strip()[:800], (idea or "").strip()[:1000]
+    if not prompt and not idea:
+        raise HTTPException(400, "write the room prompt or an idea")
+    if room and not vj.ROOM_KEY.match(room):
+        raise HTTPException(400, "bad room")
+    ENGINE.submit(pid, "vj_backdrop", prompt=prompt or None, idea=idea or None, room=room or None)
     return {"ok": True}
 
 
@@ -1182,8 +1205,14 @@ def song_get(sid: str, log_lines: int = 120):
 def song_edit(sid: str, title: str | None = Body(None), style: str | None = Body(None), lyrics: str | None = Body(None),
               engine_: str | None = Body(None, alias="engine"), brief: str | None = Body(None), instrumental: bool | None = Body(None),
               genre: str | None = Body(None), settings: dict | None = Body(None), yue: dict | None = Body(None),
-              style_custom: bool | None = Body(None), seed: int | None = Body(None), suno_pick: str | None = Body(None)):
+              style_custom: bool | None = Body(None), seed: int | None = Body(None), suno_pick: str | None = Body(None),
+              remix_via: str | None = Body(None)):
     so = song_obj(sid)
+    if remix_via is not None:   # sample remix made locally, or a Suno cover; the style is written anew for it
+        if remix_via not in ("local", "suno") or not so.load().get("remix"):
+            raise HTTPException(400, "bad remix_via")
+        if so.load()["remix"].get("via", "local") != remix_via:
+            so.update(lambda st: (st["remix"].__setitem__("via", remix_via), st.__setitem__("style", "")))
     if suno_pick is not None:   # the Suno take the user chose (to download on suno.com and import)
         if suno_pick and not re.fullmatch(r"[0-9a-fA-F-]{8,64}", suno_pick):
             raise HTTPException(400, "bad clip id")
@@ -1238,6 +1267,12 @@ def song_run(sid: str, task: str = Body(...), clip_id: str | None = Body(None), 
             raise HTTPException(400, "prompt too long")
         so.set(cover_error=None)
         ENGINE.submit(f"song:{sid}", "cover", prompt=(prompt or "").strip() or None)
+    elif task == "remix":   # the remix feature was withdrawn (2026-12): its songs stay playable, nothing new is made
+        raise HTTPException(410, "Remix has been withdrawn")
+        if not (so.load().get("remix") or {}).get("source"):
+            raise HTTPException(400, "this song is not a remix")
+        so.set(status="generating", msg="")
+        ENGINE.submit(f"song:{sid}", "remix", new_seed=new_seed)
     elif task == "suno_download":
         if not re.fullmatch(r"[0-9a-fA-F-]{8,64}", clip_id or ""):
             raise HTTPException(400, "bad clip id")
@@ -1299,6 +1334,22 @@ async def song_import(request: Request, name: str = "song.mp3", title: str = "")
     so.set(status="generating", msg="")
     so.log(f"uploaded {name} ({size // 1024} KB)")
     ENGINE.submit(f"song:{so.id}", "import", path=(d / safe).relative_to(so.dir).as_posix())
+    return {"id": so.id}
+
+
+@app.post("/api/song_remix")
+async def song_remix(request: Request, name: str = "song.mp3", brief: str = "", genre: str = "", via: str = "local"):
+    """A sample remix of the uploaded recording: vocal samples cut from it over a new backing (scripts/remix.py).
+    brief / genre: what the new backing should sound like (a model turns them into style tags)."""
+    raise HTTPException(410, "Remix has been withdrawn")   # withdrawn 2026-12: the results were too poor
+    if Path(name).suffix.lower() not in AUDIO_EXT:
+        raise HTTPException(400, f"unsupported audio type {Path(name).suffix or '(none)'}")
+    if via not in ("local", "suno"):
+        raise HTTPException(400, "via must be local or suno")
+    so = studio.create_song(f"{Path(name).stem} (Remix)"[:80], brief[:2000], "remix", genre=genre_obj(genre))
+    path = await _save_upload(request, so, name)
+    so.set(remix={"source": path, "via": via}, status="generating", msg="")
+    ENGINE.submit(f"song:{so.id}", "remix")
     return {"id": so.id}
 
 

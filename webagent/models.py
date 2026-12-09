@@ -110,6 +110,71 @@ def render_front(mid, log=print):
                        capture_output=True, text=True, encoding="utf-8", errors="replace", cwd=ROOT)
     if r.returncode != 0:
         raise RuntimeError(f"front view failed: {(r.stdout + r.stderr).strip()[-300:]}")
+    try:
+        fit_projection(mid, log)
+    except Exception as e:   # the model still works, only without its picture projected on
+        log(f"model {mid}: projection fit failed ({e})")
+
+
+def fit_projection(mid, log=print):
+    """Where the picture a generated model was made from (source.png) lies on its front view: TRELLIS bakes a
+    de-lit colour texture, so the picture's glow lines, highlights and exact colours are lost; Blender projects the
+    picture back onto the front of the model (blender_vj.project_source). model.json `proj` {s, cf, cs, yaw}:
+    source fraction = cs + (front fraction - cf) * s. Found by searching scale / offset for the best match of the
+    two silhouettes and their edges (the picture is a perspective view, the front view orthographic, so the
+    bounding boxes alone are a few percent off). Only for the yaw it was fitted at; a poor match stores nothing."""
+    import numpy as np
+    from PIL import Image
+    from scipy import ndimage
+    d = MODELS / mid
+    m = get(mid, drafts=True)
+    src, fr = d / "source.png", front_path(mid)
+    if not m or not m.get("generated") or not src.exists() or not fr.exists():
+        return None
+    N = 160
+    A = np.asarray(Image.open(src).convert("L").resize((N, N), Image.BILINEAR), float) / 255
+    F = np.asarray(Image.open(fr).convert("L").resize((N, N), Image.BILINEAR), float) / 255
+    mA = (A > 0.05).astype(float)
+    mF = (F > np.median(np.concatenate([F[:3].ravel(), F[-3:].ravel()])) + 0.04).astype(float)
+    if mA.sum() < 50 or mF.sum() < 50 or mA.mean() > 0.7:   # not an object on black
+        return None
+    eA = np.hypot(*np.gradient(ndimage.gaussian_filter(A, 1)))
+    eF = np.hypot(*np.gradient(ndimage.gaussian_filter(F, 1)))
+
+    def centre(mk):
+        ys, xs = np.nonzero(mk)
+        return np.array([(xs.min() + xs.max() + 1) / 2, (ys.min() + ys.max() + 1) / 2]) / N,             max(xs.max() - xs.min() + 1, ys.max() - ys.min() + 1) / N
+    cA, sA = centre(mA)
+    cF, sF = centre(mF)
+    yy, xx = np.mgrid[0:N, 0:N]
+    u, v = (xx + 0.5) / N, (yy + 0.5) / N
+
+    def score(s, ox, oy):
+        sx, sy = cA[0] + ox + (u - cF[0]) * s, cA[1] + oy + (v - cF[1]) * s
+        co = [sy * N - 0.5, sx * N - 0.5]
+        wm = ndimage.map_coordinates(mA, co, order=1, cval=0)
+        we = ndimage.map_coordinates(eA, co, order=1, cval=0)
+        iou = (wm * mF).sum() / max(((wm + mF) > 0.5).sum(), 1)
+        a, b = we - we.mean(), eF - eF.mean()
+        ncc = (a * b).sum() / max(np.sqrt((a * a).sum() * (b * b).sum()), 1e-9)
+        return iou + 0.5 * ncc
+    best = (-1, sA / sF, 0.0, 0.0)
+    for step, span in ((0.02, 6), (0.005, 4)):   # coarse, then fine around the best
+        s0, ox0, oy0 = best[1:]
+        for s in s0 * (1 + np.arange(-span, span + 1) * step):
+            for ox in ox0 + np.arange(-span, span + 1) * step:
+                for oy in oy0 + np.arange(-span, span + 1) * step:
+                    sc = score(s, ox, oy)
+                    if sc > best[0]:
+                        best = (sc, s, ox, oy)
+    sc, s, ox, oy = best
+    log(f"model {mid}: picture projection fit {sc:.2f} (scale {s:.3f}, offset {ox:+.3f} {oy:+.3f})")
+    proj = None if sc < 0.5 else {"s": round(float(s), 4), "cf": [round(float(x), 4) for x in cF],
+                                   "cs": [round(float(cA[0] + ox), 4), round(float(cA[1] + oy), 4)],
+                                   "yaw": m.get("yaw", 0), "fit": round(float(sc), 3)}
+    m["proj"] = proj
+    _write(m)
+    return proj
 
 
 def clean_rig(rig):
@@ -143,6 +208,7 @@ def update(mid, name=None, desc=None, yaw=None):
     if yaw is not None and int(yaw) % 360 != m.get("yaw", 0):
         m["yaw"] = int(yaw) % 360
         m["rig"] = None   # the marks were made on the old front view
+        m["proj"] = None
         front_path(mid).unlink(missing_ok=True)
     return _write(m)
 
