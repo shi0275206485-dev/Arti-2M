@@ -15,6 +15,8 @@ import sys
 import time
 from pathlib import Path
 
+import os
+
 import requests
 
 TEMPLATES = Path(r"D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI\.venv\Lib\site-packages"
@@ -43,11 +45,22 @@ def template_models(name):
     return found
 
 
+def hf_token():
+    """Token for gated Hugging Face repos (e.g. Lightricks/LTX-2.5): HF_TOKEN, or the one `hf auth login` saved."""
+    if os.environ.get("HF_TOKEN"):
+        return os.environ["HF_TOKEN"].strip()
+    f = Path(os.environ.get("HF_HOME", Path.home() / ".cache" / "huggingface")) / "token"
+    return f.read_text(encoding="utf-8").strip() if f.exists() else None
+
+
 def download(url, dest):
     part = dest.with_suffix(dest.suffix + ".part")
     dest.parent.mkdir(parents=True, exist_ok=True)
     have = part.stat().st_size if part.exists() else 0
     headers = {"Range": f"bytes={have}-"} if have else {}
+    tok = hf_token() if url.startswith("https://huggingface.co/") else None
+    if tok:   # requests drops Authorization on the redirect to the CDN host, which is what we want
+        headers["Authorization"] = f"Bearer {tok}"
     with requests.get(url, headers=headers, stream=True, timeout=60, allow_redirects=True) as r:
         if r.status_code == 416:          # already complete
             part.rename(dest)
@@ -77,6 +90,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--models-dir", default=str(MODELS))
     ap.add_argument("--skip", default="", help="comma-separated filenames to skip")
+    ap.add_argument("--also-check", default=str(MODELS),
+                    help="a file already in this models dir counts as present (when --models-dir is another drive)")
     args = ap.parse_args()
 
     if args.list:
@@ -92,7 +107,8 @@ def main():
     todo = []
     for name, (directory, url) in sorted(wanted.items()):
         dest = root / directory / name
-        state = "skip" if name in skip else ("present" if dest.exists() else "download")
+        other = Path(args.also_check) / directory / name
+        state = "skip" if name in skip else ("present" if dest.exists() or other.exists() else "download")
         print(f"  [{state:<8}] {directory}/{name}")
         if state == "download":
             todo.append((url, dest))

@@ -1,0 +1,12 @@
+# Second model drive for big models that do not fit on E: (LTX 2.5 ~45 GB).
+# scripts/comfy_server.py passes this to ComfyUI after the Desktop-generated E:\models config.
+ai_mv_g:
+  base_path: 'G:\models'
+  checkpoints: checkpoints/
+  diffusion_models: diffusion_models/
+  text_encoders: text_encoders/
+  vae: vae/
+  loras: loras/
+  latent_upscale_models: latent_upscale_models/
+  upscale_models: upscale_models/
+  model_patches: model_patches/

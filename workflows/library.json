@@ -81,6 +81,88 @@
    "t": 1795163322.2720258,
    "est_seconds": 240,
    "chunk_budget": 900
+  },
+  "ltx_2_3_dev_fp8_20261212_183311": {
+   "name": "LTX-2.3 图生视频（dev fp8，原默认）",
+   "role": "i2v",
+   "bind": {
+    "image": [
+     "269",
+     "image"
+    ],
+    "prompt": [
+     "320:319",
+     "value"
+    ],
+    "seconds": [
+     "320:301",
+     "value"
+    ],
+    "seed": [
+     "320:277",
+     "noise_seed"
+    ],
+    "width": [
+     "320:312",
+     "value"
+    ],
+    "height": [
+     "320:299",
+     "value"
+    ],
+    "output": [
+     "75",
+     "filename_prefix"
+    ]
+   },
+   "fixed": {},
+   "fps": 24,
+   "frame_multiple": 1,
+   "file": "workflows/user/ltx_2_3_dev_fp8_20261212_183311.json",
+   "t": 1797053591.1463287
+  },
+  "ltx_2_3_ia2v_dev_fp8_20261212_183311": {
+   "name": "LTX-2.3 对口型 ia2v（dev fp8，原默认）",
+   "role": "lipsync",
+   "bind": {
+    "image": [
+     "269",
+     "image"
+    ],
+    "prompt": [
+     "320:319",
+     "value"
+    ],
+    "seconds": [
+     "320:301",
+     "value"
+    ],
+    "seed": [
+     "320:277",
+     "noise_seed"
+    ],
+    "width": [
+     "320:312",
+     "value"
+    ],
+    "height": [
+     "320:299",
+     "value"
+    ],
+    "output": [
+     "75",
+     "filename_prefix"
+    ],
+    "audio": [
+     "900",
+     "audio"
+    ]
+   },
+   "fixed": {},
+   "fps": 24,
+   "frame_multiple": 1,
+   "file": "workflows/user/ltx_2_3_ia2v_dev_fp8_20261212_183311.json",
+   "t": 1797053591.1505134
   }
  }
 }

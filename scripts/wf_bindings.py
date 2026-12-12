@@ -12,7 +12,7 @@ A project can override the defaults with workflows/bindings.json (relative to th
              "bind": {"image": ["12", "image"], "prompt": ["6", "text"], "seed": ["3", "seed"],
                       "frames": ["40", "length"], "width": ["40", "width"], "height": ["40", "height"]},
              "fixed": {"40": {"batch_size": 1}}, "fps": 16, "frame_multiple": 4}}
-Without that file every script behaves exactly as before (the built-in Qwen 2.1 / LTX-2.3 workflows).
+Without that file every script behaves exactly as before (the built-in Qwen 2.1 / LTX-2.5 workflows).
 """
 import json
 import math
@@ -37,8 +37,9 @@ DEFAULTS = {
     "edit3": {"name": "Qwen Image 2.1 编辑·3 图（内置）", "file": "workflows/qwen21_edit3_api.json",
               "bind": {**_QWEN, "image1": [_REFS[0], "image"], "image2": [_REFS[1], "image"],
                        "image3": [_REFS[2], "image"]}, "fixed": {"468": {"switch": True}}},
-    "i2v": {"name": "LTX-2.3 图生视频（内置）", "file": "workflows/ltx23_i2v_api.json", "bind": dict(_LTX)},
-    "lipsync": {"name": "LTX-2.3 对口型 ia2v（内置）", "file": "workflows/ltx23_ia2v_api.json",
+    # LTX-2.5 distilled int8 (models on G:\models) since 2026-12; LTX-2.3 stays selectable in the library
+    "i2v": {"name": "LTX-2.5 图生视频（内置）", "file": "workflows/ltx25_i2v_api.json", "bind": dict(_LTX)},
+    "lipsync": {"name": "LTX-2.5 对口型 ia2v（内置）", "file": "workflows/ltx25_ia2v_api.json",
                 "bind": {**_LTX, "audio": ["900", "audio"]}},
 }
 
@@ -78,7 +79,12 @@ def load_role(role, root="."):
     if f.exists():
         b = json.loads(f.read_text(encoding="utf-8")).get(role)
     b = b or DEFAULTS[role]
-    wf = json.loads((root / b["file"]).read_text(encoding="utf-8"))
+    f = root / b["file"]
+    repo = Path(__file__).resolve().parents[1] / b["file"]
+    if not f.exists() and repo.exists():   # a project made before this built-in workflow existed
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_bytes(repo.read_bytes())
+    wf = json.loads(f.read_text(encoding="utf-8"))
     return wf, b
 
 
