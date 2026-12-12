@@ -87,12 +87,18 @@ def state(keys, times, tt, dur):
     return k1, k2, 1 - (1 - p) ** 3
 
 
-def apply(src, dst, spec, t0=0.0, vf=None):
-    sp = json.loads(Path(spec).read_text(encoding="utf-8")) if not isinstance(spec, dict) else spec
+def apply(src, dst, spec, t0=0.0, vf=None, slant=None):
+    """Split screen (spec) and/or slanted panel transitions (slant, scripts/slant_fx.py, applied first) in one
+    decode / encode pass; either spec may be None."""
+    sp = (json.loads(Path(spec).read_text(encoding="utf-8")) if not isinstance(spec, dict) else spec) if spec else {}
     keys = sorted([float(t), max(1, min(4, int(k)))] for t, k in sp.get("keys", []))
     times, dur = [k[0] for k in keys], float(sp.get("dur", 0.22))
     W, H, fps = probe(src)
     size = W * H * 3
+    sl = None
+    if slant:
+        import slant_fx
+        sl = slant_fx.Slant(slant, W, H, fps, t0)
     dec = subprocess.Popen(["ffmpeg", "-v", "error", "-i", str(src), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                            stdout=subprocess.PIPE)
     enc = subprocess.Popen(["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{W}x{H}",
@@ -100,18 +106,21 @@ def apply(src, dst, spec, t0=0.0, vf=None):
                             "-vf", ",".join(([vf] if vf else []) + ["format=yuv420p"]),
                             "-c:v", "libx264", "-preset", "medium", "-crf", "17", "-c:a", "copy", str(dst)],
                            stdin=subprocess.PIPE)
-    n = split = 0
-    try:
+    def frames():
         while True:
             buf = dec.stdout.read(size)
             if len(buf) < size:
-                break
-            k1, k2, p = state(keys, times, t0 + n / fps, dur)
+                return
+            yield np.frombuffer(buf, np.uint8).reshape(H, W, 3)
+
+    n = split = 0
+    try:
+        for fr in (sl.run(frames()) if sl else frames()):
+            k1, k2, p = state(keys, times, t0 + n / fps, dur) if keys else (1, 1, 1.0)
             if k2 == 1 and (p >= 1 or k1 == 1):
-                enc.stdin.write(buf)
+                enc.stdin.write(np.ascontiguousarray(fr).tobytes())
             else:
                 split += 1
-                fr = np.frombuffer(buf, np.uint8).reshape(H, W, 3)
                 gap = gap_px(k1, H) + (gap_px(k2, H) - gap_px(k1, H)) * p
                 enc.stdin.write(compose(fr, layout(k1, k2, p, W, H), gap).tobytes())
             n += 1
@@ -122,7 +131,10 @@ def apply(src, dst, spec, t0=0.0, vf=None):
         rc = enc.wait()
     if rc != 0:
         raise SystemExit(f"split screen: the encoder failed ({rc})")
-    print(f"split screen: {split}/{n} frames split, {len(keys)} changes")
+    if keys:
+        print(f"split screen: {split}/{n} frames split, {len(keys)} changes")
+    if sl:
+        print(f"slanted panels: {len(sl.cuts)} cuts, {sl.count} frames")
 
 
 def main():

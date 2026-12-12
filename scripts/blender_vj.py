@@ -27,6 +27,7 @@ import bpy
 import numpy as np
 
 TEMPLATES = ("particles", "tunnel", "grid", "orbit", "terrain", "lasers", "cubes", "helix", "warp", "spectrum", "trail")
+VIEW = []  # the scene's colour transform and look (setup_scene); the pulse portrait switches to Standard
 CV = {}   # the per-frame curve arrays (set in main): the trail reads its history from them
 FPS = 24
 
@@ -2668,9 +2669,16 @@ class LightShow(Template):
         if not path or not Path(path).exists():
             raise SystemExit(f"lightshow: backdrop mesh missing: {path}")
         self.haze = float(S.get("haze", 1.0))
+        # a moving object (props/<slug>/ from vj_backdrop.py --prop): the room is the picture without it, the
+        # object is cut from the full picture's mesh and moves on its own
+        bdir = Path(path).parent
+        self.props = []
+        pdirs = [(bdir / "props" / str(pr.get("slug")), pr) for pr in (S.get("props") or [])]
+        pdirs = [(d, pr) for d, pr in pdirs if (d / "mesh.glb").exists() and (d / "mask.png").exists()]
+        room_path, room_hi = (pdirs[0][0] / "mesh.glb", pdirs[0][0] / "image_hi.jpg") if pdirs else (Path(path), None)
         # the room: the picture's depth mesh, lit by the fixtures only
         before = set(bpy.data.objects)
-        bpy.ops.import_scene.gltf(filepath=path)
+        bpy.ops.import_scene.gltf(filepath=str(room_path))
         room = [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
         co = []
         for o in room:
@@ -2678,10 +2686,20 @@ class LightShow(Template):
             o.data.vertices.foreach_get("co", a)
             M = np.array(o.matrix_world)
             co.append(a.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3])
-            self.room_material(o)
+            self.room_material(o, hi_tex=room_hi)
+        for d, pr in pdirs[:1]:
+            try:
+                self.add_prop(Path(path), d, pr)
+            except Exception as e:   # the room stays as it is (without the object) rather than failing the render
+                print(f"vj: moving object {d.name} skipped ({e})", flush=True)
         co = np.concatenate(co)
+        Ff = self.flatten_floor(room, co)
+        if Ff is not None:
+            co = np.concatenate([self._world_co(o) for o in room])
         y = co[:, 1]
         F, C = np.percentile(co[:, 2], 2), np.percentile(co[:, 2], 97)
+        if Ff is not None:
+            F = Ff
         far = y > np.percentile(y, 40)
         Wx = max(abs(np.percentile(co[far, 0], 3)), abs(np.percentile(co[far, 0], 97)))
         mid = np.abs(co[:, 0]) < 0.3 * Wx
@@ -2815,7 +2833,174 @@ class LightShow(Template):
         d = d[(d > 0) & (d < 0.5)]
         self.bar_s = 1.0 / (float(np.median(d)) * FPS) if len(d) else 2.0
 
-    def room_material(self, o):
+    @staticmethod
+    def _world_co(o):
+        a = np.zeros(len(o.data.vertices) * 3)
+        o.data.vertices.foreach_get("co", a)
+        M = np.array(o.matrix_world)
+        return a.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
+
+    def flatten_floor(self, room, co):
+        """A glossy floor in the picture mirrors the room, and the depth model reads the reflection as depth:
+        the floor turns into dents and bumps (the bell's reflection a hole under it). Find the floor plane (the
+        most common height below the camera, near to mid depth) and put every point below it, or just above it,
+        back on it along its own camera ray - from the original viewpoint nothing moves. Returns the floor height."""
+        z, y = co[:, 2], co[:, 1]
+        sel = (z < 0) & (y > 0) & (y < np.percentile(y, 70))
+        if sel.sum() < 1000:
+            return None
+        zs = z[sel]
+        hist, edges = np.histogram(zs, bins=120, range=(float(np.percentile(zs, 1)), 0.0))
+        k = int(np.argmax(hist))
+        Fz = float((edges[k] + edges[k + 1]) / 2)
+        if Fz > -0.05:
+            return None
+        H = float(np.percentile(z, 97)) - Fz
+        band = 0.02 * H
+        moved = 0
+        for o in room:
+            M = np.array(o.matrix_world)
+            w = self._world_co(o)
+            low = w[:, 2] < Fz + band
+            # only near the floor's own region (lower part of the picture), not a pit far away
+            low &= w[:, 2] > Fz - 3.0 * H
+            if not low.any():
+                continue
+            s = Fz / np.minimum(w[low, 2], -1e-4)   # scale along the ray from the camera (origin) onto z = Fz
+            w[low] *= s[:, None]
+            moved += int(low.sum())
+            Minv = np.linalg.inv(M)
+            loc = w @ Minv[:3, :3].T + Minv[:3, 3]
+            o.data.vertices.foreach_set("co", loc.ravel())
+            o.data.update()
+        print(f"vj: floor flattened at z={Fz:.2f} ({moved} points)", flush=True)
+        return Fz
+
+    def add_prop(self, full_mesh, pd, pr):
+        """Import the full picture's mesh again and keep only the faces inside the object's mask (its UVs are
+        picture coordinates); a pivot (empty) at its top (swing: hanging) or its foot (sway: standing)."""
+        import bmesh
+        im = bpy.data.images.load(str(pd / "mask.png"))
+        Wm, Hm = im.size
+        px_ = np.zeros(Wm * Hm * 4, dtype=np.float32)
+        im.pixels.foreach_get(px_)
+        bpy.data.images.remove(im)
+        mask = (px_.reshape(Hm, Wm, 4)[::-1, :, 0] > 0.5)   # Blender's rows start at the bottom
+        # grow a few pixels: the outline's own pixels are part of the object
+        g = np.zeros_like(mask)
+        for dy in range(-2, 3):
+            for dx in range(-2, 3):
+                g |= np.roll(np.roll(mask, dy, 0), dx, 1)
+        before = set(bpy.data.objects)
+        bpy.ops.import_scene.gltf(filepath=str(full_mesh))
+        objs = [o for o in bpy.data.objects if o not in before and o.type == "MESH"]
+        kept = []
+        for o in objs:
+            me = o.data
+            nl = len(me.loops)
+            uv = np.zeros(nl * 2)
+            me.uv_layers.active.data.foreach_get("uv", uv)
+            uv = uv.reshape(-1, 2)
+            vi = np.zeros(nl, dtype=np.int64)
+            me.loops.foreach_get("vertex_index", vi)
+            vuv = np.zeros((len(me.vertices), 2))
+            vuv[vi] = uv
+            px = np.clip((vuv[:, 0] * Wm).astype(int), 0, Wm - 1)
+            py = np.clip(((1.0 - vuv[:, 1]) * Hm).astype(int), 0, Hm - 1)
+            inside = g[py, px]
+            if inside.sum() < 50:   # V the other way round
+                py = np.clip((vuv[:, 1] * Hm).astype(int), 0, Hm - 1)
+                inside = g[py, px]
+            # the outline's faces reach back to the wall (the mesh keeps depth edges): only points at the
+            # object's own distance, or they swing along as ragged flaps
+            if inside.sum() > 50:
+                # along the outline the depth model blends the object into the wall behind (points in between,
+                # faces stretched back to the wall): they swung along as ragged flaps. Drop points whose
+                # neighbours in the picture differ sharply in distance; a hanger or clapper is smooth, it stays
+                r = np.linalg.norm(self._world_co(o), axis=1)
+                Dm = np.full((Hm, Wm), np.nan, np.float32)
+                Dm[py[inside], px[inside]] = r[inside]
+                full = np.full((Hm, Wm), np.nan, np.float32)
+                full[py, px] = r
+                pad = np.pad(full, 2, mode="edge")
+                stack = np.stack([pad[2 + dy:2 + dy + Hm, 2 + dx:2 + dx + Wm] for dy in range(-2, 3) for dx in range(-2, 3)])
+                spread = (np.nanmax(stack, axis=0) - np.nanmin(stack, axis=0)) / np.maximum(full, 1e-3)
+                inside &= ~(spread[py, px] > 0.06)
+                # and anything left at the wall's distance (beyond a jump from the body)
+                rs = np.sort(r[inside])
+                if len(rs) > 50:
+                    med = float(np.median(rs))
+                    d = np.diff(rs)
+                    i0 = int(np.searchsorted(rs, med))
+                    big = np.nonzero(d > 0.03 * med)[0]
+                    hi_ = rs[big[big >= i0][0]] if (big >= i0).any() else rs[-1]
+                    lo = rs[big[big < i0][-1] + 1] if (big < i0).any() else rs[0]
+                    inside &= (r >= lo) & (r <= hi_)
+            bm = bmesh.new()
+            bm.from_mesh(me)
+            bm.verts.ensure_lookup_table()
+            bmesh.ops.delete(bm, geom=[v for v, keep in zip(bm.verts, inside) if not keep], context="VERTS")
+            bm.to_mesh(me)
+            bm.free()
+            if len(me.vertices):
+                self.room_material(o, hi_tex=Path(full_mesh).parent / "image_hi.jpg", windows=False)
+                kept.append(o)
+            else:
+                bpy.data.objects.remove(o)
+        if not kept:
+            raise RuntimeError("no faces inside the mask")
+        co = np.concatenate([self._world_co(o) for o in kept])
+        motion = pr.get("motion") or "swing"
+        zt, zb = np.percentile(co[:, 2], 99.5), np.percentile(co[:, 2], 0.5)
+        if motion == "sway":   # standing: pivot at the foot
+            sel = co[:, 2] < zb + 0.04 * (zt - zb)
+        else:                  # hanging: pivot at the top (the hanger)
+            sel = co[:, 2] > zt - 0.04 * (zt - zb)
+        piv = co[sel].mean(axis=0) if sel.any() else co.mean(axis=0)
+        if motion == "pulse":
+            piv = co.mean(axis=0)
+        pivot = link(bpy.data.objects.new(f"prop_{pd.name}", None))
+        pivot.location = tuple(piv)
+        bpy.context.view_layer.update()
+        for o in kept:
+            mw = o.matrix_world.copy()
+            o.parent = pivot
+            o.matrix_parent_inverse = pivot.matrix_world.inverted()
+            o.matrix_world = mw
+        self.props.append({"pivot": pivot, "motion": motion, "size": float(zt - zb), "on": pr.get("on", True) is not False})
+        print(f"vj: moving object '{pd.name}' ({motion}), {sum(len(o.data.vertices) for o in kept)} points, "
+              f"pivot {tuple(round(float(x), 2) for x in piv)}", flush=True)
+
+    def move_props(self, v):
+        """Stateless motion from the curves. swing: a pendulum in the picture plane (around the view axis, so the
+        cut-out shell never turns its hollow back to the camera), at the extremes on every beat - small when quiet,
+        wide when loud, a kick adds a jolt. sway: a slower lean from the foot. pulse: a squash on the kick."""
+        if not self.props:
+            return
+        bp = (v["bar"] + min(max(v["phase"], 0.0), 0.999)) * 4.0   # beats (4/4)
+        # eased in over the first beat of the part and out over its last (no jump where it starts / stops)
+        beat_s = self.bar_s / 4.0
+        t = v.get("_t", self.sec["start"])
+        ease = min(1.0, max(0.0, (t - self.sec["start"]) / beat_s), max(0.0, (self.sec["end"] - t) / beat_s))
+        lvl = min(1.0, max(0.0, (v["level"] - 0.25) / 0.55))
+        for pr in self.props:
+            ob = pr["pivot"]
+            if not pr["on"]:   # this part: the object hangs / stands still
+                ob.rotation_euler = (0.0, 0.0, 0.0)
+                ob.scale = (1.0, 1.0, 1.0)
+                continue
+            if pr["motion"] == "pulse":
+                s = 1.0 + 0.07 * v["kick"] * (0.5 + lvl)
+                ob.scale = (s, s, s)
+                continue
+            if pr["motion"] == "sway":
+                a = math.radians(1.5 + 5.0 * lvl) * math.cos(math.pi * bp / 2)
+            else:
+                c = math.cos(math.pi * bp)
+                a = math.radians(2.0 + 12.0 * lvl) * c + math.radians(2.5) * v["kick"] * (1 if c >= 0 else -1)
+            ob.rotation_euler = (0.0, a * ease, 0.0)
+
+    def room_material(self, o, hi_tex=None, windows=True):
         """The picture as the surface colour (rough, no gloss); bright parts of the far wall above the floor (the
         windows, in a hall picture) also glow from behind, with the strength in the value node WIN."""
         src = next((m for m in o.data.materials if m and m.use_nodes), None)
@@ -2831,6 +3016,44 @@ class LightShow(Template):
             b.inputs["Specular IOR Level"].default_value = 0.2
         except KeyError:
             pass
+        # depth edges: the mesh joins an object's outline to the wall behind it with long faces seen almost
+        # edge-on. Their real normal points sideways, so they caught no light and drew a thick black outline
+        # round everything once the camera moved. Shade faces seen at a grazing angle as if they faced the camera
+        # (they take the light of the surfaces around them, a short smear instead of a black band).
+        geo = nt.nodes.new("ShaderNodeNewGeometry")
+        dot = nt.nodes.new("ShaderNodeVectorMath")
+        dot.operation = "DOT_PRODUCT"
+        nt.links.new(geo.outputs["Normal"], dot.inputs[0])
+        nt.links.new(geo.outputs["Incoming"], dot.inputs[1])
+        ab = nt.nodes.new("ShaderNodeMath")
+        ab.operation = "ABSOLUTE"
+        nt.links.new(dot.outputs["Value"], ab.inputs[0])
+        graze = nt.nodes.new("ShaderNodeMapRange")   # 1 when edge-on (|N.I| < 0.12), 0 from 0.35 up
+        graze.inputs["From Min"].default_value, graze.inputs["From Max"].default_value = 0.12, 0.35
+        graze.inputs["To Min"].default_value, graze.inputs["To Max"].default_value = 1.0, 0.0
+        nt.links.new(ab.outputs[0], graze.inputs["Value"])
+        mixn = nt.nodes.new("ShaderNodeMix")
+        mixn.data_type = "VECTOR"
+        nt.links.new(graze.outputs[0], mixn.inputs["Factor"])
+        nt.links.new(geo.outputs["Normal"], mixn.inputs[4])
+        nt.links.new(geo.outputs["Incoming"], mixn.inputs[5])
+        nrm = nt.nodes.new("ShaderNodeVectorMath")
+        nrm.operation = "NORMALIZE"
+        nt.links.new(mixn.outputs[1], nrm.inputs[0])
+        nt.links.new(nrm.outputs["Vector"], b.inputs["Normal"])
+        if not windows:   # a moving object: the picture as colour, no window glow
+            if img:
+                tex = nt.nodes.new("ShaderNodeTexImage")
+                tex.image = img
+                if hi_tex and Path(hi_tex).is_file():
+                    try:
+                        tex.image = bpy.data.images.load(str(hi_tex), check_existing=True)
+                    except RuntimeError:
+                        pass
+                nt.links.new(tex.outputs["Color"], b.inputs["Base Color"])
+            o.data.materials.clear()
+            o.data.materials.append(m)
+            return
         self.win_val = nt.nodes.new("ShaderNodeValue")
         self.win_val.name = "WIN"
         self.win_val.outputs[0].default_value = 0.0
@@ -2860,7 +3083,7 @@ class LightShow(Template):
             self.mask_nodes = (nt, mr)
             # the sharp texture: the picture upscaled 4x (vj_backdrop.py); the mesh's own texture is the 1664 px
             # picture, which push-ins and close framings enlarge 1.5-2.5x on a 1080p frame (soft, smeared)
-            hi = Path(self.sec.get("backdrop_abs") or "").parent / "image_hi.jpg"
+            hi = Path(hi_tex) if hi_tex else Path(self.sec.get("backdrop_abs") or "").parent / "image_hi.jpg"
             if hi.is_file():
                 try:
                     tex.image = bpy.data.images.load(str(hi))
@@ -2934,6 +3157,7 @@ class LightShow(Template):
         if not hasattr(self, "_masked"):
             self.window_far_mask()
             self._masked = True
+        self.move_props(dict(v, _t=t))
         g, k = self.geo, self.k
         loud = v["loud"] > 0.5
         mid = not loud and v["level"] > 0.45
@@ -3041,9 +3265,768 @@ class LightShow(Template):
         self.cam.data.lens = self.lens0 * lm * punch * (1 + 0.04 * prog)
 
 
+class Portrait(Template):
+    """Pulse portrait (an audio-reactive desktop wallpaper, in pseudo-3D): one vivid picture of the lead on black
+    (scripts/vj_portrait.py) as a depth mesh; the black is cut away, so only the glowing figure floats in space.
+    It breathes with the bass (scales about its centre), flashes on kicks, its colours drift (and jump every bar
+    when loud), a faint water-wave ripple runs through it, a spinning rainbow halo glows behind it, a field of
+    small stars drifts toward the camera, and god rays stream from its bright parts. The camera sways round it a
+    few degrees (real parallax from the depth); loud parts cut between framings every 2 bars and punch in on the
+    first hit of a bar. Several leads (sec "leads", from the plan's portraits): the part shows one at a time and
+    changes lead every `switch` bars on the bar line - a quick cross-fade with a flash, the camera cuts to the new
+    lead's framing. Layouts with several leads (sec "layout"): solo = one at a time (above); duo = two side by
+    side (left / right; with more leads the pairs take turns); grid = all of them in the one picture, smaller, in a
+    row (they change places every `switch` bars: out of the old place, into the new).
+    A lead is placed by turning its whole mesh about the camera point (its own perspective stays right: it is the
+    picture's camera) and scaling it about its centre to fit its place.
+    Stateless: every frame from t and the curves."""
+
+    KEY_LO, KEY_HI = 0.035, 0.12   # brightness (max channel) below which the picture is background
+    FRAMES = {   # name: (yaw deg, pitch deg, lens multiplier, aim: 0 = the original view, 1 = the head)
+        "wide": (0, 0, 0.86, 0.0), "close": (0, 0, 1.3, 0.8), "left": (-11, 2, 0.95, 0.3),
+        "right": (11, 2, 0.95, 0.3), "low": (4, -7, 1.0, 0.4), "high": (-5, 8, 1.02, 0.5)}
+
+    def build(self):
+        S = self.sec
+        paths = [Path(x) for x in (S.get("leads_abs") or [S.get("backdrop_abs") or ""])]
+        paths = [x for x in paths if x.exists()]
+        if not paths:
+            raise SystemExit(f"portrait: mesh missing: {S.get('leads_abs') or S.get('backdrop_abs')}")
+        self.switch = max(1, int(S.get("switch") or 2))
+        self.leads = [self.load_lead(x, i) for i, x in enumerate(paths)]
+        L0 = self.leads[0]
+        self.c, self.size, self.head, self.fov = L0["c"], L0["size"], L0["head"], L0["fov"]
+        for L in self.leads:
+            self.halo_setup(L)
+        self.layout = S.get("layout") if S.get("layout") in ("duo", "grid") and len(self.leads) > 1 else \
+            "orbit" if S.get("layout") == "orbit" else "solo"
+        self.center = min(max(int(S.get("center") or 0), 0), len(self.leads) - 1)
+        # which way each picture faces ("l" / "r" / None = front or unknown) and the user's mirror switch
+        n_ = len(self.leads)
+        self.faces = [(list(S.get("faces") or []) + [None] * n_)[i] for i in range(n_)]
+        self.flips = [bool((list(S.get("flips") or []) + [False] * n_)[i]) for i in range(n_)]
+        self.place_u = [0.5]
+        self.stars_setup()
+        self.cam = camera(30)
+        self.cam.data.sensor_fit = "HORIZONTAL"
+        self.cam.data.angle = self.fov
+        self.lens0 = self.cam.data.lens
+        for L in self.leads:   # each lead's own field of view (its picture's camera) as a lens length
+            self.cam.data.angle = L["fov"]
+            L["lens0"] = self.cam.data.lens
+        self.cam.data.angle = self.fov
+        cy = max(float(L["c"][1]) for L in self.leads)
+        self.cam.data.clip_start = 0.01 * min(float(L["c"][1]) for L in self.leads)
+        self.cam.data.clip_end = 20 * cy
+        n_ = len(CV["bar"])
+        # the part's first bar: read a little after its start (a section starts on its bar line give or take a
+        # frame; reading exactly there could count the bar before, and switch leads a bar early)
+        t0 = max(S["start"], S.get("bar_t", S["start"]))
+        self.bar0 = int(CV["bar"][min(n_ - 1, max(0, round((t0 + 0.15) * FPS)))])
+        self.bar_s = 60.0 / 120 * 4
+        try:   # seconds per bar from the phase curve (the song's tempo)
+            ph = CV["phase"][round(S["start"] * FPS):round(S["end"] * FPS)]
+            slope = np.median(np.diff(ph)[np.diff(ph) > 0]) * FPS
+            self.bar_s = 1.0 / slope if slope > 0 else self.bar_s
+        except Exception:
+            pass
+        vs = bpy.context.scene.view_settings   # the picture's own vivid colours (AgX turns bright neon pastel)
+        vs.view_transform, vs.look = "Standard", "None"
+        rays = bpy.context.scene.compositing_node_group.nodes.get("RAYS")
+        if rays:
+            rays.mute = False
+            self.rays = rays
+        if self.layout == "orbit":
+            self.orbit_setup()
+        elif self.layout != "solo":
+            self.layout_setup()
+
+    # ---- several leads on screen at once
+    def layout_setup(self):
+        """Places (cells) for duo / grid, and how each lead fits each place (turn about the camera, scale)."""
+        from mathutils import Vector
+        r = bpy.context.scene.render
+        a = r.resolution_x / r.resolution_y
+        n = len(self.leads)
+        wide = a >= 1
+        if self.layout == "duo":
+            k = 2
+            cells = [(0.0, 0.0, 0.5, 1.0), (0.5, 0.0, 1.0, 1.0)] if wide else [(0.0, 0.5, 1.0, 1.0), (0.0, 0.0, 1.0, 0.5)]
+            # the two lean in a little toward each other (centres at 0.28 / 0.72, not the halves' 0.25 / 0.75)
+            ctr = [(0.28, 0.5), (0.72, 0.5)] if wide else [(0.5, 0.71), (0.5, 0.29)]
+        else:   # grid: everyone in the one picture, smaller, in a row (4: a little up / down, the middle of 3 a
+            # little bigger) - (centre u, v, share of the width, share of the height) each
+            k = n
+            places = {2: [(0.3, 0.5, 0.42, 0.72), (0.7, 0.5, 0.42, 0.72)],
+                      3: [(0.2, 0.5, 0.34, 0.6), (0.5, 0.5, 0.36, 0.68), (0.8, 0.5, 0.34, 0.6)],
+                      4: [(0.14, 0.53, 0.27, 0.55), (0.38, 0.47, 0.27, 0.55), (0.62, 0.53, 0.27, 0.55),
+                          (0.86, 0.47, 0.27, 0.55)]}[n]
+            if not wide:   # a tall picture: stacked top to bottom
+                places = [(v, 1 - u, ch, cw) for u, v, cw, ch in places]
+            ctr = [(u, v) for u, v, _, _ in places]
+            cells = [(u - cw / 2, v - ch / 2, u + cw / 2, v + ch / 2) for u, v, cw, ch in places]
+        self.cells, self.ncell = cells, k
+        self.place_u = [u for u, _ in ctr] if wide else [0.5] * k
+        tx = math.tan(self.fov / 2)
+        ty = tx / a
+        self.pose_tab = {}
+        full = (-1.0, -1.0, 2.0, 2.0)   # no cutting: they share the screen
+        for p, ((x0, y0, x1, y1), (u, v)) in enumerate(zip(cells, ctr)):
+            d = Vector(((2 * u - 1) * tx, 1.0, (2 * v - 1) * ty)).normalized()
+            ch, cw = (y1 - y0) * 2 * ty, (x1 - x0) * 2 * tx
+            fh, fw = (0.8, 0.95) if self.layout == "duo" else (1.0, 1.0)
+            for i, L in enumerate(self.leads):
+                for m in (False, True):   # mirrored: the lead's own space flipped about the camera axis first
+                    c = Vector(((-1 if m else 1) * L["c"][0], L["c"][1], L["c"][2]))
+                    dist = c.length
+                    g = min(fh * ch / max(L["size"] / dist, 1e-3), fw * cw / max(L["wx"] / dist, 1e-3))
+                    self.pose_tab[i, p, m] = (c.normalized().rotation_difference(d), min(max(g, 0.1), 1.6), full)
+        D = float(np.mean([np.linalg.norm(L["c"]) for L in self.leads]))
+        self.G = np.array([0.0, D, 0.0])
+        self.lens_grp = self.lens0
+
+    def orbit_setup(self):
+        """orbit: the centre lead a little below the middle of the picture, and `orbit_n` copies of the other
+        leads (or of itself) on a tilted ring round it - the near side lower and bigger, the far side behind it.
+        A copy is the lead's own mesh (shared data and material) under its own orb / pivot; its brightness and
+        fade come from the object colour (Object Info in the lead material)."""
+        from mathutils import Vector
+        r = bpy.context.scene.render
+        a = r.resolution_x / r.resolution_y
+        n = len(self.leads)
+        ci = self.center
+        C = self.leads[ci]
+        self.orbiters = [i for i in range(n) if i != ci] or [ci]
+        tx = math.tan(C["fov"] / 2)
+        ty = tx / a
+        mc = self.flips[ci]
+        cm = Vector(((-1 if mc else 1) * C["c"][0], C["c"][1], C["c"][2]))
+        d = Vector((0.0, 1.0, -0.05 * ty)).normalized()
+        dist = cm.length
+        g = min(0.6 * 2 * ty / max(C["size"] / dist, 1e-3), 0.5 * 2 * tx / max(C["wx"] / dist, 1e-3))
+        self.oc = (cm.normalized().rotation_difference(d), min(max(g, 0.1), 1.6), mc)
+        self.G = np.array(self.oc[0] @ cm)
+        self.ohead = self.world_head(ci, *self.oc)
+        D = float(np.linalg.norm(self.G))
+        k = int(self.sec.get("orbit_n") or 6)
+        # the ring: wide across the picture, deep and tilted (near copies pass low in front of the centre lead,
+        # far ones high behind it)
+        self.o_r = ((0.66 if a >= 1 else 0.82) * tx * D, 0.26 * D, 0.42 * ty * D)
+        frac = 0.24 * min(1.0, (5.0 / max(k, 1)) ** 0.3)   # a copy's height at the centre's depth (share of screen)
+        self.sats = []
+        for j in range(k):
+            li = self.orbiters[j % len(self.orbiters)]
+            L = self.leads[li]
+            orb = link(bpy.data.objects.new(f"sorb{j}", None))
+            orb.rotation_mode = "QUATERNION"
+            piv = link(bpy.data.objects.new(f"spiv{j}", None))
+            piv.parent = orb
+            ob = link(bpy.data.objects.new(f"sat{j}", L["ob"].data))
+            ob.parent = piv
+            ob.location = tuple(-L["c"])
+            s = min(frac * 2 * ty * D / max(L["size"], 1e-4), 0.8 * frac * 2 * tx * D / max(L["wx"], 1e-4))
+            self.sats.append({"li": li, "orb": orb, "piv": piv, "ob": ob, "s": s})
+        self.ncell, self.place_u = 1, [0.5]
+        self.lens_grp = C["lens0"]
+        self.dir = 1 if self._h(self.bar0 if hasattr(self, "bar0") else 0, "dir") % 2 else -1
+
+    def orbit_update(self, t, v, sc, strength, hue, tint, loud, rel, ph):
+        from mathutils import Vector
+        k = self.k
+        kick, bass = v["kick"], v["bass"]
+        ci = self.center
+        q, g, mc = self.oc
+        # every lead's material (a copy shares its lead's); the leads themselves: only the centre is there
+        for i, L in enumerate(self.leads):
+            L["fade"].outputs[0].default_value = 1.0
+            L["str"].default_value = strength
+            L["hue"].default_value = (0.5 + hue + (0.08 * (i != ci))) % 1.0
+            L["tint"].default_value = tint
+            L["tintf"].default_value = 0.05 + 0.08 * loud * kick
+            L["wt"].outputs[0].default_value = t * 0.35 * self.speed + 3.1 * i
+            L["wave"].outputs[0].default_value = 0.0012 + 0.004 * bass * k + 0.003 * v["build"]
+            L["rot"].default_value = t * 0.06 * self.speed + 0.02 * v["cbass"] + 0.3 * i
+            if i != ci:
+                L["piv"].scale = (1e-4, 1e-4, 1e-4)
+                L["halo"].default_value = 0.0
+        C = self.leads[ci]
+        C["orb"].rotation_quaternion = q
+        C["orb"].scale = (-1 if mc else 1, 1, 1)
+        z = sc * g
+        C["piv"].scale = (z, z, z)
+        C["piv"].rotation_euler = (0, 0.012 * math.sin(t * 0.7 * self.speed) * (1 + loud), 0)
+        C["halo"].default_value = 0.025 + 0.05 * v["level"] + (0.04 + 0.08 * loud) * kick * k + 0.25 * v["drop"]
+        # the ring turns: a lap per 8 bars when quiet, 4 when loud, and a push on every kick; the copies fly out
+        # of the centre over the part's first bar
+        lap = 4.0 if loud else 8.0
+        pos = rel + ph
+        ang = self.dir * (2 * math.pi * pos / lap + 0.9 * v["ckick"])
+        out = min(1.0, pos / 1.0)
+        out = out * out * (3 - 2 * out)
+        rx, ry, rz = self.o_r
+        rad = out * (1 + 0.06 * bass * k + 0.05 * kick * loud)
+        G = Vector(tuple(self.G))
+        n = len(self.sats)
+        hot = self._h(self.bar0, int(v["hitno"])) % n if loud else -1
+        for j, S_ in enumerate(self.sats):
+            th = ang + 2 * math.pi * j / n
+            sn, cs = math.sin(th), math.cos(th)
+            bob = 0.04 * rz * math.sin(t * 2.1 * self.speed + 1.7 * j)
+            P = G + Vector((rad * rx * cs, -rad * ry * sn, -rad * rz * sn + bob))
+            L = self.leads[S_["li"]]
+            m = self.flips[S_["li"]]
+            cm = Vector(((-1 if m else 1) * L["c"][0], L["c"][1], L["c"][2]))
+            S_["orb"].rotation_quaternion = cm.normalized().rotation_difference(P.normalized())
+            S_["orb"].scale = (-1 if m else 1, 1, 1)
+            S_["piv"].location = tuple(Vector(tuple(L["c"])) * (P.length / cm.length))
+            # facing: along the way it goes (a card turning round at the ends of the ring); front-facing: as is
+            face = self.faces[S_["li"]]
+            if m and face in ("l", "r"):
+                face = "r" if face == "l" else "l"
+            go = -self.dir * sn   # > 0: moving right on screen
+            tf = max(-1.0, min(1.0, go / 0.15))
+            sx = 1.0 if face not in ("l", "r") else (tf if face == "r" else -tf)
+            if abs(sx) < 0.04:
+                sx = 0.04 if sx >= 0 else -0.04
+            s = S_["s"] * sc * (0.15 + 0.85 * out) * (1 + 0.12 * kick * k * (j == hot))
+            S_["piv"].scale = (sx * s, s, s)
+            near = (sn + 1) / 2   # 1 = nearest
+            b = (0.4 + 0.6 * near) * (1.9 if j == hot else 1.0)
+            S_["ob"].color = (b, b, b, out)
+        self.place_heads = {0: self.ohead}
+
+    def assign(self, slot):
+        """lead index -> place, for a slot (a `switch`-bar step)."""
+        n = len(self.leads)
+        if self.layout == "orbit":
+            return {self.center: 0}
+        if self.layout == "solo":
+            return {slot % n: 0}
+        if self.layout == "duo":
+            return {0: 0, 1: 1} if n == 2 else {(2 * slot) % n: 0, (2 * slot + 1) % n: 1}
+        return {(p + slot) % n: p for p in range(n)}
+
+    def want(self, p, slot):
+        """Which way the lead in place p should look: two face each other; in a row the outer ones look in
+        and the middle one turns each step; one at a time: each step the other way."""
+        u = self.place_u[p] if p < len(self.place_u) else 0.5
+        if self.layout != "solo" and u < 0.45:
+            return "r"
+        if self.layout != "solo" and u > 0.55:
+            return "l"
+        return ("r", "l")[slot % 2]
+
+    def mirror(self, i, p, slot):
+        m = self.flips[i]
+        eff = self.faces[i]
+        if eff in ("l", "r") and m:
+            eff = "r" if eff == "l" else "l"
+        if eff in ("l", "r") and eff != self.want(p, slot):
+            m = not m
+        return m
+
+    def state(self, slot):
+        """lead index -> (place, mirrored), for a step."""
+        return {i: (p, self.mirror(i, p, slot)) for i, p in self.assign(slot).items()}
+
+    def pose(self, i, p, m=False):
+        if self.layout == "solo":
+            from mathutils import Quaternion
+            return Quaternion(), 1.0, (-1.0, -1.0, 2.0, 2.0)
+        return self.pose_tab[i, p, m]
+
+    def world_head(self, i, q, g, m=False):
+        from mathutils import Vector
+        L = self.leads[i]
+        sx = -1 if m else 1
+        c = Vector((sx * L["c"][0], L["c"][1], L["c"][2]))
+        h = Vector((sx * L["head"][0], L["head"][1], L["head"][2]))
+        return np.array(q @ (c + g * (h - c)))
+
+    def load_lead(self, path, i):
+        """One lead: its depth mesh without the black background, under a pivot at the figure's centre."""
+        before = set(bpy.data.objects)
+        bpy.ops.import_scene.gltf(filepath=str(path))
+        new = [o for o in bpy.data.objects if o not in before]
+        src = max((o for o in new if o.type == "MESH"), key=lambda o: len(o.data.vertices))
+        me = src.data
+        M = np.array(src.matrix_world)
+        nv, nl = len(me.vertices), len(me.loops)
+        co = np.zeros(nv * 3)
+        me.vertices.foreach_get("co", co)
+        co = co.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
+        vi = np.zeros(nl, dtype=np.int64)
+        me.loops.foreach_get("vertex_index", vi)
+        uv = np.zeros(nl * 2)
+        me.uv_layers.active.data.foreach_get("uv", uv)
+        uv = uv.reshape(-1, 2)
+        # the original view: camera at the origin looking down +Y with the picture's field of view
+        fov = 2 * math.atan(np.percentile(np.abs(co[:, 0] / np.maximum(co[:, 1], 1e-3)), 99.95))
+        # keep the figure: vertices whose picture colour is not background black
+        im = bpy.data.images.load(str(path.parent / "image.png"), check_existing=True)
+        w, h = im.size
+        px = np.empty(w * h * 4, dtype=np.float32)
+        im.pixels.foreach_get(px)
+        px = px.reshape(h, w, 4)
+        vuv = np.zeros((nv, 2))
+        vuv[vi] = uv
+        xi = np.clip((vuv[:, 0] * w).astype(int), 0, w - 1)
+        yi = np.clip((vuv[:, 1] * h).astype(int), 0, h - 1)
+        lum = px[yi, xi, :3].max(axis=1)
+        keep = lum > self.KEY_LO
+        tri = vi.reshape(-1, 3)
+        tri_uv = uv.reshape(-1, 3, 2)
+        tk = keep[tri].all(axis=1)
+        # depth edges inside the figure (a shoulder in front of the jaw): MoGe joins them with long faces seen
+        # edge-on; drop faces much longer than their neighbours (more than 4% of their distance)
+        p = co[tri[tk]]
+        edge = np.max(np.linalg.norm(p - np.roll(p, 1, axis=1), axis=2), axis=1)
+        dist = np.linalg.norm(p.mean(axis=1), axis=1)
+        ok = np.zeros(len(tri), bool)
+        ok[np.nonzero(tk)[0]] = edge < 0.04 * dist
+        tri, tri_uv = tri[ok], tri_uv[ok]
+        used, inv = np.unique(tri.ravel(), return_inverse=True)
+        pts = co[used]
+        lead = bpy.data.meshes.new(f"lead{i}")
+        lead.vertices.add(len(pts))
+        lead.vertices.foreach_set("co", pts.astype(np.float32).ravel())
+        lead.loops.add(len(tri) * 3)
+        lead.loops.foreach_set("vertex_index", inv.astype(np.int32))
+        lead.polygons.add(len(tri))
+        lead.polygons.foreach_set("loop_start", (np.arange(len(tri)) * 3).astype(np.int32))
+        lead.uv_layers.new(name="UV").data.foreach_set("uv", tri_uv.astype(np.float32).ravel())
+        lead.update()
+        for o in new:
+            bpy.data.objects.remove(o, do_unlink=True)
+        print(f"vj: portrait mesh {len(pts)} points, {len(tri)} faces (of {nv} / {nl // 3})", flush=True)
+        # the figure's centre (weighted to the bright parts), size and head
+        wgt = np.clip(lum[used], 0, 1) ** 2 + 1e-4
+        c = (pts * wgt[:, None]).sum(0) / wgt.sum()
+        zs = pts[:, 2]
+        L = {"c": c, "size": float(np.percentile(zs, 98) - np.percentile(zs, 2)),
+             "wx": float(np.percentile(pts[:, 0], 98) - np.percentile(pts[:, 0], 2)),
+             "head": np.array([c[0], c[1], np.percentile(zs, 85)]), "fov": fov}
+        # orb: at the camera point - turning it moves the lead across the screen without changing how it looks
+        L["orb"] = link(bpy.data.objects.new(f"orb{i}", None))
+        L["orb"].rotation_mode = "QUATERNION"
+        L["piv"] = link(bpy.data.objects.new(f"piv{i}", None))
+        L["piv"].parent = L["orb"]
+        L["piv"].location = tuple(c)
+        ob = link(bpy.data.objects.new(f"lead{i}", lead))
+        ob.parent = L["piv"]
+        ob.location = tuple(-c)
+        ob.data.materials.append(self.lead_material(path.parent))
+        L["ob"] = ob
+        L.update(str=self.str, hue=self.hue, tint=self.tint, tintf=self.tintf, wt=self.wt, wave=self.wave,
+                 fade=self.fade, rects=[self.rect])
+        return L
+
+    @staticmethod
+    def screen_crop(nt):
+        """A 0/1 factor: inside a screen rectangle (window coordinates x0, y0, x1, y1; the four Value nodes)."""
+        N, L = nt.nodes.new, nt.links.new
+        tc = N("ShaderNodeTexCoord")
+        sp = N("ShaderNodeSeparateXYZ")
+        L(tc.outputs["Window"], sp.inputs[0])
+        vals, fac = [], None
+        for ax, op, dv in (("X", "GREATER_THAN", -1.0), ("Y", "GREATER_THAN", -1.0), ("X", "LESS_THAN", 2.0),
+                           ("Y", "LESS_THAN", 2.0)):
+            vn = N("ShaderNodeValue")
+            vn.outputs[0].default_value = dv
+            cm = N("ShaderNodeMath")
+            cm.operation = op
+            L(sp.outputs[ax], cm.inputs[0])
+            L(vn.outputs[0], cm.inputs[1])
+            vals.append(vn)
+            if fac is None:
+                fac = cm.outputs[0]
+            else:
+                mm = N("ShaderNodeMath")
+                mm.operation = "MULTIPLY"
+                L(fac, mm.inputs[0])
+                L(cm.outputs[0], mm.inputs[1])
+                fac = mm.outputs[0]
+        return fac, vals
+
+    def lead_material(self, d):
+        m = bpy.data.materials.new("lead")
+        m.use_nodes = True
+        try:
+            m.surface_render_method = "DITHERED"
+        except AttributeError:
+            m.blend_method = "HASHED"
+        nt = m.node_tree
+        nt.nodes.clear()
+        N, L = nt.nodes.new, nt.links.new
+        out = N("ShaderNodeOutputMaterial")
+        uvn = N("ShaderNodeUVMap")
+        uvn.uv_map = "UV"
+        # water-wave ripple: the picture coordinates pushed by slowly moving noise (strength WAVE, time WT)
+        noise = N("ShaderNodeTexNoise")
+        noise.noise_dimensions = "4D"
+        noise.inputs["Scale"].default_value = 9.0
+        noise.inputs["Detail"].default_value = 1.0
+        self.wt = N("ShaderNodeValue")
+        L(self.wt.outputs[0], noise.inputs["W"])
+        L(uvn.outputs["UV"], noise.inputs["Vector"])
+        sub = N("ShaderNodeVectorMath")
+        sub.operation = "SUBTRACT"
+        L(noise.outputs["Color"], sub.inputs[0])
+        sub.inputs[1].default_value = (0.5, 0.5, 0.5)
+        self.wave = N("ShaderNodeValue")
+        sc = N("ShaderNodeVectorMath")
+        sc.operation = "SCALE"
+        L(sub.outputs[0], sc.inputs[0])
+        L(self.wave.outputs[0], sc.inputs["Scale"])
+        add = N("ShaderNodeVectorMath")
+        add.operation = "ADD"
+        L(uvn.outputs["UV"], add.inputs[0])
+        L(sc.outputs[0], add.inputs[1])
+        tex = N("ShaderNodeTexImage")
+        hi = d / "image_hi.jpg"
+        tex.image = bpy.data.images.load(str(hi if hi.is_file() else d / "image.png"), check_existing=True)
+        tex.extension = "EXTEND"
+        L(add.outputs[0], tex.inputs["Vector"])
+        # colour: hue drift / jumps (HUE, 0 = none) and a light rainbow tint (TINT colour, TINTF amount)
+        hs = N("ShaderNodeHueSaturation")
+        self.hue = hs.inputs["Hue"]
+        hs.inputs["Saturation"].default_value = 1.15
+        L(tex.outputs["Color"], hs.inputs["Color"])
+        mix = N("ShaderNodeMix")
+        mix.data_type = "RGBA"
+        mix.blend_type = "SCREEN"
+        self.tintf = mix.inputs["Factor"]
+        self.tint = mix.inputs[7]
+        L(hs.outputs["Color"], mix.inputs[6])
+        # the object colour: brightness (rgb) and fade (alpha) of one object - the orbit's copies share this
+        # material; the leads themselves keep the default white
+        oi = N("ShaderNodeObjectInfo")
+        om = N("ShaderNodeVectorMath")
+        om.operation = "MULTIPLY"
+        L(mix.outputs[2], om.inputs[0])
+        L(oi.outputs["Color"], om.inputs[1])
+        em = N("ShaderNodeEmission")
+        L(om.outputs[0], em.inputs["Color"])
+        self.str = em.inputs["Strength"]
+        # alpha: the black background keyed out (soft edge between KEY_LO and KEY_HI of the brightest channel)
+        sep = N("ShaderNodeSeparateColor")
+        L(tex.outputs["Color"], sep.inputs[0])
+        mx1 = N("ShaderNodeMath")
+        mx1.operation = "MAXIMUM"
+        L(sep.outputs[0], mx1.inputs[0])
+        L(sep.outputs[1], mx1.inputs[1])
+        mx2 = N("ShaderNodeMath")
+        mx2.operation = "MAXIMUM"
+        L(mx1.outputs[0], mx2.inputs[0])
+        L(sep.outputs[2], mx2.inputs[1])
+        key = N("ShaderNodeMapRange")
+        key.interpolation_type = "SMOOTHSTEP"
+        key.inputs["From Min"].default_value, key.inputs["From Max"].default_value = self.KEY_LO, self.KEY_HI
+        L(mx2.outputs[0], key.inputs["Value"])
+        # the picture's own edges fade out (the bottom more: a bust is cut off by the frame, which showed as a
+        # straight line under the chest once the camera pulled back)
+        sp = N("ShaderNodeSeparateXYZ")
+        L(uvn.outputs["UV"], sp.inputs[0])
+        edge = None
+        for ax, lo_, hi_ in (("X", 0.0, 0.05), ("X", 1.0, 0.95), ("Y", 0.0, 0.18), ("Y", 1.0, 0.96)):
+            f = N("ShaderNodeMapRange")
+            f.interpolation_type = "SMOOTHSTEP"
+            f.inputs["From Min"].default_value, f.inputs["From Max"].default_value = lo_, hi_
+            L(sp.outputs[ax], f.inputs["Value"])
+            if edge is None:
+                edge = f.outputs[0]
+            else:
+                mm = N("ShaderNodeMath")
+                mm.operation = "MULTIPLY"
+                L(edge, mm.inputs[0])
+                L(f.outputs[0], mm.inputs[1])
+                edge = mm.outputs[0]
+        km0 = N("ShaderNodeMath")
+        km0.operation = "MULTIPLY"
+        L(key.outputs[0], km0.inputs[0])
+        L(edge, km0.inputs[1])
+        self.fade = N("ShaderNodeValue")   # cross-fade between leads (1 = fully there)
+        self.fade.outputs[0].default_value = 1.0
+        km1 = N("ShaderNodeMath")
+        km1.operation = "MULTIPLY"
+        L(km0.outputs[0], km1.inputs[0])
+        L(self.fade.outputs[0], km1.inputs[1])
+        km2 = N("ShaderNodeMath")
+        km2.operation = "MULTIPLY"
+        L(km1.outputs[0], km2.inputs[0])
+        L(oi.outputs["Alpha"], km2.inputs[1])
+        crop, self.rect = self.screen_crop(nt)   # split screen: only inside this lead's cell
+        km = N("ShaderNodeMath")
+        km.operation = "MULTIPLY"
+        L(km2.outputs[0], km.inputs[0])
+        L(crop, km.inputs[1])
+        tr = N("ShaderNodeBsdfTransparent")
+        ms = N("ShaderNodeMixShader")
+        L(km.outputs[0], ms.inputs[0])
+        L(tr.outputs[0], ms.inputs[1])
+        L(em.outputs[0], ms.inputs[2])
+        L(ms.outputs[0], out.inputs["Surface"])
+        return m
+
+    def halo_setup(self, Ld):
+        """A spinning rainbow glow behind a lead (under its pivot, so it follows it): hue round the centre (ROT
+        turns it), fading outward."""
+        c, s = Ld["c"], Ld["size"]
+        bpy.ops.mesh.primitive_plane_add(size=2)
+        pl = bpy.context.active_object
+        pl.name = "halo"
+        pl.parent = Ld["piv"]
+        pl.location = (0, c[1] * 0.25, 0)
+        pl.rotation_euler = (math.pi / 2, 0, 0)
+        k = 0.75 * s
+        pl.scale = (k * 1.3, k, 1)
+        m = bpy.data.materials.new("halo")
+        m.use_nodes = True
+        nt = m.node_tree
+        nt.nodes.clear()
+        N, L = nt.nodes.new, nt.links.new
+        out = N("ShaderNodeOutputMaterial")
+        tc = N("ShaderNodeTexCoord")
+        sep = N("ShaderNodeSeparateXYZ")
+        L(tc.outputs["Object"], sep.inputs[0])
+        at = N("ShaderNodeMath")
+        at.operation = "ARCTAN2"
+        L(sep.outputs["Y"], at.inputs[0])
+        L(sep.outputs["X"], at.inputs[1])
+        a2 = N("ShaderNodeMath")
+        a2.operation = "MULTIPLY_ADD"
+        L(at.outputs[0], a2.inputs[0])
+        a2.inputs[1].default_value = 1 / (2 * math.pi)
+        Ld["rot"] = a2.inputs[2]
+        fr = N("ShaderNodeMath")
+        fr.operation = "FRACT"
+        L(a2.outputs[0], fr.inputs[0])
+        hsv = N("ShaderNodeCombineColor")
+        hsv.mode = "HSV"
+        L(fr.outputs[0], hsv.inputs[0])
+        hsv.inputs[1].default_value = 0.85
+        hsv.inputs[2].default_value = 1.0
+        ln = N("ShaderNodeVectorMath")
+        ln.operation = "LENGTH"
+        L(tc.outputs["Object"], ln.inputs[0])
+        fall = N("ShaderNodeMapRange")
+        fall.inputs["From Min"].default_value, fall.inputs["From Max"].default_value = 0.05, 1.0
+        fall.inputs["To Min"].default_value, fall.inputs["To Max"].default_value = 1.0, 0.0
+        L(ln.outputs["Value"], fall.inputs["Value"])
+        pw = N("ShaderNodeMath")
+        pw.operation = "POWER"
+        L(fall.outputs[0], pw.inputs[0])
+        pw.inputs[1].default_value = 2.2
+        mul = N("ShaderNodeMath")
+        mul.operation = "MULTIPLY"
+        L(pw.outputs[0], mul.inputs[0])
+        Ld["halo"] = mul.inputs[1]
+        crop, vals = self.screen_crop(nt)
+        Ld["rects"].append(vals)
+        mul2 = N("ShaderNodeMath")
+        mul2.operation = "MULTIPLY"
+        L(mul.outputs[0], mul2.inputs[0])
+        L(crop, mul2.inputs[1])
+        em = N("ShaderNodeEmission")
+        L(hsv.outputs[0], em.inputs["Color"])
+        L(mul2.outputs[0], em.inputs["Strength"])
+        # added light, see-through: it must not hide what is behind it (the drop's flash, stars)
+        tr = N("ShaderNodeBsdfTransparent")
+        ad = N("ShaderNodeAddShader")
+        L(tr.outputs[0], ad.inputs[0])
+        L(em.outputs[0], ad.inputs[1])
+        L(ad.outputs[0], out.inputs["Surface"])
+        try:
+            m.surface_render_method = "BLENDED"
+        except AttributeError:
+            m.blend_method = "BLEND"
+        pl.data.materials.append(m)
+
+    def stars_setup(self):
+        r, c, s = self.rng, self.c, self.size
+        n = int(500 + 600 * self.k)
+        cy = float(c[1])
+        self.st0 = np.column_stack([c[0] + (r.random(n) - 0.5) * 3.2 * s * 1.8, r.random(n),
+                                    c[2] + (r.random(n) - 0.5) * 3.2 * s])
+        self.st_y = (0.25 * cy, 1.6 * cy)
+        self.st_ph = r.random(n) * 6.283
+        self.star_mat = emit_material("star", ["#ffffff"] + list(self.pal[:2]))
+        self.star = ico("star", 0.0016 * cy, 1, self.star_mat)
+        self.stars = point_instancer("stars", n, self.star)
+
+    @staticmethod
+    def _h(*a):
+        return int(hashlib.md5(repr(a).encode()).hexdigest()[:8], 16)
+
+    def update(self, t, v):
+        k, s = self.k, self.speed
+        loud = v["loud"] > 0.5
+        bar = int(v["bar"])
+        rel = max(0, bar - self.bar0)
+        kick, bass = v["kick"], v["bass"]
+        # which lead: one at a time, the next every `switch` bars (counted from the part's start); the new one
+        # cross-fades in over the first 1/8 bar with a flash, the camera cuts to it on the bar line
+        n, sw = len(self.leads), self.switch
+        ph = min(max(v["phase"], 0.0), 0.999)
+        if n == 1 and self.k >= 0.7:   # a single lead in a strong part turns the other way every 4 bars
+            sw = 4
+        stepping = self.layout != "orbit" and (n > 1 or self.k >= 0.7)
+        slot = rel // sw if stepping else 0
+        into = (rel % sw) + ph if stepping else 99.0   # bars since this step came in
+        cur = self.state(slot)
+        prev = self.state(slot - 1) if stepping and slot > 0 else cur
+        changed = prev != cur
+        w = 1.0
+        if changed and into < 0.125:   # the step's first 1/8 bar: fade / slide from the previous places
+            x = into / 0.125
+            w = x * x * (3 - 2 * x)
+        else:
+            prev = cur
+        swflash = max(0.0, 1 - into / 0.25) if changed else 0.0
+        if self.layout == "orbit":
+            self.c, self.head, self.lens0 = self.G, self.ohead, self.lens_grp
+            self.size = float(self.leads[self.center]["size"])
+        elif self.layout == "solo":
+            ia = next(iter(cur))
+            A = self.leads[ia]
+            self.c, self.head, self.size, self.lens0 = A["c"], A["head"], A["size"], A["lens0"]
+            if cur[ia][1]:   # mirrored about the camera axis
+                self.c = A["c"] * np.array([-1.0, 1, 1])
+                self.head = A["head"] * np.array([-1.0, 1, 1])
+        else:
+            self.c, self.head, self.lens0 = self.G, self.G, self.lens_grp
+            self.size = float(np.mean([L["size"] for L in self.leads]))
+        # breathing: scale about the figure's centre with the bass, a bump on every kick
+        sc = 1 + (0.035 + 0.03 * loud) * bass * (0.5 + k) + (0.025 + 0.035 * loud) * kick + 0.04 * swflash
+        # light: base glow, kicks flash, the first hit of a loud bar flashes harder
+        strength = 0.85 + 0.2 * v["level"] + (0.25 + 0.45 * loud) * k * kick             + 0.45 * v["bighit"] * loud + 0.6 * v["drop"] + (0.25 if self.layout == "grid" else 0.8) * swflash
+        # several on screen: the kicks answer each other - duo: the left one on odd bars, the right on even;
+        # grid: each hit lights one cell
+        hot = -1
+        if self.layout == "duo":
+            hot = rel % 2
+        elif self.layout == "grid" and loud:
+            hot = self._h(self.bar0, int(v["hitno"])) % self.ncell
+        # colour: a slow drift; when loud the hue also jumps each bar (and a little on snares)
+        hue = 0.035 * math.sin(t * 0.25 * s)
+        if loud:   # neighbouring hues only (a blue-pink figure turns violet / cyan / magenta, never green)
+            hue += (-0.09, -0.045, 0.0, 0.045, 0.09)[self._h(self.bar0, rel) % 5] + 0.02 * v["snare"]
+        rb = (t * 0.05 * s) % 1.0
+        import colorsys
+        tint = (*colorsys.hsv_to_rgb(rb, 1.0, 1.0), 1)
+        halo = 0.025 + 0.05 * v["level"] + (0.04 + 0.08 * loud) * kick * k + 0.25 * v["drop"] + 0.15 * swflash
+        self.place_heads = {}
+        if self.layout == "orbit":
+            self.orbit_update(t, v, sc, strength, hue, tint, loud, rel, ph)
+        for i, L in enumerate(self.leads if self.layout != "orbit" else ()):
+            sc_, sp_ = cur.get(i), prev.get(i)   # (place, mirrored) now / in the step before
+            slide = False
+            if sc_ is None and sp_ is None:
+                f, st_ = 0.0, None
+            elif sc_ is not None and sp_ is not None and sc_ != sp_:
+                if self.layout == "duo" and sc_[1] == sp_[1]:   # duo, same way round: slide to the new place
+                    f, st_, slide = 1.0, sc_, True
+                    q0, g0, r0 = self.pose(i, sp_[0], sp_[1])
+                    q1, g1, r1 = self.pose(i, sc_[0], sc_[1])
+                    q, g = q0.slerp(q1, w), g0 + (g1 - g0) * w
+                    rect = tuple(a + (b - a) * w for a, b in zip(r0, r1))
+                else:   # another place in a row / turning round: out, then in (sliding through each other
+                    # stacks their glow into a white blur; a mirror can't turn smoothly)
+                    f, st_ = (1 - 2 * w, sp_) if w < 0.5 else (2 * w - 1, sc_)
+            elif sc_ is not None:
+                f, st_ = (w if sp_ is None else 1.0), sc_
+            else:
+                f, st_ = 1 - w, sp_
+            place, mir = st_ if st_ else (None, False)
+            pc = sc_[0] if sc_ else None
+            if st_ is not None and not slide:
+                q, g, rect = self.pose(i, place, mir)
+            L["fade"].outputs[0].default_value = f
+            if f <= 0:
+                L["piv"].scale = (1e-4, 1e-4, 1e-4)   # hidden leads shrink to nothing (cheaper than hiding)
+                continue
+            L["orb"].rotation_quaternion = q
+            L["orb"].scale = (-1 if mir else 1, 1, 1)
+            z = sc * g
+            L["piv"].scale = (z, z, z)
+            L["piv"].rotation_euler = (0, 0.012 * math.sin(t * 0.7 * s) * (1 + loud), 0)
+            for vals in L["rects"]:
+                for vn, x in zip(vals, rect):
+                    vn.outputs[0].default_value = x
+            if pc is not None:
+                self.place_heads[pc] = self.world_head(i, q, g, mir)
+            ex = (0.35 + 0.5 * loud) * kick * k if place == hot else 0.0
+            L["str"].default_value = strength + ex
+            L["hue"].default_value = (0.5 + hue + (0.06 * place if self.layout != "solo" else 0)) % 1.0
+            L["tint"].default_value = tint
+            L["tintf"].default_value = 0.05 + 0.08 * loud * kick
+            L["wt"].outputs[0].default_value = t * 0.35 * s + 3.1 * i
+            L["wave"].outputs[0].default_value = 0.0012 + 0.004 * bass * k + 0.003 * v["build"]
+            L["rot"].default_value = t * 0.06 * s + 0.02 * v["cbass"] + 0.3 * i
+            L["halo"].default_value = f * (halo + (0.6 * ex if ex else 0.0)) * (0.7 if self.layout == "grid" else 1)
+        # stars drift toward the camera (faster when loud), twinkle with the hi-hats
+        lo_, hi_ = self.st_y
+        span = hi_ - lo_
+        y = lo_ + ((self.st0[:, 1] * span - (t * 0.02 * s + 0.06 * v["clevel"]) * span) % span)
+        pts = self.st0.copy()
+        pts[:, 1] = y
+        write_points(self.stars, pts)
+        set_strength(self.star_mat, 1.5 + 5 * v["high"] + 3 * kick * loud)
+        st = 0.7 + 0.8 * v["high"]
+        self.star.scale = (st, st, st)
+        self.camera_update(t, v, loud, rel)
+        if getattr(self, "rays", None):   # the rays stream out from the figure's head, wherever the camera puts it
+            from bpy_extras.object_utils import world_to_camera_view
+            from mathutils import Vector
+            bpy.context.view_layer.update()
+            p = world_to_camera_view(bpy.context.scene, self.cam, Vector(tuple(self.head)))
+            self.rays.inputs["Sun Position"].default_value = (min(max(p.x, 0), 1), min(max(p.y, 0), 1))
+            self.rays.inputs["Strength"].default_value = 0.2 + 0.3 * v["level"] + 0.35 * kick * loud + 0.5 * v["drop"]
+
+    def camera_update(self, t, v, loud, rel):
+        s = self.speed
+        prog = (t - self.sec["start"]) / max(1.0, self.sec["end"] - self.sec["start"])
+        if self.layout in ("duo", "grid", "orbit"):
+            yaw, pitch, lm, aim = 3 * math.sin(t * 0.13 * s), 1.5 * math.sin(t * 0.09 * s + 1), 1.0, 0.0
+            if loud and rel >= 2:   # every 2 bars: all of them / in close on one / from low / from high
+                ph = min(max(v["phase"], 0), 0.999)
+                pick = ("all", "one", "one", "all", "low", "high")[self._h(self.bar0, rel // 2, 5) % 6]
+                one = self._h(self.bar0, rel // 2, 7) % self.ncell
+                if pick == "one" and one in self.place_heads:
+                    self.head = self.place_heads[one]
+                    lm, aim = {"duo": (1.45, 0.9), "grid": (1.9, 0.95)}.get(self.layout, (1.35, 0.7))
+                elif pick == "low":
+                    pitch, lm = pitch - 5, 1.06
+                elif pick == "high":
+                    pitch, lm = pitch + 5, 1.06
+                yaw += 1.5 * math.sin((rel % 2 + ph) * math.pi / 2)
+        elif loud:   # a framing per 2 bars, cut on the bar line
+            names = list(self.FRAMES)
+            idx = rel // 2
+            yaw, pitch, lm, aim = self.FRAMES["wide" if idx == 0 else names[self._h(self.bar0, idx, 3) % len(names)]]
+            ph = min(max(v["phase"], 0), 0.999)
+            yaw += 2.5 * math.sin((rel % 2 + ph) * math.pi / 2)   # a small move inside the shot
+        else:      # a slow continuous sway
+            amp = {"orbit": 9, "drift": 5, "push": 3}.get(self.cam_mode, 5)
+            yaw, pitch = amp * math.sin(t * 0.13 * s), 2.5 * math.sin(t * 0.09 * s + 1)
+            lm = 0.86 + (0.25 * prog if self.cam_mode == "push" else 0.04 * math.sin(t * 0.07 * s))
+            aim = 0.2 if self.cam_mode == "push" else 0.0
+        from mathutils import Matrix, Vector
+        c = Vector(tuple(self.c))
+        d0 = Vector((0, 0, 0)) - c
+        side = d0.cross(Vector((0, 0, 1))).normalized()
+        d = Matrix.Rotation(math.radians(pitch), 3, side) @ (Matrix.Rotation(math.radians(yaw), 3, "Z") @ d0)
+        shake = 0.004 * self.k * v["kick"] * d0.length * (1 + loud)
+        self.cam.location = c + d + Vector((shake * math.sin(t * 41), 0, shake * math.cos(t * 37)))
+        base = Vector((0, float(self.c[1]), 0))   # the original view's aim (straight ahead at the figure's depth)
+        tgt = base.lerp(Vector(tuple(self.head)), aim)
+        look_at(self.cam, tuple(tgt))
+        self.cam.data.lens = self.lens0 * lm * (1 + 0.05 * v["bighit"] * loud + 0.015 * v["kick"])
+
+
 CLASSES = {"particles": Particles, "tunnel": Tunnel, "grid": Grid, "orbit": Orbit, "terrain": Terrain,
            "lasers": Lasers, "cubes": Cubes, "helix": Helix, "warp": Warp, "spectrum": Spectrum, "trail": Trail,
-           "custom": Custom, "lightshow": LightShow}
+           "custom": Custom, "lightshow": LightShow, "portrait": Portrait}
 
 
 # ---------------------------------------------------------------- scene / render setup
@@ -3071,6 +4054,7 @@ def setup_scene(spec, W, H, fps, samples):
                 pass
         break
     print(f"vj: colour {vs.view_transform} / {vs.look}", flush=True)
+    VIEW[:] = [vs.view_transform, vs.look]
     img = sc.render.image_settings
     img.media_type = "IMAGE"
     img.file_format = "JPEG"
@@ -3096,7 +4080,18 @@ def setup_scene(spec, W, H, fps, samples):
             print(f"glare {key}: {e}")
     out = ng.nodes.new("NodeGroupOutput")
     ng.links.new(rl.outputs["Image"], gl.inputs["Image"])
-    ng.links.new(gl.outputs[0], out.inputs[0])
+    # god rays from the bright parts (the pulse portrait turns them on; muted for every other template)
+    rays = ng.nodes.new("CompositorNodeGlare")
+    rays.name = "RAYS"
+    for key, val in (("Type", "Sun Beams"), ("Quality", "Medium"), ("Threshold", 0.55), ("Strength", 0.3),
+                     ("Size", 0.35), ("Sun Position", (0.5, 0.6))):
+        try:
+            rays.inputs[key].default_value = val
+        except Exception as e:
+            print(f"rays {key}: {e}")
+    rays.mute = True
+    ng.links.new(gl.outputs[0], rays.inputs["Image"])
+    ng.links.new(rays.outputs[0], out.inputs[0])
     sc.compositing_node_group = ng
     return sc, bg, gl
 
@@ -3106,6 +4101,12 @@ def plain_render(sc):
     sc.eevee.use_shadows = False
     sc.eevee.use_raytracing = False
     world_env([], False)
+    rays = sc.compositing_node_group.nodes.get("RAYS") if sc.compositing_node_group else None
+    if rays:
+        rays.mute = True
+    if VIEW and sc.view_settings.view_transform != VIEW[0]:
+        sc.view_settings.view_transform = VIEW[0]
+        sc.view_settings.look = VIEW[1]
 
 
 def complete_curves(curves, n, fps):
@@ -3193,11 +4194,12 @@ def frame_handler(tpl, sec, si, curves, fps, n, bg, bg_base, glare):
             tpl.update(t, v)
         flash = max(0.0, 1 - (t - sec["start"]) / 0.35) if si > 0 else 0.0   # section change: brief flash
         lift = 0.6 * intensity * v["kick"] + 6 * flash
-        if isinstance(tpl, LightShow):   # the room is lit by its fixtures; a drop only tints the haze a little
+        if isinstance(tpl, (LightShow, Portrait)):   # lit by its own glow; a drop only tints the black a little
             lift, flash = 0.0, 0.0
         if getattr(tpl, "show_mode", False):   # the light show: the background stays dark, no section flash
             lift = 0.3 * intensity * v["kick"] * tpl.lit_amt
-        w = min(1.0, v["drop"] ** 1.5) * (0.08 if isinstance(tpl, LightShow) else 1.0)   # the drop lands: the whole background goes white for a moment
+        w = min(1.0, v["drop"] ** 1.5) * (0.08 if isinstance(tpl, LightShow) else 0.0 if isinstance(tpl, Portrait)
+                                          else 1.0)   # the drop lands: the whole background goes white for a moment
         bg.inputs[0].default_value = tuple(min(1, c * (1 + 3 * lift)) * (1 - w) + w for c in bg_base[:3]) + (1,)
         glare.inputs["Strength"].default_value = 0.7 + 0.6 * intensity * v["kick"] + 0.5 * flash + 0.8 * w
     return frame_update
@@ -3249,6 +4251,8 @@ def main():
     for sec in spec["sections"]:
         if sec.get("backdrop"):
             sec["backdrop_abs"] = str(proj / sec["backdrop"] / "mesh.glb")
+        if sec.get("leads"):   # a pulse portrait with several leads
+            sec["leads_abs"] = [str(proj / d / "mesh.glb") for d in sec["leads"]]
         for L in (sec.get("scene") or {}).get("layers") or []:
             if L.get("image"):
                 L["image_abs"] = str(proj / L["image"])

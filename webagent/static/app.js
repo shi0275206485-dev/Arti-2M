@@ -37,7 +37,7 @@ async function refreshList() {
     const flag = st.includes("error") ? "出错" : st.includes("waiting") ? "等待确认" : st.includes("running") ? "进行中" : "";
     const cls = st.includes("error") ? "bad" : st.includes("waiting") ? "warn" : st.includes("running") ? "run" : done === st.length ? "ok" : "";
     return `<div class="pcard" data-id="${esc(p.id)}">
-      <div class="cover wide" style="${coverStyle(p.id)}">${flag ? `<span class="flag ${cls}">${t(flag)}</span>` : ""}
+      <div class="cover wide" style="${coverStyle(p.id, p.banner ? `/api/projects/${encodeURIComponent(p.id)}/banner.jpg?t=${p.banner}` : "")}">${flag ? `<span class="flag ${cls}">${t(flag)}</span>` : ""}
         ${st.includes("running") ? "" : `<button class="del" data-del="${esc(p.id)}" data-title="${esc(p.title)}" title="${esc(t("删除"))}" aria-label="Delete">🗑</button>`}</div>
       <div class="st">${esc(p.title)}</div>
       <div class="bar"><i style="width:${Math.round(100 * done / st.length)}%"></i></div>
@@ -235,7 +235,7 @@ function renderCastPick() {
     const id = b.dataset.pick;
     if (castPicked.has(id)) castPicked.delete(id);
     else {
-      if (castPicked.size >= 2) return alert(t("最多选 2 个角色"));
+      if (castPicked.size >= (newOpts.vmode === "montage" ? 12 : 2)) return alert(t(newOpts.vmode === "montage" ? "最多选 12 个角色" : "最多选 2 个角色"));
       const name = castList.find((c) => c.id === id)?.name;
       if (castList.some((c) => castPicked.has(c.id) && c.name === name)) return alert(t("这两个角色同名"));
       castPicked.add(id);
@@ -320,13 +320,13 @@ function renderPanel(stage) {
     else {
       h += `<div class="kv"><div>${t("标题")}</div><input id="c_title" value="${esc(c.title)}">
         <div>${t("曲风")}</div><textarea id="c_style" rows="2">${esc(c.style)}</textarea>
-        ${c.vj ? "" : `<div>${t("舞台底图")}</div><textarea id="c_plate" rows="3">${esc(c.stage_plate)}</textarea>
+        ${c.vj ? "" : `${c.montage ? "" : `<div>${t("舞台底图")}</div><textarea id="c_plate" rows="3">${esc(c.stage_plate)}</textarea>`}
         <div>${t("画面风格")}</div><textarea id="c_fstyle" rows="2">${esc(c.frame_style)}</textarea>`}</div>
-        ${c.vj ? `<p class="muted">${t("VJ 模式：没有成员和舞台，画面方案在分析完节拍后按段落设计。")}</p>` : `<div class="label">${t("成员")}</div>`}` + c.members.map((m, i) => `<div class="kv"><div>${esc(m.name)}</div>
+        ${c.vj ? `<p class="muted">${t("VJ 模式：没有成员和舞台，画面方案在分析完节拍后按段落设计。")}</p>` : c.montage ? `<p class="muted">${t("人物快剪：画面风格是所有人物共用的画风；人物在分析完节拍后写出来，可以逐个修改。")}</p>` : `<div class="label">${t("成员")}</div>`}` + c.members.map((m, i) => `<div class="kv"><div>${esc(m.name)}</div>
         <textarea data-m="${i}" rows="3">${esc(m.look)}</textarea></div>`).join("") +
         (c.locations?.length ? `<div class="label">${t("场景（故事模式）")}</div>` + c.locations.map((l, i) => `<div class="kv"><div>${esc(l.key)}</div>
         <textarea data-loc="${i}" rows="2">${esc(l.description)}</textarea></div>`).join("") : "") +
-        (c.vj ? "" : `<div class="label">${t("灯光状态")}</div>`) + `<div class="muted">${c.lights.map((l) => `<b>${esc(l.key)}</b>: ${esc(l.description)}`).join("<br>")}</div>
+        (c.vj || c.montage ? "" : `<div class="label">${t("灯光状态")}</div>`) + `<div class="muted">${c.lights.map((l) => `<b>${esc(l.key)}</b>: ${esc(l.description)}`).join("<br>")}</div>
         <div class="label">${t("歌词")}</div><textarea id="c_lyrics" rows="18">${esc(c.lyrics)}</textarea>` +
         actionsBar(stage, `<button id="savec">${t("保存修改")}</button><button data-act="regen_concept" data-confirm="${esc(t("重新让 Claude 写概念？当前修改会丢失。"))}">${t("重新生成概念")}</button>`);
     }
@@ -340,6 +340,8 @@ function renderPanel(stage) {
       <div class="refs">${r.cands.map((f, k) => `<div class="card ${r.chosen && r.chosen.cand === k ? "chosen" : ""}" data-ref="${esc(name)}" data-k="${k}">
       <img src="${F("shots/refs/" + f)}?v=${Date.now() % 100000}"><div class="meta">${t("候选 {0}", k)}</div></div>`).join("")}</div>`).join("");
     h += actionsBar(stage, `<button data-act="regen_refs">${t("重新生成候选")}</button>`);
+  } else if (stage === "design" && data.montage) {
+    h += montagePanel();
   } else if (stage === "design") {
     h += `<div id="board"><p class="muted">${t("读取分镜…")}</p></div>`;
     if (data.plates?.length) h += `<details><summary>${t(data.plates.length > 1 ? "场景底图" : "舞台底图")}</summary><div class="platerow">${data.plates.map((f) =>
@@ -361,7 +363,7 @@ function renderPanel(stage) {
         const badge = q ? `<span class="badge ${q.ok ? "ok" : "bad"}">${q.ok ? "QC ✓" : "QC ✗"}</span>` : "";
         const media = vid ? (s.clip_file ? `<video src="${F(s.clip_file)}" muted loop preload="metadata"></video>` : `<img>`)
           : (s.frame_file ? `<img src="${F(s.frame_file)}" loading="lazy">` : `<img>`);
-        return `<div class="card" data-shot="${s.id}">${media}${badge}<div class="meta">${s.id} · ${esc(s.shot)} · ${esc(s.members.join("+") || t("空镜"))}${s.lipsync ? " · 🎤" + esc(s.lipsync) : ""}</div></div>`;
+        return `<div class="card" data-shot="${s.id}">${media}${badge}<div class="meta">${s.id} · ${esc(s.shot)}${s.figure ? "" : " · " + esc(s.members.join("+") || t("空镜"))}${s.lipsync ? " · 🎤" + esc(s.lipsync) : ""}</div></div>`;
       }).join("") + `</div>`;
     const unchecked = data.shots.filter((s) => (vid ? s.clip_file : s.frame_file) && !(vid ? s.qc_clip : s.qc_frame)).length;
     h += actionsBar(stage, data.state.stages[stage].status === "done" && unchecked
@@ -370,14 +372,14 @@ function renderPanel(stage) {
     const portrait = data.opts?.aspect === "9:16";
     h += st.final ? `<video controls src="${F(st.final)}" style="${portrait ? "height:70vh" : "width:100%"};border-radius:8px;display:block"></video><p><a href="${F(st.final)}" download>${esc(t("下载 {0}", st.final))}</a></p>`
       : `<p class="muted">${t("按小节时间轴把所有片段拼接成片。")}</p>`;
-    h += postPanel(data.post);
+    h += postPanel(data.post, data.sections);
     h += actionsBar(stage, `<button id="postgo" class="${st.final ? "" : "hidden"}">${t("保存后期设置并重新拼接")}</button>`);
     h += publishPanel(st);
   }
   P.innerHTML = h;
   bindCommon();
   if (stage === "music") bindMusic(st);
-  if (stage === "design") { if (isVj) initVj(); else initBoard(); }
+  if (stage === "design") { if (isVj) initVj(); else if (data.montage) bindMontage(); else initBoard(); }
   if (stage === "assemble") { bindPost(); initPublish(); }
   const save = $("#savec");
   if (save) save.onclick = async () => {
@@ -402,10 +404,81 @@ function renderPanel(stage) {
   P.querySelectorAll("[data-shot]").forEach((el) => el.onclick = () => openShot(el.dataset.shot, stage === "videos"));
 }
 
-// ---------- post-production (final cut): captions, music-driven effects, colour grade, upscale
-const GRADE_OPTS = [["none", "原色"], ["warm", "暖调"], ["cool", "冷调"], ["tealorange", "青橙电影"], ["vintage", "复古"], ["bw", "黑白"], ["contrast", "高对比"]];
+// ---------- character montage (MV type "montage"): the character list is the design
+function montagePanel() {
+  const chars = data.state.montage?.characters || [], m = data.montage;
+  if (!chars.length) return `<p class="muted">${t("分析完节拍后，模型会写出一组不同的人物。")}</p>` + actionsBar("design");
+  const byId = Object.fromEntries(data.shots.map((s) => [s.id, s]));
+  return montageRange() + `<p class="muted">${t("{0} 个人物 · 成片 {1} 个切点（副歌每小节、其他每 2 小节换一个人物）· 改了的人物会重新出图和动画，没改的保留", chars.length, m.cuts)}</p>
+    <div id="montchars">${chars.map((c, i) => montageRow(c, byId[`s${String(i + 1).padStart(3, "0")}`])).join("")}</div>
+    <div class="row" style="margin-top:8px"><button id="montadd">${t("添加人物")}</button><button id="montsave" class="primary">${t("保存人物")}</button></div>` +
+    actionsBar("design", `<button data-act="regen_design" data-confirm="${esc(t("让模型重新写一组人物？当前人物和已生成的图都会换掉（文件保留）。"))}">${t("重新写一组人物")}</button>`);
+}
 
-function postPanel(post) {
+// song range + aspect ratio: a new range only re-cuts (pictures and clips stay); a new aspect makes them again
+function montageRange() {
+  const m = data.montage, o = data.opts, bars = m.bars || [];
+  if (!bars.length) return "";
+  const custom = typeof o.range === "object", [a, b] = m.range || [bars[0][0], bars[bars.length - 1][0]];
+  const barOpt = (v) => bars.map(([i, st, sec]) => `<option value="${i}" ${i === v ? "selected" : ""}>${i} · ${esc(sec)} · ${st.toFixed(1)}s</option>`).join("");
+  return `<div class="rangebar"><span class="muted">${t("范围")}</span>
+    <select id="mrange">${Object.entries(RANGE_LABEL).map(([k, l]) => `<option value="${k}" ${!custom && o.range === k ? "selected" : ""}>${t(l)}</option>`).join("")}
+      <option value="custom" ${custom ? "selected" : ""}>${t("自定义小节")}</option></select>
+    <span id="mcustom" class="${custom ? "" : "hidden"}">${t("从")} <select id="mfrom">${barOpt(a)}</select> ${t("到")} <select id="mto">${barOpt(b)}</select></span>
+    <span class="muted">${t("画幅")}</span><select id="maspect">${["16:9", "9:16", "1:1"].map((x) => `<option ${o.aspect === x ? "selected" : ""}>${x}</option>`).join("")}</select>
+    <button id="mropts" class="hidden">${t("应用")}</button>
+    <span class="muted">${m.range ? t("当前：小节 {0}–{1}", a, b) : t("当前：整首")} · ${m.seconds}s</span></div>
+    <p class="muted small">${t("改范围只重新排切点，已生成的人物图和动画都保留；改画幅要全部重新生成。")}</p>`;
+}
+
+function montageRow(c, s) {
+  const img = s?.frame_file ? `<img src="${F(s.frame_file)}" style="width:120px;border-radius:6px">` : `<div class="muted small" style="width:120px">${t("还没出图")}</div>`;
+  return `<div class="montchar row" style="align-items:flex-start;gap:10px;margin:8px 0" ${c.cast ? `data-cast="${esc(c.cast)}"` : ""}>${img}
+    <div style="flex:1;display:grid;gap:4px">
+      <div class="row"><input data-mk="name" value="${esc(c.name)}" style="width:12em"> <span class="muted small">${t("强调色")}</span>
+        <input data-mk="accent" value="${esc(c.accent)}" style="width:9em">${c.cast ? `<span class="muted small">${t("角色库")}</span>` : ""}
+        <button data-mdel title="${esc(t("删除"))}">✕</button></div>
+      <textarea data-mk="prompt" rows="2" placeholder="${esc(t("人物画面（英文更好）"))}">${esc(c.prompt)}</textarea>
+      <input data-mk="motion" value="${esc(c.motion)}" placeholder="${esc(t("小幅动作，例如：翅膀轻轻扇动"))}">
+    </div></div>`;
+}
+
+function bindMontage() {
+  const box = $("#montchars");
+  if (!box) return;
+  const read = () => [...box.querySelectorAll(".montchar")].map((r) => ({
+    ...Object.fromEntries([...r.querySelectorAll("[data-mk]")].map((el) => [el.dataset.mk, el.value.trim()])),
+    ...(r.dataset.cast ? { cast: r.dataset.cast } : {}) })).filter((c) => c.prompt);
+  const bindDel = () => box.querySelectorAll("[data-mdel]").forEach((b) => b.onclick = () => b.closest(".montchar").remove());
+  bindDel();
+  $("#montadd").onclick = () => {
+    const n = box.querySelectorAll(".montchar").length;
+    if (n >= 16) return alert(t("最多 16 个人物"));
+    box.insertAdjacentHTML("beforeend", montageRow({ name: `#${n + 1}`, prompt: "", motion: "", accent: data.montage.accents[n % data.montage.accents.length] }));
+    bindDel();
+  };
+  const showApply = () => { $("#mcustom").classList.toggle("hidden", $("#mrange").value !== "custom"); $("#mropts").classList.remove("hidden"); };
+  ["#mrange", "#mfrom", "#mto", "#maspect"].forEach((id) => { const el = $(id); if (el) el.onchange = showApply; });
+  const ap = $("#mropts"); if (ap) ap.onclick = async () => {
+    const rv = $("#mrange").value, aspect = $("#maspect").value;
+    const range = rv === "custom" ? { bars: [+$("#mfrom").value, +$("#mto").value] } : rv;
+    if (aspect !== data.opts.aspect && !confirm(t("改画幅后所有人物的图和动画都要重新生成（旧文件保留）。继续？"))) return;
+    try { await api(`/api/projects/${cur}/montage/opts`, { range, aspect }); }
+    catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
+    lastPanelKey = ""; setTimeout(refresh, 1500);
+  };
+  $("#montsave").onclick = async () => {
+    const characters = read();
+    if (!characters.length) return alert(t("至少要一个人物"));
+    try { await api(`/api/projects/${cur}/montage`, { characters }); } catch (e) { return alert(e.message); }
+    lastPanelKey = ""; refresh();
+  };
+}
+
+// ---------- post-production (final cut): captions, music-driven effects, colour grade, upscale
+const GRADE_OPTS = [["none", "原色"], ["warm", "暖调"], ["cool", "冷调"], ["tealorange", "青橙电影"], ["vintage", "复古"], ["bw", "黑白"], ["silver", "银色单色 + 强调色"], ["contrast", "高对比"]];
+
+function postPanel(post, sections) {
   if (!post) return "";
   const c = post.captions, fx = post.fx;
   const sel = (id, list, v) => `<select id="${id}">${list.map(([k, l]) => `<option value="${k}" ${k === v ? "selected" : ""}>${t(l)}</option>`).join("")}</select>`;
@@ -416,19 +489,47 @@ function postPanel(post) {
     <div>${t("鼓点推镜")}</div><div class="row"><input type="range" id="ppunch" min="0" max="1" step="0.1" value="${fx.punch}"><span class="muted" id="ppunchv">${fx.punch}</span></div>
     <div>${t("效果范围")}</div>${sel("pwhere", [["all", "整首"], ["chorus", "只在副歌"], ["high", "只在高能量段落"]], fx.where)}
     <div>${t("镜像")}</div>${sel("pmirror", [["off", "关"], ["lr", "左右镜像（对称）"], ["quad", "万花筒（四向）"], ["auto", "自动：主歌镜像，副歌万花筒"]], post.mirror || "off")}
+    <div>${t("分屏")}</div><div>${sel("psplit", [["off", "关"], ["loud", "副歌和高能量段"], ["all", "整首"], ["pick", "选择段落…"]], post.split || "off")}
+      <label id="psplittimes" class="row ${["loud", "all"].includes(post.split) ? "" : "hidden"}" style="margin-top:6px">${t("每段次数")}
+        ${sel("psplitn", [["0", "每 4 小节一次"], ["1", "1 次"], ["2", "2 次"], ["3", "3 次"], ["4", "4 次"]], String(post.split_times || 0))}</label>
+      <div id="psplitsecs" class="${post.split === "pick" ? "" : "hidden"}" style="margin-top:6px">${(sections || []).filter((s) => s.rounds > 0).map((s) => {
+        const n = (post.split_n || {})[s.index] || s.rounds;
+        return `<div class="row"><label class="chk"><input type="checkbox" data-splitsec="${s.index}" ${(post.split_secs || []).includes(s.index) ? "checked" : ""}>${esc(s.name)} <span class="muted small">${fmtT(s.start)}–${fmtT(s.end)}</span></label>
+          <label class="small">${t("次数")} <input type="number" data-splitn="${s.index}" min="1" max="${s.rounds}" value="${Math.min(n, s.rounds)}" style="width:4em"> <span class="muted">/ ${s.rounds}</span></label></div>`;
+      }).join("")}</div>
+      <div class="muted small">${t("每 4 小节：1 → 4 → 9 → 4 → 合回 1，切换在小节线上")}</div></div>
+    <div>${t("斜切转场")}</div><div>${sel("pslant", [["off", "关"], ["loud", "副歌和高能量段"], ["all", "每个切点"]], post.slant || "off")}
+      <div class="muted small">${t("下一个镜头从倾斜的面板里滑进来，落在切点（节拍）上")}</div></div>
+    <div>${t("标题文字")}</div><div><div class="row"><label class="chk"><input type="checkbox" id="pttl" ${(post.title || {}).on ? "checked" : ""}>${t("海报式标题（顶部宽字距 + 底部小字）")}</label>
+        ${sel("pttlwhen", [["always", "全程"], ["start", "只在开头 8 秒"]], (post.title || {}).when || "always")}</div>
+      <div id="pttlbox" class="${(post.title || {}).on ? "" : "hidden"}" style="margin-top:6px">
+        <input id="pttltext" style="width:100%" maxlength="80" placeholder="${esc(t("标题（留空 = 歌名）"))}" value="${esc((post.title || {}).text || "")}">
+        ${[0, 1, 2].map((i) => `<input data-ttlline="${i}" style="width:100%;margin-top:4px" maxlength="120" placeholder="${esc(t("小字第 {n} 行（可空）").replace("{n}", i + 1))}" value="${esc(((post.title || {}).lines || [])[i] || "")}">`).join("")}
+        <div class="muted small">${t("开了歌词字幕时小字放到标题下面")}</div></div></div>
     <div>${t("调色")}</div>${sel("pgrade", GRADE_OPTS, post.grade)}
-    <div>${t("导出")}</div><label class="chk"><input type="checkbox" id="pup" ${post.upscale ? "checked" : ""}>${t("放大到 1080p（普通插值，不是 AI 超分）")}</label>
+    <div>${t("导出")}</div><select id="pup">${[["off", "原始尺寸"], ["1080", "放大到 1080p（普通插值，很快）"], ["2k", "2K（AI 超分，每段动画约 1 分钟）"], ["2k_hq", "2K 高画质（SeedVR2，每段动画约 6.5 分钟）"]]
+      .map(([v, l]) => `<option value="${v}" ${(post.upscale === true ? "1080" : post.upscale || "off") === v ? "selected" : ""}>${t(l)}</option>`).join("")}</select>
   </div><p class="muted">${t("鼓点效果用 Demucs 分出的鼓轨找底鼓；字幕按小节显示歌词，逐字高亮是均匀分配的。")}</p>`;
 }
 
 function bindPost() {
+  const ps = $("#psplit"); if (ps) ps.onchange = () => {
+    $("#psplitsecs").classList.toggle("hidden", ps.value !== "pick");
+    $("#psplittimes").classList.toggle("hidden", !["loud", "all"].includes(ps.value));
+  };
+  const pt = $("#pttl"); if (pt) pt.onchange = () => $("#pttlbox").classList.toggle("hidden", !pt.checked);
   ["ppulse", "ppunch"].forEach((id) => { const el = $("#" + id); if (el) el.oninput = () => { $(`#${id}v`).textContent = el.value; }; });
   const go = $("#postgo");
   if (!go) return;
   const save = async () => {
     const post = { captions: { on: $("#pcap").checked, style: $("#pcapst").value },
       fx: { pulse: +$("#ppulse").value, punch: +$("#ppunch").value, where: $("#pwhere").value },
-      grade: $("#pgrade").value, upscale: $("#pup").checked, mirror: $("#pmirror").value };
+      grade: $("#pgrade").value, upscale: $("#pup").value, mirror: $("#pmirror").value,
+      title: { on: $("#pttl").checked, text: $("#pttltext").value.trim(), when: $("#pttlwhen").value,
+        lines: [...document.querySelectorAll("[data-ttlline]")].map((el) => el.value.trim()) },
+      split: $("#psplit").value, slant: $("#pslant").value, split_secs: [...document.querySelectorAll("[data-splitsec]:checked")].map((el) => +el.dataset.splitsec),
+      split_times: +$("#psplitn").value,
+      split_n: Object.fromEntries([...document.querySelectorAll("[data-splitn]")].map((el) => [el.dataset.splitn, Math.max(1, Math.min(+el.max, +el.value || 1))])) };
     await api(`/api/projects/${cur}/post`, { post });
   };
   go.onclick = async () => { await save(); await api(`/api/projects/${cur}/action`, { task: "assemble" }); lastPanelKey = ""; refresh(); };
@@ -582,7 +683,7 @@ function openShot(sid, vid, keepText) {
   const cutEdit = vid ? `<div class="label">${t("剪辑")}</div><div class="row">
       ${s.video.mode === "lipsync" ? `<span class="muted">${t("对口型镜头从头开始（保持口型同步）")}</span>` :
         `${t("从第")} <input id="moffset" type="number" min="0" max="1" step="0.05" value="${ed.offset || 0}" style="width:70px"> ${t("秒开始用")}`}
-      <span class="muted">${t("进入方式")}</span><select id="mtrans">${[["cut", "直接切"], ["flash", "白闪"], ["dip", "黑场"], ["fade", "淡入"]].map(([k, l]) =>
+      <span class="muted">${t("进入方式")}</span><select id="mtrans">${[["cut", "直接切"], ["flash", "白闪"], ["dip", "黑场"], ["fade", "淡入"], ["slant", "斜切面板"]].map(([k, l]) =>
         `<option value="${k}" ${(ed.trans || "cut") === k ? "selected" : ""}>${t(l)}</option>`).join("")}</select>
       <button id="medit">${t("保存剪辑")}</button></div>` : "";
   $("#mbox").innerHTML = `<h2>${esc(t("{0} · 小节 {1} · {2}s", sid, s.bars.join("–"), s.seconds.toFixed(2)))}</h2>${media}${strip}${cutEdit}
@@ -728,7 +829,9 @@ const VMODE_OPTS = [
   { id: "story", name: "故事", desc: "2–4 个场景，跟着歌曲讲一个简单的故事" },
   { id: "visualizer", name: "视觉化", desc: "没有人物，抽象画面跟随音乐" },
   { id: "lyric", name: "歌词视频", desc: "舞台画面 + 卡拉 OK 歌词字幕" },
-];   // VJ (Blender) has its own maker page: #vj
+  { id: "montage", name: "人物快剪", desc: "很多不同人物按节拍快切，斜切面板转场" },
+];
+const MONTAGE_COUNTS = [4, 6, 8, 10, 12];   // VJ (Blender) has its own maker page: #vj
 const ASPECT_OPTS = [["16:9", "横屏 16:9"], ["9:16", "竖屏 9:16"], ["1:1", "方形 1:1"]];
 const RANGE_OPTS = [["full", "整首歌"], ["chorus", "只做第一段副歌"], ["first45", "前 45 秒"]];
 let newOpts = { vmode: "stage", style: null, aspect: "16:9" };
@@ -747,6 +850,9 @@ async function renderNewOpts() {
   document.querySelectorAll("[data-ns]").forEach((b) => b.onclick = () => { newOpts.style = b.dataset.ns || null; renderNewOpts(); });
   document.querySelectorAll("input[name=naspect]").forEach((r) => r.onchange = () => { newOpts.aspect = r.value; });
   $("#ncast").closest("div").parentElement.style.opacity = newOpts.vmode === "visualizer" ? ".4" : "";
+  document.querySelectorAll(".nmontrow").forEach((x) => x.classList.toggle("hidden", newOpts.vmode !== "montage"));
+  const mn = $("#nmontn").value || "8";
+  $("#nmontn").innerHTML = MONTAGE_COUNTS.map((k) => `<option value="${k}" ${String(k) === mn ? "selected" : ""}>${k}</option>`).join("");
   // the VJ maker: aspect + range only (Blender builds its own picture, no style preset, no members)
   $("#vaspect").innerHTML = ASPECT_OPTS.map(([k, l]) => `<label class="row"><input type="radio" name="vaspect" value="${k}" ${k === (document.querySelector("input[name=vaspect]:checked")?.value || "16:9") ? "checked" : ""}> ${t(l)}</label>`).join("");
   const vr = $("#vrange").value || "full";
@@ -762,7 +868,8 @@ $("#create").onclick = async () => {
   if (!title || (!brief && !song_id)) return alert(t(song_id ? "请填写名称" : "请填写名称和描述"));
   const mode = document.querySelector("input[name=nmode]:checked").value;
   const cast_ids = newOpts.vmode === "visualizer" ? [] : [...castPicked];
-  const o = { vmode: newOpts.vmode, style: newOpts.style, aspect: newOpts.aspect, range: $("#nrange").value };
+  const o = { vmode: newOpts.vmode, style: newOpts.style, aspect: newOpts.aspect, range: $("#nrange").value,
+    ...(newOpts.vmode === "montage" ? { montage_n: +$("#nmontn").value } : {}) };
   let r;
   try { r = await api("/api/projects", song_id ? { title, brief, mode, song_id, cast_ids, ...o } : { title, brief, mode, music_source: "yue2", cast_ids, ...o }); }
   catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
@@ -770,14 +877,28 @@ $("#create").onclick = async () => {
   await refreshList(); select(r.id);
 };
 const vjKind = () => document.querySelector("input[name=vkind]:checked")?.value || "";
-document.querySelectorAll("input[name=vkind]").forEach((el) => el.onchange = () => {
-  document.querySelectorAll(".vheroRow").forEach((x) => x.classList.toggle("hidden", vjKind() === "lightshow"));
+document.querySelectorAll("input[name=vkind]").forEach((el) => el.onchange = async () => {
+  document.querySelectorAll(".vheroRow").forEach((x) => x.classList.toggle("hidden", !!vjKind()));
+  document.querySelectorAll(".vportRow").forEach((x) => x.classList.toggle("hidden", vjKind() !== "portrait"));
+  if (vjKind() === "portrait") {   // the lead from the cast library (or none: from the visual idea)
+    const box = $("#vportcast"), was = new Set([...box.querySelectorAll("input:checked")].map((x) => x.value));
+    let list = [];
+    try { list = await (await fetch("/api/cast")).json(); } catch (_) { /* offline */ }
+    box.innerHTML = list.length ? list.map((c) => `<label class="row"><input type="checkbox" value="${esc(c.id)}" ${was.has(c.id) ? "checked" : ""}> ${esc(c.name)}</label>`).join("")
+      : `<span class="muted small">${esc(t("角色库是空的：人物按画面想法生成。"))}</span>`;
+    box.querySelectorAll("input").forEach((x) => x.onchange = () => {   // the lead count covers the picked members
+      const k = box.querySelectorAll("input:checked").length;
+      if (k > 4) { x.checked = false; return alert(t("最多 4 个人物")); }
+      if (+$("#vportn").value < k) $("#vportn").value = String(k);
+    });
+  }
 });
 $("#vcreate").onclick = async () => {
   const title = $("#vtitle").value.trim(), brief = $("#vbrief").value.trim(), song_id = $("#vsong").value;
   if (!title || (!brief && !song_id)) return alert(t(song_id ? "请填写名称" : "请填写名称和描述"));
   const o = { title, brief, mode: document.querySelector("input[name=vmode]:checked").value, cast_ids: [], vmode: "vj", style: null,
-    ...(vjKind() ? { vjkind: vjKind() } : { hero: vjHeroPick || null }),
+    ...(vjKind() ? { vjkind: vjKind(), ...(vjKind() === "portrait" ? { vjcasts: [...$("#vportcast").querySelectorAll("input:checked")].map((x) => x.value), vjleads: +$("#vportn").value } : {}) }
+      : { hero: vjHeroPick || null }),
     aspect: document.querySelector("input[name=vaspect]:checked")?.value || "16:9", range: $("#vrange").value };
   let r;
   try { r = await api("/api/projects", song_id ? { ...o, song_id } : { ...o, music_source: "yue2" }); }

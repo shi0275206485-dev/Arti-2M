@@ -229,6 +229,7 @@ button.danger:hover:not(:disabled) { background:var(--bad); color:#fff; }
 .optcard i { width:100%; height:22px; border-radius:6px; margin-bottom:4px; }
 .optcard.on { border-color:var(--accent); box-shadow:0 0 0 2px #36d6e744; }
 .rangebar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:0 0 10px; font-size:13px; }
+.rangebar select { width:auto; }
 
 /* ---------- versions, cut editing, post-production */
 .verstrip { display:flex; gap:8px; flex-wrap:wrap; }
@@ -298,6 +299,8 @@ button.danger:hover:not(:disabled) { background:var(--bad); color:#fff; }
 .heroc.on { border-color:#8a7bff; box-shadow:0 0 0 2px #8a7bff55; }
 .heroc span { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .vjbackdrop { display:flex; gap:14px; align-items:flex-start; flex-wrap:wrap; margin-bottom:10px; }
+.vjprops { margin:4px 0 12px; padding:10px 12px; border:1px solid #ffffff1a; border-radius:10px; }
+.vjprops .row { gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:4px; }
 .vjbackdrop img { width:320px; max-width:100%; border-radius:8px; background:#000; }
 .vjbackdrop .col { display:flex; flex-direction:column; gap:6px; }
 .vjbackdrop textarea { width:100%; }

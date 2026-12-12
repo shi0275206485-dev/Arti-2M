@@ -9,7 +9,7 @@ from pathlib import Path
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse
 
-from . import brain, cast, design, engine, llm_local, models, publish, studio, vj, workflows
+from . import brain, cast, design, engine, llm_local, models, montage, publish, studio, vj, workflows
 
 sys.path.insert(0, str(engine.SCRIPTS))
 import spotify_genres  # noqa: E402
@@ -90,7 +90,8 @@ def projects():
 def create(title: str = Body(...), brief: str = Body(""), mode: str = Body("review"),
            music_source: str | None = Body(None), song_id: str | None = Body(None), cast_ids: list[str] | None = Body(None),
            vmode: str = Body("stage"), style: str | None = Body(None), aspect: str = Body("16:9"), rng: str = Body("full", alias="range"),
-           hero: str | None = Body(None), vjkind: str | None = Body(None)):
+           hero: str | None = Body(None), vjkind: str | None = Body(None), vjcast: str | None = Body(None),
+           vjcasts: list[str] | None = Body(None), vjleads: int = Body(1), montage_n: int = Body(0)):
     if mode not in ("review", "auto"):
         raise HTTPException(400, "mode must be review or auto")
     opts = _check_opts({"vmode": vmode, "style": style or None, "aspect": aspect, "range": rng})
@@ -100,11 +101,21 @@ def create(title: str = Body(...), brief: str = Body(""), mode: str = Body("revi
         if vmode != "vj" or not models.get(hero):
             raise HTTPException(400, "unknown lead model")
         opts["hero"] = hero
-    if vjkind:   # VJ: "lightshow" = one pseudo-3D room lit by the music
-        if vmode != "vj" or vjkind != vj.LIGHTSHOW:
+    if vjkind:   # VJ: "lightshow" = one pseudo-3D room lit by the music; "portrait" = the pulse portrait
+        if vmode != "vj" or vjkind not in (vj.LIGHTSHOW, vj.PORTRAIT):
             raise HTTPException(400, "unknown VJ kind")
         opts["vjkind"] = vjkind
         opts.pop("hero", None)
+        if vjkind == vj.PORTRAIT:   # leads from the cast library (faces / shapes kept), the rest drawn from the idea
+            picks = list(dict.fromkeys((vjcasts or []) + ([vjcast] if vjcast else [])))
+            if len(picks) > vj.MAX_LEADS:
+                raise HTTPException(400, f"at most {vj.MAX_LEADS} leads")
+            for c in picks:
+                if not _cast_ok(c):
+                    raise HTTPException(400, "unknown cast member")
+            if picks:
+                opts["vjcasts"] = picks
+            opts["vjleads"] = max(len(picks), min(vj.MAX_LEADS, max(1, int(vjleads or 1))))
     if song_id:
         if not song_obj(song_id).has_audio():
             raise HTTPException(400, "that song has no audio yet")
@@ -115,7 +126,12 @@ def create(title: str = Body(...), brief: str = Body(""), mode: str = Body("revi
     if not song_id and not brief.strip():
         raise HTTPException(400, "a brief is required when no song is chosen")
     cast_ids = list(dict.fromkeys(cast_ids or []))
-    if len(cast_ids) > 2:
+    if vmode == "montage":   # character montage: cast members are some of its characters, the rest are written
+        if len(cast_ids) > montage.MAX_CHARS:
+            raise HTTPException(400, f"at most {montage.MAX_CHARS} characters")
+        n = int(montage_n or montage.DEFAULT_N)
+        opts["montage_n"] = max(len(cast_ids), min(montage.MAX_CHARS, n if n in montage.COUNTS else montage.DEFAULT_N))
+    elif len(cast_ids) > 2:
         raise HTTPException(400, "an MV has at most 2 members")
     try:
         chosen = [cast.member(c) for c in cast_ids]
@@ -193,17 +209,28 @@ def project(pid: str, log_lines: int = 200):
             "vj": {"plan": p.jload("shots/vj_plan.json"), "templates": vj.TEMPLATES, "cameras": list(vj.CAMERAS),
                    "hero_envs": list(vj.HERO_ENVS), "hero_motions": list(vj.HERO_MOTIONS), "materials": list(vj.MATERIALS),
                    "hero_acts": list(vj.HERO_ACTS), "trail_shapes": list(vj.TRAIL_SHAPES), "room_labels": vj.ROOM_LABELS,
+                   "portrait_desc": vj.PORTRAIT_DESC, "max_leads": vj.MAX_LEADS, "switch_bars": list(vj.SWITCH_BARS), "lead_layouts": list(vj.LEAD_LAYOUTS), "orbit_n": list(vj.ORBIT_N),
                    "hero": ENGINE.vj_hero(p) if is_vj else None, "busy": bool(jobs_for(pid)),
                    "sections": [{k: x.get(k) for k in ("index", "name", "start", "end")}
                                 for x in (p.jload("analysis/beats.json") or {}).get("sections", [])],
                    "bars": [[b["index"], b["start"], b["section_index"]]
                             for b in (p.jload("analysis/beats.json") or {}).get("bars", [])]} if is_vj else None,
+            "montage": {"cuts": len(p.jload("shots/montage.json", []) or []), "counts": list(montage.COUNTS),
+                        "accents": list(montage.ACCENTS), "clip": montage.CLIP_SECONDS,
+                        "range": ENGINE.bar_range(p) if (p.dir / "analysis/beats.json").exists() else None,
+                        "seconds": round(sum(e["seconds"] for e in p.jload("shots/montage.json", []) or []), 1),
+                        "bars": _montage_bars(p)}
+            if ENGINE.is_montage(p) else None,
             "stages": engine.STAGES,
             "has_audio": (p.dir / "audio/song.wav").exists(),
             "plate": (p.dir / "shots/plates/stage.png").exists(),
             "plates": [f"shots/plates/{k}.png" for k in ENGINE.locations(p) if (p.dir / f"shots/plates/{k}.png").exists()]
             if st.get("concept") else [],
-            "opts": ENGINE.opts(p), "post": ENGINE.post(p)}
+            "opts": ENGINE.opts(p), "post": ENGINE.post(p),
+            "sections": [dict({k: x.get(k) for k in ("index", "name", "start", "end")},
+                              rounds=engine.Engine.split_phrases(sum(1 for b in (p.jload("analysis/beats.json") or {}).get("bars", [])
+                                                                     if b.get("section_index") == x.get("index") and b["end"] - b["start"] > 0.2)))
+                         for x in (p.jload("analysis/beats.json") or {}).get("sections", [])]}
 
 
 @app.post("/api/projects/{pid}/delete")
@@ -296,6 +323,46 @@ def board_save(pid: str, rows: list[dict] = Body(..., embed=True)):
     return {"ok": True, "changed": len(design.diff_rows(p.jload("shots/design_rows.json", []), fixed))}
 
 
+@app.post("/api/projects/{pid}/montage")
+def montage_save(pid: str, characters: list = Body(..., embed=True)):
+    """Character montage: save the edited character list; changed characters get new frames / clips."""
+    p = proj(pid)
+    if not ENGINE.is_montage(p):
+        raise HTTPException(400, "not a character montage")
+    if not (p.dir / "analysis/beats.json").exists():
+        raise HTTPException(400, "analyse the song first")
+    chars = montage.clean_chars(characters)
+    if not chars:
+        raise HTTPException(400, "the montage needs at least one character")
+    for c in chars:
+        if c.get("cast") and not _cast_ok(c["cast"]):
+            raise HTTPException(400, "unknown cast member")
+    ENGINE.submit(pid, "montage_save", characters=chars)
+    return {"ok": True}
+
+
+def _montage_bars(p):
+    beats = p.jload("analysis/beats.json") or {}
+    names = {s["index"]: s["name"] for s in beats.get("sections", [])}
+    return [[b["index"], round(b["start"], 2), names.get(b.get("section_index"), "")] for b in beats.get("bars", [])]
+
+
+@app.post("/api/projects/{pid}/montage/opts")
+def montage_opts(pid: str, rng: str | dict | None = Body(None, alias="range"), aspect: str | None = Body(None)):
+    """Character montage: new song range (only the cut changes) and / or aspect ratio (pictures made again)."""
+    p = proj(pid)
+    if not ENGINE.is_montage(p):
+        raise HTTPException(400, "not a character montage")
+    if jobs_for(pid):
+        raise HTTPException(409, "this MV has a job running or queued: wait until it finishes")
+    new = {k: v for k, v in {"range": rng, "aspect": aspect}.items() if v is not None}
+    _check_opts(new)
+    reframe = "aspect" in new and new["aspect"] != ENGINE.opts(p)["aspect"]
+    p.update(lambda s: s.__setitem__("opts", {**engine.DEFAULT_OPTS, **(s.get("opts") or {}), **new}))
+    ENGINE.submit(pid, "montage_recut", reframe=reframe)
+    return {"opts": ENGINE.opts(p), "reframe": reframe}
+
+
 @app.post("/api/projects/{pid}/vj")
 def vj_save(pid: str, plan: dict = Body(..., embed=True)):
     """VJ mode: save the edited plan (rows over the bar grid); preview / render / cut become out of date."""
@@ -314,7 +381,9 @@ def vj_save(pid: str, plan: dict = Body(..., embed=True)):
         raise HTTPException(400, f"bad row: {e}")
     ENGINE.submit(pid, "vj_save", plan={"idea": str(plan.get("idea") or "")[:500], "hero": vj.clean_hero(plan.get("hero")),
                                         "background": plan.get("background"), "rows": rows,
-                                        **({"kind": vj.LIGHTSHOW} if plan.get("kind") == vj.LIGHTSHOW else {}),
+                                        **({"kind": plan["kind"]} if plan.get("kind") in (vj.LIGHTSHOW, vj.PORTRAIT) else {}),
+                                        **({"portraits": [x for x in plan["portraits"] if isinstance(x, dict)][:vj.MAX_LEADS]}
+                                           if isinstance(plan.get("portraits"), list) else {}),
                                         **({"backdrop": bd} if (bd := vj.clean_backdrop(plan.get("backdrop"))) else {})})
     return {"ok": True}
 
@@ -346,6 +415,50 @@ def vj_backdrop(pid: str, prompt: str = Body(""), idea: str = Body(""), room: st
     if room and not vj.ROOM_KEY.match(room):
         raise HTTPException(400, "bad room")
     ENGINE.submit(pid, "vj_backdrop", prompt=prompt or None, idea=idea or None, room=room or None)
+    return {"ok": True}
+
+
+def _cast_ok(cid):
+    try:
+        return bool(cast.get(cid)) and cast.ref_path(cid).exists()
+    except ValueError:
+        return False
+
+
+@app.post("/api/projects/{pid}/vj/portrait")
+def vj_portrait(pid: str, key: str = Body(""), prompt: str = Body(""), idea: str = Body(""),
+                cast_id: str | None = Body(None), reseed: bool = Body(False), remove: bool = Body(False)):
+    """One pulse-portrait lead (key a-d; no key = add a new one): the prompt as written, the model's from the user's
+    words, another cast member ("" = none), the same prompt with the next seed (reseed), or remove it."""
+    p = proj(pid)
+    plan = p.jload("shots/vj_plan.json") if ENGINE.is_vj(p) else None
+    if not plan:
+        raise HTTPException(400, "no VJ plan yet")
+    leads = vj.clean_leads(plan)
+    if key and key not in {x["key"] for x in leads}:
+        raise HTTPException(400, "unknown lead")
+    if not key and len(leads) >= vj.MAX_LEADS:
+        raise HTTPException(400, f"at most {vj.MAX_LEADS} leads")
+    if remove and (not key or len(leads) < 2):
+        raise HTTPException(400, "the last lead cannot be removed")
+    prompt, idea = (prompt or "").strip()[:800], (idea or "").strip()[:1000]
+    if cast_id and not _cast_ok(cast_id):
+        raise HTTPException(400, "unknown cast member")
+    if key and not (prompt or idea or reseed or remove or cast_id is not None):
+        raise HTTPException(400, "write the lead prompt or an idea")
+    ENGINE.submit(pid, "vj_portrait", key=key or None, prompt=prompt or None, idea=idea or None, cast_id=cast_id,
+                  reseed=reseed, remove=remove)
+    return {"ok": True}
+
+
+@app.post("/api/projects/{pid}/vj/props")
+def vj_props(pid: str, props: list = Body([], embed=True)):
+    """The light show's moving object ([{text: "bell", motion: swing|sway|pulse}], empty = nothing moves)."""
+    p = proj(pid)
+    plan = p.jload("shots/vj_plan.json") if ENGINE.is_vj(p) else None
+    if not plan or not (plan.get("backdrop") or {}).get("prompt"):
+        raise HTTPException(400, "no light show room yet")
+    ENGINE.submit(pid, "vj_props", props=vj.clean_props(props))
     return {"ok": True}
 
 
@@ -400,7 +513,7 @@ def choose_version(pid: str, kind: str = Body(...), sid: str = Body(...), file: 
 def shot_edit(pid: str, sid: str = Body(...), offset: float | None = Body(None), trans: str | None = Body(None)):
     """Per-shot editing for the cut: start offset into the clip (seconds) and the transition into the shot."""
     p = proj(pid)
-    if trans is not None and trans not in ("cut", "flash", "dip", "fade"):
+    if trans is not None and trans not in ("cut", "flash", "dip", "fade", "slant"):
         raise HTTPException(400, "unknown transition")
 
     def f(s):
@@ -421,12 +534,22 @@ def set_post(pid: str, post: dict = Body(..., embed=True)):
     clean = {"captions": {"on": bool(cap.get("on")), "style": cap.get("style", "classic")},
              "fx": {"pulse": max(0.0, min(float(fx.get("pulse") or 0), 1.0)),
                     "punch": max(0.0, min(float(fx.get("punch") or 0), 1.0)), "where": fx.get("where", "all")},
-             "grade": post.get("grade", "none"), "upscale": bool(post.get("upscale")),
-             "mirror": post.get("mirror", "off")}
+             "grade": post.get("grade", "none"), "upscale": (post.get("upscale") if post.get("upscale") in ("off", "1080", "2k", "2k_hq")
+                         else "1080" if post.get("upscale") is True else "off"),
+             "mirror": post.get("mirror", "off"), "split": post.get("split", "off"), "slant": post.get("slant", "off"),
+             "title": {"on": bool((post.get("title") or {}).get("on")),
+                       "text": str((post.get("title") or {}).get("text") or "")[:80],
+                       "lines": [str(x)[:120] for x in ((post.get("title") or {}).get("lines") or [])][:3],
+                       "when": (post.get("title") or {}).get("when") or "always"},
+             "split_secs": sorted({int(i) for i in (post.get("split_secs") or []) if str(i).isdigit()}),
+             "split_times": max(0, min(int(post.get("split_times") or 0), 32)),
+             "split_n": {str(int(k)): max(0, min(int(v or 0), 32)) for k, v in (post.get("split_n") or {}).items()
+                         if str(k).isdigit()}}
     if clean["captions"]["style"] not in ("classic", "bold", "minimal") or clean["fx"]["where"] not in \
-            ("all", "chorus", "high") or clean["grade"] not in ("none", "warm", "cool", "tealorange", "bw",
+            ("all", "chorus", "high") or clean["grade"] not in ("none", "warm", "cool", "tealorange", "bw", "silver",
                                                                  "vintage", "contrast") \
-            or clean["mirror"] not in engine.MIRRORS:
+            or clean["mirror"] not in engine.MIRRORS or clean["split"] not in engine.SPLITS \
+            or clean["slant"] not in engine.SLANTS or clean["title"]["when"] not in ("always", "start"):
         raise HTTPException(400, "unknown post-production option")
     p.update(lambda s: s.__setitem__("post", clean))
     return {"post": clean}
@@ -883,6 +1006,16 @@ def vj_model_thumb(mid: str):
     if not models.get(mid) or not (models.MODELS / mid / "thumb.jpg").is_file():
         raise HTTPException(404)
     return FileResponse(models.MODELS / mid / "thumb.jpg", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/api/projects/{pid}/banner.jpg")
+def project_banner(pid: str):
+    """The library card picture: a frame of the newest cut (made on first request, cached in output/banner.jpg)."""
+    p = proj(pid)
+    f = engine.banner(p.dir)
+    if not f:
+        raise HTTPException(404)
+    return FileResponse(f, headers={"Cache-Control": "no-cache"})
 
 
 @app.get("/files/{pid}/{path:path}")

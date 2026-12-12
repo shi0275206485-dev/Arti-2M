@@ -70,7 +70,11 @@ def build_cuts(beats, bars_per_cut, chorus_bars, energy_threshold):
 TRANSITIONS = {"flash": ("white", 0.25), "dip": ("black", 0.3), "fade": ("black", 0.6)}
 GRADES = {"warm": "colorbalance=rs=.06:gs=.02:bs=-.06", "cool": "colorbalance=rs=-.05:gs=0:bs=.06",
           "tealorange": "colorbalance=rs=-.08:bs=.08:rh=.08:bh=-.08,eq=saturation=1.1",
-          "bw": "hue=s=0,eq=contrast=1.1", "vintage": "curves=preset=vintage", "contrast": "eq=contrast=1.15:saturation=1.1"}
+          "bw": "hue=s=0,eq=contrast=1.1", "vintage": "curves=preset=vintage", "contrast": "eq=contrast=1.15:saturation=1.1",
+          # silver monochrome + accent: negative vibrance greys the pale colours but keeps strong accents
+          # (red crystals, blue cables, green eyes), then a little contrast and a cool silver tint
+          "silver": "vibrance=intensity=-1.0:rbal=1:gbal=1:bbal=1,eq=contrast=1.1:saturation=1.3,"
+                    "colorbalance=bs=0.03:bm=0.02:bh=0.02"}
 
 
 def _hits(times, dur, decay):
@@ -154,7 +158,9 @@ def assemble_shots(args):
                 kind = "clip"
                 if s.get("video", {}).get("mode") != "lipsync":   # lip-sync must start at 0 to stay in sync
                     spare = max(0.0, probe_duration(src) - s["seconds"])
-                    offset += max(0.0, min(float(edits.get(s["id"], {}).get("offset") or 0), spare))
+                    # a montage cut entry (webagent/montage.py) brings its own in-point into the character's clip
+                    want = s["offset"] if "offset" in s else edits.get(s["id"], {}).get("offset")
+                    offset += max(0.0, min(float(want or 0), spare))
                 pad = max(0.0, (offset + nframes / FPS) - probe_duration(src))
                 vf = fit + (f",tpad=stop_mode=clone:stop_duration={pad + 0.1:.3f}" if pad > 0 else "")
                 cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{offset:.3f}", "-i", src]
@@ -231,7 +237,7 @@ def mirror_filter(path, t0):
 
 
 def finishing(args):
-    """Finishing filters (one re-encode): mirror -> colour grade -> upscale -> burned-in lyric captions."""
+    """Finishing filters (one re-encode): mirror -> colour grade -> upscale -> burned-in text overlay and captions."""
     post = []
     if getattr(args, "mirror", None) and Path(args.mirror).exists():
         m = mirror_filter(args.mirror, args.start or 0.0)
@@ -242,25 +248,38 @@ def finishing(args):
     if args.upscale:
         uw, uh = args.upscale.split("x")
         post.append(f"scale={uw}:{uh}:flags=lanczos")
-    if args.captions and Path(args.captions).exists() and not splitting(args):   # split: captions after it
-        post.append(f"subtitles={Path(args.captions).as_posix()}")
+    if not splitting(args):   # split / slant: text goes on after that pass
+        post += text_filters(args)
     return post
 
 
+def text_filters(args):
+    """Burned-in text, last so nothing cuts it up: the poster overlay (title_card.py), then lyric captions."""
+    out = []
+    for f in (getattr(args, "overlay", None), args.captions):
+        if f and Path(f).exists():
+            out.append(f"subtitles={Path(f).as_posix()}")
+    return out
+
+
 def splitting(args):
-    return bool(getattr(args, "split", None) and Path(args.split).exists())
+    """A frame pass after the cut (split screen and/or slanted panel transitions); captions go after it."""
+    return any(getattr(args, k, None) and Path(getattr(args, k)).exists() for k in ("split", "slant"))
 
 
 def split_pass(args, out, t_from):
-    """Split screen (scripts/split_fx.py) on the finished cut, then the captions, so they stay whole."""
+    """Slanted panel transitions + split screen (scripts/slant_fx.py, split_fx.py) on the finished cut, then the
+    captions, so they stay whole."""
     if not splitting(args):
         return
     import split_fx
     tmp = out.with_name(out.stem + "_presplit" + out.suffix)
     out.replace(tmp)
-    vf = f"subtitles={Path(args.captions).as_posix()}" if args.captions and Path(args.captions).exists() else None
+    vf = ",".join(text_filters(args)) or None
     try:
-        split_fx.apply(tmp, out, args.split, t_from, vf)
+        has = lambda k: getattr(args, k, None) and Path(getattr(args, k)).exists()
+        split_fx.apply(tmp, out, args.split if has("split") else None, t_from, vf,
+                       slant=args.slant if has("slant") else None)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -325,9 +344,11 @@ def main():
     ap.add_argument("--edits", help="per-shot edits JSON {sid: {offset: s, trans: flash|dip|fade}}")
     ap.add_argument("--fx", help="music-driven effects JSON {times, pulse, punch, ranges} (scripts/beat_fx.py)")
     ap.add_argument("--captions", help="ASS subtitle file to burn in (scripts/captions.py)")
+    ap.add_argument("--overlay", help="poster text overlay ASS (scripts/title_card.py): title on top, small lines")
     ap.add_argument("--grade", choices=sorted(GRADES), help="colour grade preset")
     ap.add_argument("--mirror", help="mirror / kaleidoscope spec {ranges: [[start, end, lr|quad]]} (song timeline)")
     ap.add_argument("--split", help="split screen spec {keys: [[t, k]], dur} (song timeline; scripts/split_fx.py)")
+    ap.add_argument("--slant", help="slanted panel transitions {cuts: [t], dur, pre} (song timeline; scripts/slant_fx.py)")
     ap.add_argument("--upscale", help="scale the finished cut, e.g. 1920x1080 (plain lanczos, not AI)")
     ap.add_argument("--beats")
     ap.add_argument("--clips")

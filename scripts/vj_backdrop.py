@@ -38,7 +38,8 @@ SUFFIX = ("wide symmetrical view from the audience straight at the back wall, ey
           "architectural photograph, sharp details, no text, no letters, no watermark")
 MOGE_MODEL = "moge_2_vitl_normal_fp16.safetensors"
 UPSCALE_MODEL = "RealESRGAN_x4plus.safetensors"
-VERSION = 2   # keep in step with webagent/vj.py BACKDROP_VERSION
+SAM_MODEL = "sam3.1_multiplex_fp16.safetensors"
+VERSION = 3   # keep in step with webagent/vj.py BACKDROP_VERSION
 
 
 def moge_wf(image_name):
@@ -50,7 +51,7 @@ def moge_wf(image_name):
                                                          "batch_size": 1, "force_projection": True,
                                                          "apply_mask": False, "refine_steps": 3}},
         "4": {"class_type": "MoGePointMapToMesh", "inputs": {"moge_geometry": ["3", 0], "batch_index": 0,
-                                                              "decimation": 1, "discontinuity_threshold": 0.04,
+                                                              "decimation": 1, "discontinuity_threshold": 0.0,
                                                               "texture": True}},
         "5": {"class_type": "SaveGLB", "inputs": {"mesh": ["4", 0], "filename_prefix": "ai-mv/backdrop"}},
     }
@@ -75,6 +76,8 @@ def main():
     ap.add_argument("--host", default="127.0.0.1:8188")
     ap.add_argument("--base", help="the base room's picture: make this room as a variant of it (image-to-image)")
     ap.add_argument("--strength", type=float, default=0.9)
+    ap.add_argument("--prop", help="an object in the picture that moves (e.g. 'bell'): cut out with SAM3, the room "
+                                   "behind it filled in (<dir>/props/<slug>/)")
     args = ap.parse_args()
 
     d = Path(args.dir)
@@ -102,17 +105,46 @@ def main():
         (d / "prompt.txt").write_text(args.prompt, encoding="utf-8")
         print(f"backdrop image: {img.as_posix()} ({time.time() - t0:.0f}s)", flush=True)
 
+    texture_and_mesh(args.host, d, img, t0)
+    if args.prop:
+        try:
+            make_prop(args.host, d, img, args.prop, args.seed)
+        except SystemExit as e:   # this room has no such object: it stays still (noted, not retried every time)
+            pd = d / "props" / prop_slug(args.prop)
+            pd.mkdir(parents=True, exist_ok=True)
+            (pd / "meta.json").write_text(json.dumps({"version": VERSION, "text": args.prop, "missing": str(e)}),
+                                          encoding="utf-8")
+            print(f"prop '{args.prop}': not made ({e}); this room stays still", flush=True)
+
+
+def fetch_file(host, outs, node, dest):
+    files = [f for v in (outs.get(node) or {}).values() if isinstance(v, list)
+             for f in v if isinstance(f, dict) and f.get("filename")]
+    if not files:
+        raise SystemExit(f"ComfyUI returned nothing from node {node}: {json.dumps(outs.get(node))[:300]}")
+    f = files[0]
+    r = requests.get(f"http://{host}/view", params={"filename": f["filename"], "subfolder": f.get("subfolder", ""),
+                                                    "type": f.get("type", "output")}, timeout=300)
+    r.raise_for_status()
+    Path(dest).write_bytes(r.content)
+    return len(r.content)
+
+
+def texture_and_mesh(host, d, img, t0=None):
+    """<d>/image_hi.jpg (4x texture) and <d>/mesh.glb (MoGe depth mesh) for <d>/image.png, if missing or old."""
+    t0 = t0 or time.time()
     meta = d / "meta.json"
     try:
-        version = json.loads(meta.read_text(encoding="utf-8")).get("version", 1)
+        old = json.loads(meta.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        version = 1
-    name = upload(args.host, str(img))
+        old = {}
+    version = old.get("version", 1)
+    name = upload(host, str(img))
     hi = d / "image_hi.jpg"
     if not hi.exists():
         t1 = time.time()
-        saved = download_outputs(args.host, wait(args.host, submit(args.host, upscale_wf(name), str(uuid.uuid4())),
-                                                 timeout=900), d, "image_hi_raw")
+        saved = download_outputs(host, wait(host, submit(host, upscale_wf(name), str(uuid.uuid4())),
+                                            timeout=900), d, "image_hi_raw")
         if not saved:
             raise SystemExit("ComfyUI returned no upscaled image")
         from PIL import Image
@@ -123,18 +155,153 @@ def main():
         print(f"backdrop texture: {hi.as_posix()} {size[0]}x{size[1]} ({time.time() - t1:.0f}s)", flush=True)
     if version >= VERSION and (d / "mesh.glb").exists():
         return
-    outs = wait(args.host, submit(args.host, moge_wf(name), str(uuid.uuid4())), timeout=1800)
-    files = [f for v in (outs.get("5") or {}).values() if isinstance(v, list)
-             for f in v if isinstance(f, dict) and f.get("filename")]
-    if not files:
-        raise SystemExit(f"ComfyUI returned no mesh: {json.dumps(outs.get('5'))[:300]}")
-    f = files[0]
-    r = requests.get(f"http://{args.host}/view", params={"filename": f["filename"], "subfolder": f.get("subfolder", ""),
-                                                         "type": f.get("type", "output")}, timeout=300)
-    r.raise_for_status()
-    (d / "mesh.glb").write_bytes(r.content)
-    print(f"backdrop mesh: {(d / 'mesh.glb').as_posix()} ({len(r.content) // 2 ** 20} MB, {time.time() - t0:.0f}s)")
-    meta.write_text(json.dumps({"version": VERSION}), encoding="utf-8")
+    outs = wait(host, submit(host, moge_wf(name), str(uuid.uuid4())), timeout=1800)
+    n = fetch_file(host, outs, "5", d / "mesh.glb")
+    print(f"backdrop mesh: {(d / 'mesh.glb').as_posix()} ({n // 2 ** 20} MB, {time.time() - t0:.0f}s)", flush=True)
+    meta.write_text(json.dumps({**old, "version": VERSION}), encoding="utf-8")
+
+
+def prop_slug(text):
+    import re
+    return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")[:24] or "object"
+
+
+def sam_mask(host, img, text, tmp):
+    """SAM3: where <text> is in the picture (a bool array), or None."""
+    import numpy as np
+    from PIL import Image
+    wf = {
+        "1": {"class_type": "LoadImage", "inputs": {"image": upload(host, str(img))}},
+        "2": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": SAM_MODEL}},
+        "3": {"class_type": "CLIPTextEncode", "inputs": {"clip": ["2", 1], "text": text}},
+        "4": {"class_type": "SAM3_Detect", "inputs": {"model": ["2", 0], "image": ["1", 0], "conditioning": ["3", 0],
+                                                      "threshold": 0.4, "refine_iterations": 2,
+                                                      "individual_masks": False}},
+        "5": {"class_type": "MaskToImage", "inputs": {"mask": ["4", 0]}},
+        "6": {"class_type": "SaveImage", "inputs": {"images": ["5", 0], "filename_prefix": "ai-mv/prop_mask"}},
+    }
+    fetch_file(host, wait(host, submit(host, wf, str(uuid.uuid4())), timeout=900), "6", tmp)
+    m = np.asarray(Image.open(tmp).convert("L")) > 127
+    Path(tmp).unlink()
+    return m if m.sum() >= 200 else None
+
+
+def match_tone(src, ed, region, grow):
+    """The repainted area can come out a little lighter / darker than the wall round it. Per piece, shift it by
+    the difference between a band just outside its edge (the original) and a band just inside (the repaint)."""
+    import numpy as np
+    from scipy import ndimage
+    m = region > 0.5
+    out = ed.copy()
+    lab, n = ndimage.label(m)
+    for k in range(1, n + 1):
+        piece = lab == k
+        outer = ndimage.binary_dilation(piece, iterations=grow) & ~m
+        inner = piece & ~ndimage.binary_erosion(piece, iterations=grow)
+        if outer.sum() < 50 or inner.sum() < 50:
+            continue
+        shift = src[outer].mean(axis=0) - ed[inner].mean(axis=0)
+        out[piece] = np.clip(ed[piece] + shift, 0, 255)
+    return out
+
+
+def make_prop(host, d, img, text, seed=7):
+    """A moving object: <d>/props/<slug>/ with mask.png (SAM3: where the object is in the picture), image.png (the
+    picture without it, its reflection and what holds it: inpainted in the masked area only, tone-matched),
+    image_hi.jpg + mesh.glb of that empty room. Blender shows that room and the object cut from the full mesh, so the
+    object can move with the wall behind it."""
+    import numpy as np
+    from PIL import Image, ImageFilter
+    pd = d / "props" / prop_slug(text)
+    pd.mkdir(parents=True, exist_ok=True)
+    t0 = time.time()
+    if not (pd / "mask.png").exists():
+        m = sam_mask(host, img, text, pd / "mask_raw.png")
+        if m is None:
+            raise SystemExit(f"SAM3 found no '{text}' in the picture")
+        from scipy import ndimage
+        lab, n = ndimage.label(m)   # the biggest piece only
+        if n > 1:
+            m = lab == (1 + int(np.argmax(ndimage.sum(m, lab, range(1, n + 1)))))
+        Image.fromarray((m * 255).astype(np.uint8)).save(pd / "mask.png")
+        ys, xs = np.nonzero(m)
+        print(f"prop '{text}': mask {int(m.sum())} px, x {xs.min()}-{xs.max()}, y {ys.min()}-{ys.max()} "
+              f"({time.time() - t0:.0f}s)", flush=True)
+        # its reflection on a glossy floor: below it and about as wide (else none)
+        r = sam_mask(host, img, f"reflection of the {text} on the floor", pd / "mask_raw.png")
+        if r is not None:
+            ry, rx = np.nonzero(r)
+            over = min(xs.max(), rx.max()) - max(xs.min(), rx.min())
+            if ry.min() > ys.min() + 0.5 * (ys.max() - ys.min()) and over > 0.5 * (xs.max() - xs.min()):
+                Image.fromarray((r * 255).astype(np.uint8)).save(pd / "reflection.png")
+                print(f"prop '{text}': its reflection, {int(r.sum())} px", flush=True)
+    if not (pd / "support.done").exists():
+        # what holds it (a post under a bell, a chain above a lamp): not part of what moves, so it is painted
+        # out of the room too; only pieces that touch the object's top or bottom, within its width
+        m = np.asarray(Image.open(pd / "mask.png").convert("L")) > 127
+        ys, xs = np.nonzero(m)
+        hgt = ys.max() - ys.min()
+        r = sam_mask(host, img, f"pole, stand or chain holding the {text}", pd / "mask_raw.png")
+        if r is not None:
+            from scipy import ndimage
+            lab, n = ndimage.label(r & ~m)
+            keep = np.zeros_like(r)
+            for k in range(1, n + 1):
+                py, px = np.nonzero(lab == k)
+                near = (abs(int(py.min()) - int(ys.max())) < 0.15 * hgt or abs(int(py.max()) - int(ys.min())) < 0.15 * hgt)
+                inside = px.min() >= xs.min() - 0.2 * (xs.max() - xs.min()) and px.max() <= xs.max() + 0.2 * (xs.max() - xs.min())
+                if near and inside and len(py) < 0.6 * m.sum():
+                    keep |= lab == k
+            if keep.any():
+                Image.fromarray((keep * 255).astype(np.uint8)).save(pd / "support.png")
+                print(f"prop '{text}': what holds it, {int(keep.sum())} px", flush=True)
+        (pd / "support.done").write_text("", encoding="utf-8")
+    if not (pd / "image.png").exists():
+        src = Image.open(img).convert("RGB")
+        W, H = src.size
+        m = np.asarray(Image.open(pd / "mask.png").convert("L")) > 127
+        for extra in ("reflection.png", "support.png"):
+            if (pd / extra).exists():
+                m |= np.asarray(Image.open(pd / extra).convert("L")) > 127
+        grow = max(8, int(0.015 * W))
+        # repaint a rectangle round each piece, not its outline: given the outline, the model paints wall panels
+        # in that shape (a ghost of the object) and puts a post back under it
+        from scipy import ndimage
+        box = np.zeros_like(m)
+        lab, n = ndimage.label(ndimage.binary_dilation(m, iterations=grow))
+        for sl in ndimage.find_objects(lab):
+            box[max(0, sl[0].start - grow):sl[0].stop + grow, max(0, sl[1].start - grow):sl[1].stop + grow] = True
+        region = Image.fromarray((box * 255).astype(np.uint8))
+        region.save(pd / "fill_mask.png")
+        # inpainting: the picture's own latent with only the region re-noised (everything else stays in place;
+        # an edit model re-frames and re-sharpens the whole picture, so it could not be pasted back)
+        b = DEFAULTS["t2i"]
+        wf = json.loads((ROOT / b["file"]).read_text(encoding="utf-8"))
+        wf = fill(wf, b, {"prompt": f"An empty hall: nothing hangs or stands in the middle. The plain back wall and "
+                                    f"the floor continue seamlessly with the same panels, tiles and materials as "
+                                    f"around them. Evenly lit, realistic architectural photograph.",
+                          "seed": seed, "width": W, "height": H, "output": "ai-mv/prop_plate"})
+        wf["970"] = {"class_type": "LoadImage", "inputs": {"image": upload(host, str(img))}}
+        wf["971"] = {"class_type": "VAEEncode", "inputs": {"pixels": ["970", 0], "vae": ["454", 0]}}
+        wf["973"] = {"class_type": "LoadImageMask", "inputs": {"image": upload(host, str(pd / "fill_mask.png")),
+                                                               "channel": "red"}}
+        wf["972"] = {"class_type": "SetLatentNoiseMask", "inputs": {"samples": ["971", 0], "mask": ["973", 0]}}
+        wf["458"]["inputs"]["latent_image"] = ["972", 0]
+        wf["458"]["inputs"]["denoise"] = 1.0
+        saved = download_outputs(host, wait(host, submit(host, wf, str(uuid.uuid4())), timeout=900), pd, "plate_raw")
+        if not saved:
+            raise SystemExit("ComfyUI returned no picture without the object")
+        ed = Image.open(saved[0]).convert("RGB").resize((W, H), Image.LANCZOS)
+        Path(saved[0]).unlink()
+        alpha = np.asarray(region.filter(ImageFilter.GaussianBlur(grow / 3))).astype(np.float32)[..., None] / 255
+        ed = match_tone(np.asarray(src).astype(np.float32), np.asarray(ed).astype(np.float32),
+                        np.asarray(region).astype(np.float32) / 255, grow)
+        out = (np.asarray(src) * (1 - alpha) + ed * alpha).clip(0, 255).astype(np.uint8)
+        Image.fromarray(out).save(pd / "image.png")
+        print(f"prop '{text}': the room without it ({time.time() - t0:.0f}s)", flush=True)
+    texture_and_mesh(host, pd, pd / "image.png")
+    meta = json.loads((pd / "meta.json").read_text(encoding="utf-8"))
+    (pd / "meta.json").write_text(json.dumps({**meta, "text": text}), encoding="utf-8")
 
 
 if __name__ == "__main__":

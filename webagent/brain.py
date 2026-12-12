@@ -884,6 +884,58 @@ song's mood; without an idea, invent a striking venue that suits the song."""
                  task="concept")["prompt"]
 
 
+def vj_portrait_prompt(idea, ctx, character=None, others=()):
+    """Picture prompt for the pulse portrait's lead: one glowing neon figure on pure black (made 3D by a depth
+    model, keyed out of the black, then pulsed with the music)."""
+    schema = _obj({"prompt": S})
+    system = """You describe the lead of a VJ "pulse portrait" (like an audio-reactive desktop wallpaper). An image
+model draws it once on pure black, a depth model turns it into pseudo-3D, the black is cut away and the figure
+floats, breathes and flashes with the music. Write one dense English sentence describing ONLY the figure:
+- one subject (a person, character, creature, mask, robot, animal...) as a bust or upper body, in a striking pose or
+  side profile / three-quarter view; a clear silhouette with readable layers at different depths (face, hair, helmet,
+  headphones, collar, shoulders) - that is what gives the 3D parallax;
+- how it is drawn: glowing neon / holographic line art / light strands / luminous particles / chrome with neon rim
+  light; vivid saturated colours as a gradient of 2-3 hues that suit the song;
+- no background, no scenery, no floor, no text or letters, no other people.
+If a character is given, describe THAT character (its look stays: face, hair, outfit, species) in the glowing style.
+Follow the user's idea and the song's mood; without an idea, invent a striking figure that suits the song.
+If other leads of the same video are listed, the VJ cuts between them: make this one a clearly DIFFERENT subject
+(another figure, pose or view) in the SAME drawing style and a related colour scheme, so they belong together."""
+    text = (f"Song: {ctx.get('title') or ''} ({ctx.get('style') or ''}). "
+            f"Character: {character or '(none)'}. User's idea for the visuals: {idea or '(none)'}")
+    if others:
+        text += "\nOther leads already in this video:\n" + "\n".join(f"- {o}" for o in others)
+    return _call(system, [{"type": "text", "text": text}], schema, effort="low", max_tokens=4000,
+                 task="concept")["prompt"]
+
+
+def montage_cast(idea, ctx, n, cast=(), look=""):
+    """Characters of a character montage (many different figures cut on the beat): [{name, prompt, motion, accent}].
+    cast = descriptions of cast-library characters that are already in it (the new ones must differ from them)."""
+    schema = _obj({"characters": {"type": "array", "items": _obj({"name": S, "prompt": S, "motion": S, "accent": S})}})
+    system = f"""You cast a "character montage" music video: every bar or two a DIFFERENT striking character fills the
+screen in a centred, symmetrical hero shot (front view, head and upper body), cut on the beat. An image model draws
+each one, a video model gives it a few seconds of subtle motion. Write exactly {n} characters.
+- prompt: one dense English sentence describing ONLY the figure and what is right around it: who/what it is
+  (angel statue, cyborg, masked dancer, chimera, knight, oracle, astronaut, beast...), materials, textures, wings /
+  halo / armour / crystals / cables / feathers, its pose; very detailed. All characters share ONE visual language
+  (given below) but every one is a clearly different subject with its own silhouette. A creature or statue is fine.
+- motion: one short English phrase of SUBTLE motion that the still can do in place: wings flutter, hair and cloth
+  drift, a light beam sweeps across, crystals float, the head lifts slowly, eyes open. Never walking, turning away,
+  dancing or big gestures. Positive words only (never "no X").
+- accent: the one accent colour of this character (red, gold, electric blue, pink...), varied across the cast.
+- name: two or three words.
+- No text, letters, logos, microphones or instruments. Follow the user's idea; without one, invent a cast that suits
+  the song."""
+    text = (f"Song: {ctx.get('title') or ''} ({ctx.get('style') or ''}).\nUser's idea: {idea or '(none)'}\n"
+            f"Visual language: {look or 'monochrome silver chrome and white marble with one accent colour each'}")
+    if cast:
+        text += "\nAlready in the montage (from the user's character library), make the others different:\n" + \
+                "\n".join(f"- {c}" for c in cast)
+    out = _call(system, [{"type": "text", "text": text}], schema, effort="low", max_tokens=8000, task="concept")
+    return out.get("characters") or []
+
+
 def vj_room_variants(base_prompt, rooms, ctx, idea=""):
     """The light show's room transformed for each kind of part of the song: {room key: full picture prompt}. The
     picture is redrawn from the base room's picture (image-to-image), so only the materials / surfaces may change."""
@@ -936,6 +988,20 @@ def model_rig(image, desc=""):
                  max_tokens=4000, task="qc")
 
 
+FACING_SCHEMA = _obj({"facing": {"type": "string", "enum": ["left", "right", "front"]}})
+
+
+def portrait_facing(image):
+    """Which way the figure in a pulse-portrait picture looks: left / right (toward that side of the picture) or
+    front. The VJ mirrors leads so two face each other."""
+    content = [_image_block(image, 512), {"type": "text", "text": (
+        "Which way is the main figure in this picture looking or facing? 'left' = its face / nose / gaze points "
+        "toward the LEFT edge of the picture (as you see it), 'right' = toward the right edge, 'front' = it looks "
+        "at the viewer (roughly straight on).")}]
+    return _call("You judge the pose of figures in pictures.", content, FACING_SCHEMA, effort="low",
+                 max_tokens=4000, task="qc").get("facing")
+
+
 def pick_reference(look, paths):
     content = []
     for i, p in enumerate(paths):
@@ -968,6 +1034,13 @@ unwanted person in a shot without members, describe the scene as it should be (e
 the trumpet, still camera")."""
 
 
+def _figure(shot):
+    if not shot.get("figure"):
+        return ""
+    return (" This is a character-montage shot: the figure described below IS the intended subject (not an extra "
+            "person). Judge it against the description; it should be centred and facing the camera.")
+
+
 def _continuity(shot):
     prev = shot.get("prev_state")
     if not prev:
@@ -983,7 +1056,7 @@ def qc_frame(shot, frame_path, ref_paths):
         content += [{"type": "text", "text": f"Reference portrait of {name}:"}, _image_block(p, 384)]
     content += [{"type": "text", "text": "Generated first frame:"}, _image_block(frame_path)]
     content.append({"type": "text", "text": (
-        f"Shot {shot['id']} ({shot['shot']}, members: {', '.join(shot['members']) or 'none'}).\n"
+        f"Shot {shot['id']} ({shot['shot']}, members: {', '.join(shot['members']) or 'none'}).{_figure(shot)}\n"
         f"Intended: {shot['frame']['prompt']}{_continuity(shot)}\n\n{QC_RULES}")})
     return _call("You are the quality checker of an AI music video pipeline. Judge the still frame.",
                  content, QC_SCHEMA, effort="low", max_tokens=8000, task="qc")
@@ -996,7 +1069,7 @@ def qc_clip(shot, sample_paths, ref_paths):
     for label, p in sample_paths:
         content += [{"type": "text", "text": f"Video frame at {label}:"}, _image_block(p, 640)]
     content.append({"type": "text", "text": (
-        f"Shot {shot['id']} ({shot['shot']}, members: {', '.join(shot['members']) or 'none'}).\n"
+        f"Shot {shot['id']} ({shot['shot']}, members: {', '.join(shot['members']) or 'none'}).{_figure(shot)}\n"
         f"Intended first frame: {shot['frame']['prompt']}\nIntended motion: {shot['video']['prompt']}\n\n"
         f"{QC_RULES}\nfix must be a MOTION prompt addition.")})
     return _call("You are the quality checker of an AI music video pipeline. Judge the video clip from its frames.",

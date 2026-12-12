@@ -61,8 +61,10 @@ def video_prompt(s):
     elif s["members"]:
         lip = " " + " ".join(f"{WHO[m].capitalize()} keeps the mouth closed, silent, not singing or speaking."
                              for m in s["members"] if NATURE.get(m, "person") != "object").rstrip()
+    elif s.get("figure"):   # montage character
+        lip = " The figure keeps its mouth closed, silent, not singing or speaking."
     style = style_for(s["members"])
-    if not s["members"]:   # an empty shot: words like "hair" make the video model add a person
+    if not s["members"] and not s.get("figure"):   # an empty shot: words like "hair" make the video model add a person
         style = re.sub(r"\s*\b(gentle |flowing |moving )?hair( and| movement)?\b", "", style).replace("  ", " ")
     return f"{text}. Action: {motion}.{lip} {style}"
 
@@ -145,7 +147,8 @@ def main():
             print(f"[{i}/{len(shots)}] {s['id']}: no first frame yet, skipped")
             continue
         mode = s["video"]["mode"]
-        quiet = mode == "i2v" and real_audio and bool(s["members"])
+        # "figure": a montage character (no member, but a person): it also needs the instrumental, or LTX sings
+        quiet = mode == "i2v" and real_audio and (bool(s["members"]) or bool(s.get("figure")))
         base, b = bases["lipsync" if quiet else mode]
         seed = 2000 + int(s["id"][1:]) + args.seed_offset
         values = {"image": upload(args.host, frames[s["id"]]["chosen"]), "prompt": video_prompt(s),
