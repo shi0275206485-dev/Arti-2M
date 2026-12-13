@@ -1,15 +1,16 @@
-"""Animate each shot's chosen first frame with LTX-2.3 through ComfyUI.
+"""Animate each shot's chosen first frame with LTX through ComfyUI (built-in: i2v LTX-2.5, lip sync LTX-2.3).
 
 Usage:
     python scripts/gen_videos.py [--only s011,s012 | --range s001-s013] [--width 1280 --height 720]
                                  [--seed-offset 0] [--vocals stems/htdemucs/song/vocals.wav]
 
-video.mode "lipsync" -> workflows/ltx23_ia2v_api.json: the shot's slice of the vocal stem
-drives the mouth (audio latent is kept, not regenerated). "i2v" -> workflows/ltx23_i2v_api.json.
+video.mode "lipsync" -> the lipsync role (built-in workflows/ltx23_ia2v_api.json): the shot's slice of the vocal
+stem drives the mouth (audio latent is kept, not regenerated). "i2v" -> the i2v role (built-in ltx25_i2v_api.json).
 LTX-2.3 makes sound and picture together: with an empty audio latent (plain i2v) it often invents a
 singing voice and the person's mouth sings along, even on instrumental bars. So i2v shots WITH people
 go through the ia2v workflow too, fed the shot's slice of the instrumental (all Demucs stems except
-vocals): the model hears music without a voice and keeps the mouth still. --no-real-audio turns it off;
+vocals): the model hears music without a voice and keeps the mouth still (wf_bindings.quiet_role: LTX-2.5 ia2v
+while i2v is the built-in 2.5, so they match the other non-sung shots). --no-real-audio turns it off;
 it is also skipped when the i2v role is not an LTX joint-audio workflow (e.g. MiniMax H3).
 First frames come from shots/frames/index.json ("chosen"). Each shot is generated
 gen_seconds long (slot + handle). Output never overwrites: clips/<id>_v<offset>_<time>.mp4;
@@ -32,7 +33,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from comfy_client import download_outputs, submit, upload, wait  # noqa: E402
-from wf_bindings import end_variant, fill, load_role  # noqa: E402
+from wf_bindings import end_variant, fill, load_role, quiet_role  # noqa: E402
 
 WF = {"i2v": "workflows/ltx23_i2v_api.json", "lipsync": "workflows/ltx23_ia2v_api.json"}
 WHO = {"NOVA": "the woman with the silver-white bob and black techwear jacket",
@@ -136,6 +137,7 @@ def main():
     index_path = out / "index.json"
     index = json.loads(index_path.read_text(encoding="utf-8")) if index_path.exists() else {}
     bases = {k: load_role(k) for k in WF}   # workflows/bindings.json may swap in other workflows
+    bases["quiet"] = quiet_role()   # non-sung people shots: same model as the i2v shots when that is 2.5
     # i2v shots with people -> ia2v + instrumental (see module docstring)
     stems = sorted(f for f in Path(args.vocals).parent.glob("*.wav") if f.name != "vocals.wav")
     ltx_i2v = any(n.get("class_type") == "LTXVEmptyLatentAudio" for n in bases["i2v"][0].values())
@@ -157,14 +159,14 @@ def main():
         mode = s["video"]["mode"]
         # "figure": a montage character (no member, but a person): it also needs the instrumental, or LTX sings
         quiet = mode == "i2v" and real_audio and (bool(s["members"]) or bool(s.get("figure")))
-        role = "lipsync" if quiet else mode
+        role = "quiet" if quiet else mode
         base, b = bases[role]
         fr = frames[s["id"]]
         end = (fr.get("end") or {}) if (fr.get("end") or {}).get("from") == fr["chosen"] else {}
         end = end.get("chosen") if end.get("chosen") and Path(end["chosen"]).exists() else None
         if end:
             if role not in ends:
-                ends[role] = end_variant(role, b)
+                ends[role] = end_variant("lipsync" if role == "quiet" else role, b)
             if ends[role]:
                 base, b = ends[role]
             else:

@@ -372,7 +372,12 @@ class Engine:
     @staticmethod
     def _reset_interrupted():
         """A stage still marked running when the server starts was cut off by the restart (its process died with
-        the old server): show it as interrupted so the page offers to run / resume it, instead of spinning forever."""
+        the old server): show it as interrupted so the page offers to run / resume it, instead of spinning forever.
+        Not while a server is up: a bare `import webagent.server` (a code check) marked a live render interrupted."""
+        import socket
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", 8700)) == 0:
+                return
         for f in PROJECTS.glob("*/project.json"):
             try:
                 p = Project(f.parent.name)
@@ -999,7 +1004,7 @@ class Engine:
         pace = ctx["pacing"]
         if pace:
             p.log(f"design: long takes of {pace['lo']}-{pace['hi']} bars ({pace['lo_s']:.0f}-{pace['hi_s']:.0f} s)")
-        feedback, rows, soft_retried = None, None, False
+        feedback, rows, soft_retried, before_redo = None, None, False, None
         for attempt in range(3):
             p.log(f"asking {brain.who('design')} for the shot design (attempt {attempt + 1})...")
             t0 = time.time()
@@ -1009,15 +1014,14 @@ class Engine:
             # past what LTX renders). Only here, not in validate: the board editor may merge shots on purpose.
             # Long takes: rows over pace["hi"] bars (~16 s) are fixed in code (design.fit_lengths), not by asking
             # again - told to split one row, the local model cut the whole song into 1-3 bar shots.
-            if pace and not errors:
-                rows, notes = design.fit_lengths(rows, pace["hi"])
+            # Beat pacing: rows over MAX_MODEL_BARS are fixed the same way (a whole redesign for one 5-6 bar row
+            # failed twice in a row and lost a good design)
+            hi = pace["hi"] if pace else design.MAX_MODEL_BARS
+            if not errors and any(r["last_bar"] - r["first_bar"] + 1 > hi for r in rows):
+                rows, notes = design.fit_lengths(rows, hi)
                 for note in notes:
-                    p.log(f"design: shot longer than {pace['hi']} bars: {note}")
+                    p.log(f"design: shot longer than {hi} bars: {note}")
                 rows, errors = design.validate(rows, beats, list(info), rng, list(locs) if len(locs) > 1 else None)
-            elif not pace:
-                errors += [f"row {r['first_bar']}-{r['last_bar']}: {r['last_bar'] - r['first_bar'] + 1} bars is "
-                           f"too long, split it into shots of 1-2 bars" for r in rows
-                           if r["last_bar"] - r["first_bar"] + 1 > design.MAX_MODEL_BARS]
             p.log(f"design: {len(raw)} rows in {time.time() - t0:.0f}s")
             if not errors:
                 # soft check (generic / repeated actions, stage props unused): one redesign, then accept
@@ -1033,14 +1037,28 @@ class Engine:
                         soft.append(f"{len(short)} of {len(rows)} rows are shorter than {pace['lo']} bars (rows "
                                     f"starting at bars {', '.join(map(str, short[:12]))}): this is a long-take video, "
                                     f"merge them into scene beats of {pace['lo']}-{pace['hi']} bars")
+                if before_redo and not pace and self.redo_worse(rows, before_redo[0]):
+                    # the redo once came back as 153 one-bar rows, each action copied over 3-4 bars (twice the
+                    # shots, worse repeats): keep the first design
+                    p.log(f"design: the redo is worse ({len(rows)} rows, mostly 1 bar) - keeping the first design "
+                          f"({len(before_redo[0])} rows)")
+                    rows, soft = before_redo
                 if not soft or soft_retried or attempt == 2:
                     for s in soft:
                         p.log(f"design (accepted anyway): {s}")
                     break
-                soft_retried = True
-                feedback = "\n".join(soft)
+                soft_retried, before_redo = True, (rows, soft)
+                feedback = "\n".join(soft) + ("" if pace else
+                    "\nKeep the cuts and shot lengths of your design (1-2 bars, up to 4 in calm parts): change "
+                    "what the shots show, don't split shots into 1-bar copies.")
                 p.log(f"design needs another pass, asking again: {feedback}")
                 continue
+            if before_redo:   # the redo broke a rule the first design kept: keep the first design
+                p.log(f"design: the redo has errors ({'; '.join(errors[:3])}) - keeping the first design")
+                rows = before_redo[0]
+                for s_ in before_redo[1]:
+                    p.log(f"design (accepted anyway): {s_}")
+                break
             feedback = "\n".join(errors[:30])
             p.log(f"design problems: {feedback}")
         else:
@@ -1875,6 +1893,12 @@ class Engine:
             elif log:
                 p.log("captions: the song has no lyrics, skipped")
         return args
+
+    @staticmethod
+    def redo_worse(rows, first):
+        """A beat-paced redesign that fell apart: far more rows than the first try, or nearly all 1-bar rows."""
+        ones = sum(r["first_bar"] == r["last_bar"] for r in rows) / max(1, len(rows))
+        return len(rows) > 1.4 * len(first) or (ones > 0.85 and len(rows) > len(first))
 
     def ensure_imagery(self, p):
         """analysis/imagery.json: the lyric lines whose words become pictures (brain.lyric_images), made once per

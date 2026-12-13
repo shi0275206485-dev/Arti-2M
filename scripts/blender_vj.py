@@ -3200,7 +3200,11 @@ class LightShow(Template):
         decay = (0.09 if loud else 0.22 if mid else 0.45) * (1.0 / max(0.4, self.speed))
         env = math.exp(-dt / decay)
         looks = self.LOOKS_LOUD if loud else self.LOOKS_MID if mid else self.LOOKS_CALM
-        lkey = self._h(self.bar0, rel if loud else rel // 2, 7)
+        harm = v.get("chorddeg", -1) >= 0   # analysis/harmony.json: the lights follow the chords
+        if harm:   # a new look on each chord change (inside a long chord: every bar loud, every 4 quiet)
+            lkey = self._h(self.bar0, int(v["chordno"]) * 64 + (rel if loud else rel // 4), 7)   # long chords too
+        else:
+            lkey = self._h(self.bar0, rel if loud else rel // 2, 7)
         look = looks[lkey % len(looks)]
         pats = {bk: self.PATTERNS[self._h(lkey, j, 3) % len(self.PATTERNS)] for j, bk in enumerate(self.BANKS)}
         if not loud:   # quiet / mid: one fixture (or a mirrored pair) per beat
@@ -3214,7 +3218,14 @@ class LightShow(Template):
             black = True
         build = v["build"]
         colour_key = self._h(self.bar0, rel // 4, 11)
+        if harm:   # each chord its own colour: the home chord's colour returns with it
+            colour_key = int(v["chorddeg"]) * 7
         swell = 0.55 + 0.45 * v["level"]
+        tens = v.get("tension", 0.0)
+        if harm and not loud:   # tension: the room closes in (dimmer, fewer lights); home opens it again
+            swell *= 1.0 - 0.45 * tens
+            if tens > 0.5 and len(look) > 1:
+                look = look[:1]
         bounce, bounce_col = 0.0, None
         for bi, bk in enumerate(self.BANKS):
             fx = self.fx[bk]
@@ -3938,7 +3949,11 @@ class Portrait(Template):
             hot = self._h(self.bar0, int(v["hitno"])) % self.ncell
         # colour: a slow drift; when loud the hue also jumps each bar (and a little on snares)
         hue = 0.035 * math.sin(t * 0.25 * s)
-        if loud:   # neighbouring hues only (a blue-pink figure turns violet / cyan / magenta, never green)
+        deg = int(v.get("chorddeg", -1))
+        if deg >= 0:   # harmony.json: each chord its own hue (home chord = the picture's own colours), any part
+            hue += 0.0 if deg in (0, 12) else (-0.09, -0.045, 0.045, 0.09)[self._h(self.bar0, deg) % 4]
+            hue += 0.02 * v["snare"] * loud
+        elif loud:   # neighbouring hues only (a blue-pink figure turns violet / cyan / magenta, never green)
             hue += (-0.09, -0.045, 0.0, 0.045, 0.09)[self._h(self.bar0, rel) % 5] + 0.02 * v["snare"]
         rb = (t * 0.05 * s) % 1.0
         import colorsys
@@ -4156,6 +4171,8 @@ def complete_curves(curves, n, fps):
     curves.setdefault("drop", z.copy())
     for k in ("tension", "glow", "chordhit"):   # harmony (vj_curves.harmony_curves); flat without harmony.json
         curves.setdefault(k, z.copy())
+    curves.setdefault("chordno", z.copy())
+    curves.setdefault("chorddeg", z.copy() - 1.0)   # -1 = no chord: templates fall back to bar counting
     # hits (kick or snare onsets) numbered: each hit of a loud section fires one move, chosen by its number
     hit = np.maximum(curves["kick"], curves["snare"])
     onset = (hit >= 0.999) & (np.concatenate([[0], hit[:-1]]) < 0.999)
@@ -4307,7 +4324,7 @@ def main():
     curves["beatno"] = curves["bar"] * 4 + np.floor(np.clip(ph, 0, 0.999) * 4)
     for k in ("kick", "beat", "bass", "vocal", "high", "level"):
         curves["c" + k] = np.cumsum(curves[k]) / fps
-    for k in ("voice", "snare", "loud", "build", "drop", "tension", "glow", "chordhit"):   # new curves: add here too
+    for k in ("voice", "snare", "loud", "build", "drop", "tension", "glow", "chordhit", "chordno", "chorddeg"):   # new curves: add here too
         if k in cv:
             curves[k] = np.array(cv[k], dtype=float)
     complete_curves(curves, n, fps)

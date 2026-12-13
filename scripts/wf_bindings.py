@@ -39,16 +39,24 @@ DEFAULTS = {
                        "image3": [_REFS[2], "image"]}, "fixed": {"468": {"switch": True}}},
     # LTX-2.5 distilled int8 (models on G:\models) since 2026-12; LTX-2.3 stays selectable in the library
     "i2v": {"name": "LTX-2.5 图生视频（内置）", "file": "workflows/ltx25_i2v_api.json", "bind": dict(_LTX)},
-    "lipsync": {"name": "LTX-2.5 对口型 ia2v（内置）", "file": "workflows/ltx25_ia2v_api.json",
+    # lip sync is LTX-2.3 again (2026-12-14): 2.5 treats the reverb/bleed tail of the vocal stem as singing (mouths
+    # open late and keep moving through pauses); 2.3 follows the vocals, the user preferred it side by side
+    "lipsync": {"name": "LTX-2.3 对口型 ia2v（内置）", "file": "workflows/ltx23_ia2v_api.json",
                 "bind": {**_LTX, "audio": ["900", "audio"]}},
+    # people shots that do not sing: ia2v fed the instrumental (gen_videos.py) on the same model as the i2v shots.
+    # Not a user-facing role: used only while i2v is the built-in 2.5 workflow, otherwise they take the lipsync role
+    "quiet": {"name": "LTX-2.5 ia2v 伴奏（内置）", "file": "workflows/ltx25_ia2v_api.json",
+              "bind": {**_LTX, "audio": ["900", "audio"]}},
     # the same two with an end frame (LTXVAddGuide frame_idx -1 in both passes, strength 414): used by gen_videos.py
-    # for shots that have one, only when the role is the built-in 2.5 workflow (see end_variant)
+    # for shots that have one, only when the role is a built-in workflow (see end_variant)
     "i2v_end": {"name": "LTX-2.5 图生视频 + 尾帧（内置）", "file": "workflows/ltx25_i2v_end_api.json",
                 "bind": {**_LTX, "end_image": ["410", "image"], "end_strength": ["414", "value"]}},
     "lipsync_end": {"name": "LTX-2.5 对口型 + 尾帧（内置）", "file": "workflows/ltx25_ia2v_end_api.json",
                     "bind": {**_LTX, "audio": ["900", "audio"], "end_image": ["410", "image"],
                              "end_strength": ["414", "value"]}},
 }
+
+LTX25_LIPSYNC_LIB = "ltx_2_5_ia2v_distilled_int8"   # workflows/library.json entry for the former default
 
 # role -> list of (param, required, label). "seconds|frames": one of the two must be bound.
 ROLES = {
@@ -101,9 +109,24 @@ def end_variant(role, b, root="."):
     (LTX-2.3 projects, MiniMax H3, user workflows) has none and renders without an end frame."""
     if "end_image" in b.get("bind", {}):
         return load_role(role, root)
-    if role in ("i2v", "lipsync") and b.get("file") == DEFAULTS[role]["file"]:
-        return load_role(role + "_end", root)
+    # built-in files: 2.5 i2v / 2.5 ia2v (quiet), and the built-in 2.3 lipsync, which has no end-frame twin: its
+    # end-frame shots (long takes) render on 2.5, the only model that holds an end frame
+    f = b.get("file")
+    if b.get("library_id") == LTX25_LIPSYNC_LIB:   # 2.5 lip sync picked from the library (a project copy)
+        return load_role("lipsync_end", root)
+    if f == DEFAULTS["i2v"]["file"]:
+        return load_role("i2v_end", root)
+    if f in (DEFAULTS["quiet"]["file"], DEFAULTS["lipsync"]["file"]):
+        return load_role("lipsync_end", root)
     return None
+
+
+def quiet_role(root="."):
+    """(workflow, binding) for people shots that do not sing (ia2v fed the instrumental): the built-in 2.5 ia2v
+    while i2v is the built-in 2.5 workflow, so they look like the other non-sung shots; otherwise the lipsync role
+    (LTX-2.3 projects, user workflows)."""
+    _, bi = load_role("i2v", root)
+    return load_role("quiet" if bi.get("file") == DEFAULTS["i2v"]["file"] else "lipsync", root)
 
 
 def validate(wf, b, role):

@@ -160,7 +160,18 @@ def harmony_curves(path, n, fps):
     if last + 1 < n and mc:   # past the last chord: hold the last values
         tension[last + 1:], glow[last + 1:] = mc[-1][1], 0
     changes = [c["start"] for c in doc["chords"][1:] if c["name"]]
-    return {"tension": tension, "glow": glow, "chordhit": impulses(changes, n, fps, 0.35)}
+    # chordno: which chord this is (counts every change - a new light look per chord); chorddeg: the chord's root
+    # in semitones above the key's tonic + 12 for minor chords, -1 in no chord (the same chord, the same colour)
+    kroot = harmony.parse_chord(doc.get("key", "C").split()[0])[0] or 0
+    chordno, chorddeg = np.zeros(n), np.full(n, -1.0)
+    for i, c in enumerate(doc["chords"]):
+        a, b = int(round(c["start"] * fps)), int(round(c["end"] * fps)) if i + 1 < len(doc["chords"]) else n
+        chordno[a:b] = i
+        root, q = harmony.parse_chord(c["name"]) if c["name"] else (None, None)
+        if root is not None:
+            chorddeg[a:b] = (root - kroot) % 12 + (12 if q == "min" else 0)
+    return {"tension": tension, "glow": glow, "chordhit": impulses(changes, n, fps, 0.35),
+            "chordno": chordno, "chorddeg": chorddeg}
 
 
 def main():

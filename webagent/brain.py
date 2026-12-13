@@ -398,7 +398,7 @@ def lyric_images(lyrics, title="", style="", brief=""):
     text = (f"Song: {title or '(untitled)'} | {style}\n" + (f"MV idea: {brief}\n" if brief else "")
             + f"Lyrics:\n{lyrics[:4000]}")
     return _call(IMAGERY_SYSTEM, [{"type": "text", "text": text}], IMAGERY_SCHEMA, effort="medium",
-                 max_tokens=8000, task="concept")
+                 max_tokens=16000, task="concept")   # 8000 was spent thinking by the local model (cut off)
 
 
 # ---------------------------------------------------------------- publishing (YouTube title/description/tags)
@@ -1162,11 +1162,14 @@ def frame_heads(frame_path):
     return _call("You describe images precisely and literally.", [_image_block(frame_path, 1024), {"type": "text", "text": (
         "Person by person from left to right: exactly what is on top of each head and on the face (hat, headband, "
         "antlers, ears, glasses...). If nothing but hair, say 'bare hair'. Only what is visible; no guessing.")}],
-        HEADS_SCHEMA, effort="low", max_tokens=4000, task="qc").get("heads", "")
+        HEADS_SCHEMA, effort="low", max_tokens=6000, task="qc").get("heads", "")
 
 
 def qc_frame(shot, frame_path, ref_paths, looks=None):
-    heads = frame_heads(frame_path) if any(ref_paths) else ""
+    try:   # a helper: when it fails (the local model once ran out of tokens on it) the check goes on without it
+        heads = frame_heads(frame_path) if any(ref_paths) else ""
+    except Exception:
+        heads = ""
     content = []
     for name, p in ref_paths.items():
         look = (looks or {}).get(name)
