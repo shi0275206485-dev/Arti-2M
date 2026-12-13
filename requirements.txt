@@ -11,3 +11,4 @@ fastapi
 uvicorn
 anthropic
 httpx
+opencv-python-headless<5   # end-frame framing check (YuNet face boxes, webagent/engine.py)

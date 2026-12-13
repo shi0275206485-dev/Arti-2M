@@ -372,6 +372,35 @@ def cover_prompt(title, style, lyrics="", instrumental=False, genre=None, brief=
     return _call(COVER_SYSTEM, [{"type": "text", "text": text}], COVER_SCHEMA, effort="low", max_tokens=8000, task="cover")
 
 
+# ---------------------------------------------------------------- lyric imagery (words -> pictures in the shots)
+IMAGERY_SCHEMA = _obj({"images": {"type": "array", "items": _obj({
+    "line": S, "word": S, "image": S})}, "motif": _obj({"line": S, "word": S, "image": S})})
+IMAGERY_SYSTEM = """You pick the moments where an MV's picture should SHOW what the lyrics say, so the video
+"hears" the words instead of only the beat.
+- images: 4-8 lyric lines whose words can become a picture. line = the lyric line copied EXACTLY as written;
+  word = the word or short phrase in that line that carries the picture, exactly as written in the line;
+  image = one concrete, filmable picture in English (max 14 words) of what the camera sees at that moment.
+- Prefer concrete words (rain, light, fire, a door, snow, a name whispered). An abstract word becomes a concrete
+  picture that a viewer would connect to it (e.g. "lonely" -> "one chair lit in an empty hall"; "free" -> "a
+  window flung open, curtains blown into the night"). These examples only show the idea: write pictures from THIS
+  song's own words, never copy them.
+- Pick every line that has a picture in it: usually 6-8.
+- Pictures must be possible with the MV's people on its set: no written text or letters, no screens showing
+  words or faces, no hands as the subject (no hands touching, no fingers), no phones, no new characters.
+- Spread the picks over the song (verses, pre-chorus, bridge), not only the chorus. Never two picks on the same
+  line; skip filler lines ("oh", "yeah", "(Instrumental)").
+- motif: the ONE picture of the hook (the chorus's title line), the image the video returns to every chorus -
+  simple and strong enough to recognise at once (same fields)."""
+
+
+def lyric_images(lyrics, title="", style="", brief=""):
+    """{"images": [{line, word, image}], "motif": {line, word, image}} (engine.ensure_imagery checks the lines)."""
+    text = (f"Song: {title or '(untitled)'} | {style}\n" + (f"MV idea: {brief}\n" if brief else "")
+            + f"Lyrics:\n{lyrics[:4000]}")
+    return _call(IMAGERY_SYSTEM, [{"type": "text", "text": text}], IMAGERY_SCHEMA, effort="medium",
+                 max_tokens=8000, task="concept")
+
+
 # ---------------------------------------------------------------- publishing (YouTube title/description/tags)
 PUBLISH_SCHEMA = _obj({"title": S, "description": S, "tags": {"type": "array", "items": S},
                        "shorts_title": S, "language": S})
@@ -489,7 +518,10 @@ Rules (each learned from a failed render; follow them strictly):
 - motion: what moves during the shot, one sentence, using names.
 - end_state: the pose and position the members are in at the END of the shot, a short clause with names (e.g.
   "Rosa still on the left, arm around Dex's shoulder, both facing the camera"). It must follow from action +
-  the small motion (usually it is the first-frame pose with a tiny change). "" for empty inserts.
+  the small motion (usually it is the first-frame pose with a tiny change). Name what is DIFFERENT from the start
+  of the shot (head, gaze, eyes, expression, arms), e.g. "Rosa now resting her head on Dex's shoulder, eyes
+  closed, smiling" - never just repeat the action: long shots get an end frame drawn from this text, and an end
+  pose equal to the first frame makes the video drift. "" for empty inserts.
 - STATE CONTINUITY: the next row that shows the same member(s) starts where their previous row's end_state left
   them: same side of the stage, same pose family, same outfit and accessories (nothing appears or vanishes,
   e.g. a jacket taken off stays off). A pose may only reset at a section change, and then by a plausible
@@ -536,6 +568,60 @@ VMODE_DESIGN = {
 }
 
 
+# opts.pacing "script": a few long takes cut by the story instead of 1-2 bar shots (LTX-2.5 renders up to ~16 s
+# per clip; shots of 7+ s get an end frame drawn from end_state, which is what holds a long take together)
+LONG_TAKE_DESIGN = """
+- LONG-TAKE MODE (replaces the shot-length rules above, "1 or 2 bars" and "choruses cut faster"): the video is
+  cut by the STORY, not by the beat. Every row is one scene beat lasting {lo}-{hi} bars ({lo_s:.0f}-{hi_s:.0f} s;
+  one bar = {bar_s:.1f} s). Cut on phrase boundaries (2, 4 or 8 bars from a section start) and preferably at
+  section changes; a section shorter than {lo} bars is one row on its own. Never write a row longer than {hi} bars.
+- Each row is a small scene with a beginning and an end: action = the first-frame pose; motion = 2-3 steps in
+  order ("Rosa sings the line looking at the camera, then turns her head to Dex, then both smile and lean their
+  heads together"); end_state = the clearly DIFFERENT final pose (head, gaze, eyes, expression, arms) - an end
+  frame is drawn from it and the clip must land on it. Keep both poses and the change between them small enough
+  for one continuous take: no walking out of frame, no new props, no change of place.
+- The action may only use what the framing shows: in a medium close-up there is no tree, car or stage edge to
+  lean on or sit on (the video model pulls the camera back to find it, mid-take). Props belong in medium shots,
+  and the prop must already be in that shot's first frame.
+- People shots are medium or medium close-up (a long take drifts closer on its own; close-ups end as a cropped
+  head). The camera is a static tripod for the whole take.
+- lipsync: a long take over sung bars is a lip-sync shot of the member who sings most of it (duo shots with one
+  lipsync member for lines they share); bars without vocals inside it are fine, the mouth closes there.
+- With fewer cuts each shot must count: alternate solo / duo / inserts, and change size or angle at every cut
+  (the EVERY CUT rule still applies). Choruses carry energy through the light key and bigger expressions, not
+  through shorter shots."""
+
+
+# the bar grid has a harmony column when analysis/harmony.json exists (scripts/harmony.py, design.bars_text)
+HARMONY_DESIGN = """
+- HARMONY (the last column of the bar grid): the chord(s) of each bar. "= " means the chord of the bar before
+  holds on; "tension" marks harmonic tension (dominant or borrowed chords), "home" the home chord (resolution).
+  * Cut where the chord changes; avoid cutting on a "= " bar (a held chord is one harmonic moment). The
+    shot-length rules still win: a chord held longer than a shot may last is cut on a bar line anyway - never
+    stretch a shot past its maximum length to avoid a "= " bar.
+  * "RHYME A1", "RHYME A2"...: a chord progression that comes back. Start a shot on every RHYME bar. All
+    returns of the same letter are a VISUAL RHYME: the same shot size, angle, light and composition as the
+    first time (A1), so the viewer recognises the moment when the music comes back to it. Make A1 a strong,
+    memorable image. The action must DEVELOP each time - never copy the wording: the same pose a step further
+    in the story (A1 one member alone reaching the spot, A2 the partner now beside her in that pose, A3 their
+    heads touching, the last one eyes closed and smiling). Same frame, new chapter.
+  * ACT THE HARMONY (tension and release): over "tension" bars the shot tightens - a member alone, a closer size,
+    gaze down or away from the partner, the two apart, a held breath, eyes closed. On the "home" bar that
+    follows, it releases - the framing opens, eyes come up to the light or the camera, the members turn to each
+    other or come together, a smile breaks. The biggest harmonic turn of the song (the first RHYME, or a bright
+    chord after a dark run) is the story's turning point: give it the most important moment of the MV."""
+
+
+# the bar grid has a lyric-picture column when analysis/imagery.json exists (brain.lyric_images)
+IMAGERY_DESIGN = """
+- LYRIC PICTURES (the "lyric picture" column): on an "IMAGE: ..." bar the words being sung become the picture.
+  The shot covering that bar must SHOW it - in the action (first frame) of a people shot, or as an empty insert
+  of exactly that picture. Put it in the first frame: the video model can't make things appear later. Name the
+  picture's key words in the action.
+  "MOTIF: ..." is the hook's picture: show it on every MOTIF bar, the same picture each time (it may grow, like a
+  rhyme), so the chorus is recognised by its image."""
+
+
 def _design_brief(members, lights, ctx):
     locs = ctx.get("locations") or []
     loc_text = ("\nLocations (row field location):\n" + "\n".join(f"- {l['key']}: {l['description']}" for l in locs)
@@ -573,6 +659,12 @@ def _design_call(system, content, ctx=None):
     ctx = ctx or {}
     vmode = ctx.get("vmode", "stage")
     system += VMODE_DESIGN.get(vmode, "")
+    if ctx.get("pacing"):
+        system += LONG_TAKE_DESIGN.format(**ctx["pacing"])
+    if ctx.get("harmony"):
+        system += HARMONY_DESIGN
+    if ctx.get("imagery"):
+        system += IMAGERY_DESIGN
     props = dict(DESIGN_SCHEMA["properties"])
     if vmode == "story" and ctx.get("locations"):
         row = DESIGN_SCHEMA["properties"]["rows"]["items"]
@@ -585,6 +677,10 @@ def _design_call(system, content, ctx=None):
         props = {"plan": S, **props}
     return _call(system, [{"type": "text", "text": content}], _obj(props),
                  effort="high", max_tokens=64000, task="design")["rows"]
+
+
+GRID_COLS = lambda ctx: ("index, section, vocal, energy, lyric" + (", harmony" if (ctx or {}).get("harmony") else "")
+                         + (", lyric picture" if (ctx or {}).get("imagery") else ""))
 
 
 ROW_FIELDS = ("first_bar", "last_bar", "kind", "members", "lipsync", "size", "angle", "gaze", "light", "action",
@@ -605,7 +701,7 @@ def revise_design(rows, request, bars_text, members, lights, context=None):
     """Chat edit of a storyboard: returns the full revised rows (the caller restores locked rows and validates)."""
     cur = [{k: r.get(k) for k in ROW_FIELDS if k in r} | ({"locked": True} if r.get("locked") else {}) for r in rows]
     content = (_design_brief(members, lights, context or {})
-               + f"\n\nBar grid (index, section, vocal, energy, lyric):\n{bars_text}"
+               + f"\n\nBar grid ({GRID_COLS(context)}):\n{bars_text}"
                + f"\n\nCurrent storyboard:\n{json.dumps(cur, ensure_ascii=False)}"
                + f"\n\nThe user's request: {request}")
     return _design_call(REVISE_SYSTEM, content, context)
@@ -615,7 +711,7 @@ def design(bars_text, members, lights, feedback=None, context=None):
     """members: {name: info} (or a list of names); lights: {key: description} (or a list of keys);
     context: {title, style, brief, stage_plate, instrumental} from the concept, so actions fit the stage."""
     content = (_design_brief(members, lights, context or {})
-               + f"\n\nBar grid (index, section, vocal, energy, lyric):\n{bars_text}")
+               + f"\n\nBar grid ({GRID_COLS(context)}):\n{bars_text}")
     if feedback:
         content += f"\n\nYour previous design had problems, fix them:\n{feedback}"
     return _design_call(DESIGN_SYSTEM, content, context)
@@ -1015,12 +1111,19 @@ def pick_reference(look, paths):
 
 # ---------------------------------------------------------------- QC
 QC_SCHEMA = _obj({"ok": {"type": "boolean"}, "issues": {"type": "array", "items": S}, "fix": S})
+# first frames: the model must list every member's accessories before judging (s050 of Velvet Winter Lights
+# passed with the Santa hat and one antler missing - the old rules only named hair and outfit)
+QC_FRAME_SCHEMA = _obj({"accessories": S, "ok": {"type": "boolean"}, "issues": {"type": "array", "items": S},
+                        "fix": S})
 
 QC_RULES = """Fail (ok=false) only for clear defects a viewer would notice:
 - deformed or extra hands/fingers/limbs, melted or distorted faces, faces too small/blurred to read in a shot
   meant to show a face
 - wrong person: a member does not match their reference portrait (hair colour/cut, outfit), or a member is missing,
   or an extra unexplained person appears (crowd in the audience is fine)
+- missing or changed accessory: anything worn on the head or face in the reference portrait (hat, headband, antlers,
+  ears, crown, glasses, mask, hair clip, earrings that stand out) or a signature prop must be there, complete and
+  the same (both antlers, the hat with its pompom); one missing counts even if the face is right
 - members not standing ON the stage when the shot is supposed to be on stage
 - visible text/letters, faces or people shown on screens/LED walls, microphones
 - non-human members (animals, creatures, objects): judge them by shape, colours, markings and accessories
@@ -1050,16 +1153,63 @@ def _continuity(shot):
             "camera angle or a small change of pose is fine.")
 
 
-def qc_frame(shot, frame_path, ref_paths):
+HEADS_SCHEMA = _obj({"heads": S})
+
+
+def frame_heads(frame_path):
+    """What each person in the frame wears on head and face, looked at WITHOUT the reference portraits.
+    With the references in the same request the local vision model "sees" their hat in a frame that has none."""
+    return _call("You describe images precisely and literally.", [_image_block(frame_path, 1024), {"type": "text", "text": (
+        "Person by person from left to right: exactly what is on top of each head and on the face (hat, headband, "
+        "antlers, ears, glasses...). If nothing but hair, say 'bare hair'. Only what is visible; no guessing.")}],
+        HEADS_SCHEMA, effort="low", max_tokens=4000, task="qc").get("heads", "")
+
+
+def qc_frame(shot, frame_path, ref_paths, looks=None):
+    heads = frame_heads(frame_path) if any(ref_paths) else ""
     content = []
     for name, p in ref_paths.items():
-        content += [{"type": "text", "text": f"Reference portrait of {name}:"}, _image_block(p, 384)]
+        look = (looks or {}).get(name)
+        content += [{"type": "text", "text": f"Reference portrait of {name}" + (f" ({look})" if look else "") + ":"},
+                    _image_block(p, 384)]
     content += [{"type": "text", "text": "Generated first frame:"}, _image_block(frame_path)]
     content.append({"type": "text", "text": (
         f"Shot {shot['id']} ({shot['shot']}, members: {', '.join(shot['members']) or 'none'}).{_figure(shot)}\n"
-        f"Intended: {shot['frame']['prompt']}{_continuity(shot)}\n\n{QC_RULES}")})
+        f"Intended: {shot['frame']['prompt']}{_continuity(shot)}\n\n{QC_RULES}\n"
+        + (f"An independent look at the generated frame alone (made without the references, trust it for what is "
+           f"on heads and faces): {heads}\n" if heads else "")
+        + "accessories: for every head/face accessory a member wears in the reference portrait, say whether the "
+        "generated frame has it, complete (use the independent look above). 'none' if no member wears any. "
+        "A missing or changed one means ok=false.")})
     return _call("You are the quality checker of an AI music video pipeline. Judge the still frame.",
-                 content, QC_SCHEMA, effort="low", max_tokens=8000, task="qc")
+                 content, QC_FRAME_SCHEMA, effort="low", max_tokens=8000, task="qc")
+
+
+END_PAIR_SCHEMA = _obj({"start_pose": S, "end_pose": S, "camera_same": {"type": "boolean"},
+                        "pose_changed": {"type": "boolean"}, "issues": {"type": "array", "items": S},
+                        "better_end": S})
+
+
+def end_pair_check(first_path, end_path, end_text, motion):
+    """An end frame must be the same shot (camera, framing, set, people) with a visibly different pose: an end
+    frame equal to the first frame makes LTX drift (s050 15 s: pulled out to a full-body wide shot and back).
+    better_end: an end pose that IS a clear change and still follows from the motion (used for the retry)."""
+    return _call("You compare two images precisely and literally.", [
+        {"type": "text", "text": "First frame of a video shot:"}, _image_block(first_path, 768),
+        {"type": "text", "text": "Intended LAST frame of the same shot:"}, _image_block(end_path, 768),
+        {"type": "text", "text": (
+            f"Intended end pose: {end_text}\nMotion during the shot: {motion}\n\n"
+            "start_pose / end_pose: describe each person's head, gaze, eyes, expression and arms in each image. "
+            "camera_same: compare where the frame cuts the bodies (chest / waist / hips / knees) and how much of the "
+            "image height the heads take; false if the second image shows more or less of the bodies, the people are "
+            "clearly smaller/larger or moved, or the set changed. pose_changed: true only if a viewer would see a "
+            "clear difference: count the changes among head position, gaze direction, eyes open/closed, mouth and "
+            "expression - fewer than two clear changes is false. "
+            "better_end: one short clause with the people's descriptions as in the end pose text, an end pose that "
+            "changes at least two of those things compared with the FIRST frame (e.g. 'now resting her head on the "
+            "other's shoulder, eyes closed, laughing' or 'turned to face each other, smiling, eyes meeting') and fits "
+            "the motion; same framing, nobody leaves the frame. Do not just reword the intended end pose.")}],
+        END_PAIR_SCHEMA, effort="low", max_tokens=6000, task="qc")
 
 
 def qc_clip(shot, sample_paths, ref_paths):

@@ -280,9 +280,26 @@ def release(log=None, why="GPU needed by ComfyUI / YuE2"):
 
 
 # ---------------------------------------------------------------- idle unload
+# last use shared between processes: a script driving the engine on its own (or a second server) uses the model
+# while the server's idle watch sees no local task of its own - it unloaded the model mid-QC every 10 minutes
+USE_FILE = ROOT / ".llm" / "last_use"
+
+
 def _touch():
     global _last_use
     _last_use = time.time()
+    try:
+        USE_FILE.parent.mkdir(exist_ok=True)
+        USE_FILE.write_text(f"{_last_use:.0f}", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _shared_use():
+    try:
+        return USE_FILE.stat().st_mtime
+    except OSError:
+        return 0.0
 
 
 def idle_watch(every=60):
@@ -306,7 +323,7 @@ def idle_watch(every=60):
                     seen = None
                     continue
                 seen = seen or time.time()
-                if time.time() - max(_last_use, seen) < limit or not _lock.acquire(blocking=False):
+                if time.time() - max(_last_use, seen, _shared_use()) < limit or not _lock.acquire(blocking=False):
                     continue
                 try:
                     if not _busy:

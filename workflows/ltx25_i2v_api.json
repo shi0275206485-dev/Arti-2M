@@ -641,10 +641,10 @@
  },
  "320:315": {
   "inputs": {
-   "tile_size": 768,
+   "tile_size": 512,
    "overlap": 64,
-   "temporal_size": 4096,
-   "temporal_overlap": 4,
+   "temporal_size": 256,
+   "temporal_overlap": 32,
    "samples": [
     "320:309",
     0

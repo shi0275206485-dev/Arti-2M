@@ -35,7 +35,8 @@ def roles():
 
 
 def library():
-    out = [{"id": f"builtin:{r}", "role": r, "builtin": True, **b} for r, b in wb.DEFAULTS.items()]
+    out = [{"id": f"builtin:{r}", "role": r, "builtin": True, **b} for r, b in wb.DEFAULTS.items()
+           if r in wb.ROLES]   # i2v_end / lipsync_end are picked by gen_videos.py, not by the user
     out += [{"id": i, "builtin": False, **e} for i, e in _lib()["entries"].items()]
     return out
 

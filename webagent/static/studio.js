@@ -3,7 +3,9 @@
 let tab = "create", curSong = null, songData = null, songKey = "", libSongs = [], genres = { categories: [] };
 
 const SONG_STATUS = { drafting: "Claude 写歌词中", draft: "草稿", generating: "生成中", needs: "等待你处理", ready: "可用", error: "出错" };
-const ENGINE_LABEL = { yue2: "本地 YuE2", suno: "Suno", upload: "导入的文件", remix: "采样 Remix" };
+// ACE Music license §3: the UI names it with a link to acemusic.ai
+const ACE_CREDIT = ` <a class="small" href="https://acemusic.ai" target="_blank" rel="noopener">ACE Music</a>`;
+const ENGINE_LABEL = { yue2: "本地 YuE2", ace: "本地 ACE Music", suno: "Suno", upload: "导入的文件", remix: "采样 Remix" };
 const SF = (p) => `/songfiles/${curSong}/${p}`;
 const fmtDur = (s) => s ? `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}` : "";
 
@@ -182,6 +184,25 @@ function settingsPanel(st) {
         <div>${t("种子")}</div><div class="row"><input id="y_seed" type="number" min="0" value="${st.seed ?? 42}" style="width:140px">
           <button type="button" id="y_seed_rand">${t("随机")}</button><span class="muted small">${t("同样的设定 + 同一个种子 = 同一首歌；「换种子重新生成」会自动换")}</span></div>
       </div></details>`;
+  } else if (st.engine === "ace") {
+    const a = { ...(songOpts.ace_defaults || {}), ...(st.ace || {}) }, A = songOpts.ace || {};
+    const opt = (k, v, label) => `<option value="${esc(v)}" ${String(a[k]) === String(v) ? "selected" : ""}>${esc(label)}</option>`;
+    const crea = [["low", "稳一点", "旋律和结构更保守"], ["normal", "默认", ""], ["high", "大胆", "更多变化，偶尔会跑偏"]];
+    h += `<details class="yue" ${st.ace && JSON.stringify(st.ace) !== JSON.stringify(songOpts.ace_defaults) ? "open" : ""}>
+      <summary>${t("ACE Music 生成选项")} <span class="muted small">${t("（默认由模型自己决定）")}</span></summary>
+      <div class="kv">
+        <div>${t("调性")}</div><select data-ace="key">${(A.key || [""]).map((v) => opt("key", v, v ? v : t("（自动）"))).join("")}</select>
+        <div>${t("拍号")}</div><select data-ace="timesig">${(A.timesig || [""]).map((v) => opt("timesig", v,
+          v ? { 4: "4/4", 3: t("3/4（华尔兹）"), 6: "6/8" }[v] : t("（自动）"))).join("")}</select>
+        <div>${t("目标长度")}</div><select data-ace="duration">${(A.duration || [""]).map((v) => opt("duration", v,
+          v ? fmtDur(Number(v)) : t("（自动：按歌词）"))).join("")}</select>
+        <div>${t("一次生成")}</div><select data-ace="takes">${(A.takes || [1]).map((v) => opt("takes", v, t("{0} 首", v))).join("")}</select>
+        <div>${t("创意度")}</div><div>${crea.map(([v, label, tip]) =>
+          `<label class="opt"><input type="radio" name="ace_crea" value="${v}" ${a.creativity === v ? "checked" : ""}> <b>${t(label)}</b> <span class="muted small">${t(tip)}</span></label>`).join("")}</div>
+        <div>${t("种子")}</div><div class="row"><input id="y_seed" type="number" min="0" value="${st.seed ?? 42}" style="width:140px">
+          <button type="button" id="y_seed_rand">${t("随机")}</button><span class="muted small">${t("同样的设定 + 同一个种子 = 同一首歌；「换种子重新生成」会自动换")}</span></div>
+      </div>
+      <p class="muted small">${t("一次多首：每首多约 40 秒（服务只启动一次），种子依次 +1，生成后在下面试听并选一首。设定里的速度会作为 BPM 传给它。固定目标长度时音频会在那里截断、乐谱却不一定，对不上时 MV 分析改为只按音频切小节。")}</p></details>`;
   }
   return h;
 }
@@ -193,6 +214,12 @@ function readSettings() {
   return { genre_text: v("genre_text").trim(), vocal: v("vocal"), language: v("language"), moods: on("moods"),
     instruments: on("instruments"), bpm: $("#st_bpmauto").checked ? null : Number($("#st_bpm").value),
     length: document.querySelector("[name=st_len]:checked")?.value || "standard" };
+}
+
+function readAce() {
+  const v = (k) => document.querySelector(`[data-ace=${k}]`)?.value ?? "";
+  return { key: v("key"), timesig: v("timesig"), duration: v("duration"), takes: Number(v("takes")) || 1,
+    creativity: document.querySelector("[name=ace_crea]:checked")?.value || "normal" };
 }
 
 function readYue() {
@@ -231,7 +258,7 @@ function bindSettings(V, changed, save) {
     auto.onchange = () => { bpm.disabled = auto.checked; $("#st_bpmv").textContent = auto.checked ? "" : bpm.value + " BPM"; changed(); };
   }
   V.querySelectorAll("[name=st_len]").forEach((r) => r.onchange = save);   // length only steers Claude's lyrics
-  V.querySelectorAll("[name^=y_], #y_long, #y_seed").forEach((r) => r.onchange = save);
+  V.querySelectorAll("[name^=y_], #y_long, #y_seed, [data-ace], [name=ace_crea]").forEach((r) => r.onchange = save);
   if ($("#st_reset")) $("#st_reset").onclick = async () => {
     if (!confirm(t("清空音乐设定？（曲风提示词保留，之后 Claude 写歌会重新选）"))) return;
     V.querySelectorAll("[data-set]").forEach((el) => { el.value = ""; });
@@ -298,6 +325,19 @@ function remixPanel(st, d, working) {
   return h;
 }
 
+// ACE Music made several takes in one go: play each, make one the current song (a file copy, no GPU)
+function aceTakes(st, working, cur0) {
+  const takes = st.engine === "ace" ? st.ace_takes || [] : [];
+  if (takes.length < 2) return "";
+  return `<div class="label">${t("这次生成的 {0} 首", takes.length)}</div><div class="takes">${takes.map((k, i) => {
+    const on = cur0.run === k.run_dir;
+    const m = k.meta || {};
+    return `<div class="take ${on ? "on" : ""}"><b>${t("第 {0} 首", i + 1)}</b> <span class="muted small">${t("种子 {0}", k.seed)} · ${fmtDur(k.seconds)}${m.bpm ? ` · ${m.bpm} BPM` : ""}${m.keyscale ? ` · ${esc(m.keyscale)}` : ""}</span>
+      <audio controls preload="none" src="${SF(`music/${k.run_dir}/audio.wav`)}"></audio>
+      ${on ? `<span class="pill">${t("当前使用")}</span>` : `<button data-acetake="${esc(k.run_dir)}" ${working ? "disabled" : ""}>${t("用这首")}</button>`}</div>`;
+  }).join("")}</div>`;
+}
+
 function renderSong() {
   const d = songData, st = d.state, V = $("#songview");
   const working = d.busy || ["drafting", "generating"].includes(st.status);
@@ -318,11 +358,12 @@ function renderSong() {
   if (d.has_audio) {
     h += `<audio controls src="${SF("audio/song.wav")}?t=${st.runs.length}" style="width:100%"></audio>
       <p class="muted">${t(ENGINE_LABEL[cur0.source] || cur0.source || "")} · ${fmtDur(st.duration)}` +
+      (cur0.source === "ace" ? ` · ${t("种子 {0}", cur0.seed)}` : "") +
       (cur0.source === "yue2" ? ` · ${t("种子 {0}", cur0.seed)}${cur0.truncated ? ` · <span class='issues'>${t("上一版被截断")}</span>` : ""}` : "") +
-      (cur0.source && cur0.source !== "yue2" ? ` · ${t("无乐谱，MV 分析只按音频切小节/段落")}` : ` · ${t("带乐谱（小节/段落更准）")}`) + `</p>`;
+      (cur0.source && !["yue2", "ace"].includes(cur0.source) ? ` · ${t("无乐谱，MV 分析只按音频切小节/段落")}` : ` · ${t("带乐谱（小节/段落更准）")}`) + `</p>`;
   }
   if (st.status === "drafting") h += `<p class="muted">${t("Claude 正在根据描述写歌名、曲风和歌词…")}</p>`;
-  if (st.status === "generating") h += `<p class="muted">${st.engine === "suno" ? t("Suno 生成中（一次 2 首，约 1–3 分钟）…") : st.engine === "upload" ? t("导入中…") : st.engine === "remix" ? t("Remix 生成中：拆人声和挑采样约 1 分钟，YuE2 伴奏约 2 分钟，混音约 20 秒…") : t("YuE2 生成中（约 2–4 分钟，会先关闭 ComfyUI）…")}</p>`;
+  if (st.status === "generating") h += `<p class="muted">${st.engine === "suno" ? t("Suno 生成中（一次 2 首，约 1–3 分钟）…") : st.engine === "upload" ? t("导入中…") : st.engine === "remix" ? t("Remix 生成中：拆人声和挑采样约 1 分钟，YuE2 伴奏约 2 分钟，混音约 20 秒…") : st.engine === "ace" ? t("ACE Music 生成中（启动服务约 1.5 分钟 + 生成约 1 分钟，会先关闭 ComfyUI）…") : t("YuE2 生成中（约 2–4 分钟，会先关闭 ComfyUI）…")}</p>`;
   if (st.status === "needs") h += `<div class="issues">${esc(st.needs ? t(SONG_NEEDS[st.needs.reason] || "Suno 无法下载这首歌（{0}）：请在 suno.com 自己下载后导入。", st.needs.reason) : st.msg)}</div>`;
   if (st.status === "error") h += `<div class="issues">${esc(st.msg)}</div>`;
 
@@ -330,7 +371,7 @@ function renderSong() {
   else if (st.engine !== "upload") {
     h += `<div class="edit"><div class="kv">
       <div>${t("标题")}</div><input id="s_title" value="${esc(st.title)}">
-      <div>${t("引擎")}</div><select id="s_engine"><option value="yue2">${t("本地 YuE2")}</option><option value="suno">Suno</option></select>
+      <div>${t("引擎")}</div><div><select id="s_engine"><option value="yue2">${t("本地 YuE2")}</option><option value="ace">${t("本地 ACE Music")}</option><option value="suno">Suno</option></select>${st.engine === "ace" ? ACE_CREDIT : ""}</div>
       <div>${t("分类")}</div><div><select id="s_genre">${genreOptions(st.genre?.id || "")}</select>${st.genre && !genres.categories.some((c) => c.id === st.genre.id) ? ` <span class="muted">${esc(gName(st.genre))}</span>` : ""}</div>
       <div>${t("描述")}</div><textarea id="s_brief" rows="2" placeholder="${esc(t("给 Claude 的描述（重写歌词时用）"))}">${esc(st.brief)}</textarea>
       <div></div><label class="row"><input type="checkbox" id="s_inst" ${st.instrumental ? "checked" : ""}> ${t("纯音乐（无人声，不需要歌词）")}</label></div>
@@ -345,7 +386,8 @@ function renderSong() {
     // With download credits the app downloads it (1 credit, after you confirm); without (Free plan) you download it
     // on suno.com and import the file into this song.
     h += sunoClips(st, d, working, cur0);
-    const gen = d.has_audio || st.runs.length ? (st.engine === "suno" ? t("重新生成（消耗 Suno 积分）") : t("换种子重新生成")) : (st.engine === "suno" ? t("用 Suno 生成（消耗 Suno 积分）") : t("用 YuE2 生成"));
+    h += aceTakes(st, working, cur0);
+    const gen = d.has_audio || st.runs.length ? (st.engine === "suno" ? t("重新生成（消耗 Suno 积分）") : t("换种子重新生成")) : (st.engine === "suno" ? t("用 Suno 生成（消耗 Suno 积分）") : st.engine === "ace" ? t("用 ACE Music 生成") : t("用 YuE2 生成"));
     h += `<div class="actions"><button id="s_save">${t("保存修改")}</button>
       <button id="s_draft" ${working || !(st.brief || st.genre) ? "disabled" : ""}>${t("让 Claude 重写歌词")}</button>
       <button id="s_gen" class="${d.has_audio ? "" : "primary"}" ${working ? "disabled" : ""}>${gen}</button>`;
@@ -370,7 +412,7 @@ function renderSong() {
     if (st.engine === "remix") Object.assign(o, { style: $("#s_style").value, brief: $("#s_brief").value });
     else if ($("#s_style")) Object.assign(o, { style: $("#s_style").value, brief: $("#s_brief").value, engine: $("#s_engine").value,
       instrumental: $("#s_inst").checked, settings: readSettings(), style_custom: styleCustom });
-    if ($("#y_seed")) Object.assign(o, { yue: readYue(), seed: Number($("#y_seed").value) || 0 });
+    if ($("#y_seed")) Object.assign(o, { seed: Number($("#y_seed").value) || 0 }, st.engine === "yue2" ? { yue: readYue() } : st.engine === "ace" ? { ace: readAce() } : {});
     const gsel = $("#s_genre")?.value;   // "" clears; an id no longer in the list keeps the stored category
     if (gsel !== undefined && gsel !== (st.genre?.id || "") && (!gsel || genres.categories.some((c) => c.id === gsel))) o.genre = gsel;
     return o;
@@ -422,7 +464,7 @@ function renderSong() {
     const b = $("#s_gen"), label = b.textContent; b.disabled = true; b.textContent = t("提交中…");
     try {
       await save();
-      await api(`/api/songs/${curSong}/run`, { task: "generate", new_seed: f.engine === "yue2" && !seedEdited && (d.has_audio || st.runs.length > 0 || st.status === "error") });
+      await api(`/api/songs/${curSong}/run`, { task: "generate", new_seed: f.engine !== "suno" && !seedEdited && (d.has_audio || st.runs.length > 0 || st.status === "error") });
     } catch (e) {   // never fail silently: say why nothing started
       b.disabled = false; b.textContent = label;
       return alert(t("没有开始生成：{0}", e.message || e));
@@ -434,6 +476,12 @@ function renderSong() {
     b.disabled = true;
     try { await api(`/api/songs/${curSong}/run`, { task: "suno_download", clip_id: b.dataset.sdl, confirm: true }); }
     catch (e) { b.disabled = false; return alert(t("没有开始：{0}", e.message || e)); }
+    songKey = ""; refreshSong();
+  });
+  V.querySelectorAll("[data-acetake]").forEach((b) => b.onclick = async () => {
+    b.disabled = true;
+    try { await api(`/api/songs/${curSong}`, { ace_take: b.dataset.acetake }); }
+    catch (e) { b.disabled = false; return alert(t("切换失败：{0}", e.message || e)); }
     songKey = ""; refreshSong();
   });
   V.querySelectorAll("[data-pick], [data-unpick]").forEach((b) => b.onclick = async () => {

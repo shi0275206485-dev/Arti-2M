@@ -91,10 +91,12 @@ def create(title: str = Body(...), brief: str = Body(""), mode: str = Body("revi
            music_source: str | None = Body(None), song_id: str | None = Body(None), cast_ids: list[str] | None = Body(None),
            vmode: str = Body("stage"), style: str | None = Body(None), aspect: str = Body("16:9"), rng: str = Body("full", alias="range"),
            hero: str | None = Body(None), vjkind: str | None = Body(None), vjcast: str | None = Body(None),
-           vjcasts: list[str] | None = Body(None), vjleads: int = Body(1), montage_n: int = Body(0)):
+           vjcasts: list[str] | None = Body(None), vjleads: int = Body(1), montage_n: int = Body(0),
+           pacing: str = Body("beat")):
     if mode not in ("review", "auto"):
         raise HTTPException(400, "mode must be review or auto")
-    opts = _check_opts({"vmode": vmode, "style": style or None, "aspect": aspect, "range": rng})
+    opts = _check_opts({"vmode": vmode, "style": style or None, "aspect": aspect, "range": rng,
+                        "pacing": pacing if vmode in ("stage", "story", "visualizer", "lyric") else "beat"})
     if vmode in ("visualizer", "vj") and cast_ids:
         raise HTTPException(400, "a visualizer has no people: don't pick cast members")
     if hero:   # VJ: the lead 3D model, the subject of every part of the video
@@ -149,6 +151,8 @@ def _check_opts(o):
         raise HTTPException(400, "unknown video mode")
     if o.get("aspect", "16:9") not in engine.ASPECTS:
         raise HTTPException(400, "unknown aspect ratio")
+    if o.get("pacing", "beat") not in engine.PACINGS:
+        raise HTTPException(400, "unknown shot pacing")
     if o.get("style") and o["style"] not in {s["id"] for s in engine.mv_styles()}:
         raise HTTPException(400, "unknown style preset")
     r = o.get("range", "full")
@@ -164,12 +168,13 @@ def mv_styles():
 
 
 @app.post("/api/projects/{pid}/opts")
-def set_opts(pid: str, rng: str | dict | None = Body(None, alias="range"), aspect: str | None = Body(None)):
-    """Change the song range / aspect ratio of an existing MV; the page then redoes the shot design."""
+def set_opts(pid: str, rng: str | dict | None = Body(None, alias="range"), aspect: str | None = Body(None),
+             pacing: str | None = Body(None)):
+    """Change the song range / aspect ratio / shot pacing of an existing MV; the page then redoes the shot design."""
     p = proj(pid)
     if jobs_for(pid):
         raise HTTPException(409, "this MV has a job running or queued: wait until it finishes")
-    new = {k: v for k, v in {"range": rng, "aspect": aspect}.items() if v is not None}
+    new = {k: v for k, v in {"range": rng, "aspect": aspect, "pacing": pacing}.items() if v is not None}
     _check_opts(new)
     p.update(lambda s: s.__setitem__("opts", {**engine.DEFAULT_OPTS, **(s.get("opts") or {}), **new}))
     return {"opts": ENGINE.opts(p)}
@@ -534,7 +539,8 @@ def set_post(pid: str, post: dict = Body(..., embed=True)):
     clean = {"captions": {"on": bool(cap.get("on")), "style": cap.get("style", "classic")},
              "fx": {"pulse": max(0.0, min(float(fx.get("pulse") or 0), 1.0)),
                     "punch": max(0.0, min(float(fx.get("punch") or 0), 1.0)), "where": fx.get("where", "all")},
-             "grade": post.get("grade", "none"), "upscale": (post.get("upscale") if post.get("upscale") in ("off", "1080", "2k", "2k_hq")
+             "grade": post.get("grade", "none"), "harmony": post.get("harmony", "off"),
+             "harmony_motion": post.get("harmony_motion", "off"), "upscale": (post.get("upscale") if post.get("upscale") in ("off", "1080", "2k", "2k_hq")
                          else "1080" if post.get("upscale") is True else "off"),
              "mirror": post.get("mirror", "off"), "split": post.get("split", "off"), "slant": post.get("slant", "off"),
              "title": {"on": bool((post.get("title") or {}).get("on")),
@@ -548,7 +554,7 @@ def set_post(pid: str, post: dict = Body(..., embed=True)):
     if clean["captions"]["style"] not in ("classic", "bold", "minimal") or clean["fx"]["where"] not in \
             ("all", "chorus", "high") or clean["grade"] not in ("none", "warm", "cool", "tealorange", "bw", "silver",
                                                                  "vintage", "contrast") \
-            or clean["mirror"] not in engine.MIRRORS or clean["split"] not in engine.SPLITS \
+            or clean["harmony"] not in engine.HARMONY or clean["harmony_motion"] not in engine.HARMONY or clean["mirror"] not in engine.MIRRORS or clean["split"] not in engine.SPLITS \
             or clean["slant"] not in engine.SLANTS or clean["title"]["when"] not in ("always", "start"):
         raise HTTPException(400, "unknown post-production option")
     p.update(lambda s: s.__setitem__("post", clean))
@@ -1295,7 +1301,7 @@ def genres():
 @app.get("/api/song_options")
 def song_options():
     return {"options": studio.OPTIONS, "yue": {k: list(v) for k, v in studio.YUE_CHOICES.items()},
-            "yue_defaults": studio.YUE_DEFAULTS}
+            "yue_defaults": studio.YUE_DEFAULTS, "ace": studio.ACE_CHOICES, "ace_defaults": studio.ACE_DEFAULTS}
 
 
 @app.get("/api/songs")
@@ -1307,8 +1313,8 @@ def songs():
 def song_create(brief: str = Body(""), engine_: str = Body("yue2", alias="engine"), title: str = Body(""),
                 style: str = Body(""), lyrics: str = Body(""), instrumental: bool = Body(False),
                 genre: str = Body(""), draft: bool | None = Body(None)):
-    if engine_ not in ("yue2", "suno"):
-        raise HTTPException(400, "engine must be yue2 or suno")
+    if engine_ not in studio.GEN_ENGINES:
+        raise HTTPException(400, "engine must be yue2, ace or suno")
     g = genre_obj(genre)
     if draft is None:
         draft = bool(brief.strip()) and not lyrics.strip()
@@ -1339,7 +1345,7 @@ def song_edit(sid: str, title: str | None = Body(None), style: str | None = Body
               engine_: str | None = Body(None, alias="engine"), brief: str | None = Body(None), instrumental: bool | None = Body(None),
               genre: str | None = Body(None), settings: dict | None = Body(None), yue: dict | None = Body(None),
               style_custom: bool | None = Body(None), seed: int | None = Body(None), suno_pick: str | None = Body(None),
-              remix_via: str | None = Body(None)):
+              remix_via: str | None = Body(None), ace: dict | None = Body(None), ace_take: str | None = Body(None)):
     so = song_obj(sid)
     if remix_via is not None:   # sample remix made locally, or a Suno cover; the style is written anew for it
         if remix_via not in ("local", "suno") or not so.load().get("remix"):
@@ -1356,14 +1362,23 @@ def song_edit(sid: str, title: str | None = Body(None), style: str | None = Body
         so.set(settings=studio.clean_settings(settings))
     if yue is not None:
         so.set(yue=studio.clean_yue(yue))
+    if ace is not None:
+        so.set(ace=studio.clean_ace(ace))
+    if ace_take is not None:   # another ACE take of the last generation becomes the current song (a file copy)
+        if song_busy(sid):
+            raise HTTPException(409, "this song has a job running or queued")
+        try:
+            ENGINE.song_ace_take(so, ace_take)
+        except ValueError as e:
+            raise HTTPException(400, str(e))
     if style_custom is not None:
         so.set(style_custom=style_custom)
     if seed is not None:
         if not 0 <= seed < 2**31:
             raise HTTPException(400, "seed must be 0 .. 2147483647")
         so.set(seed=seed)
-    if engine_ is not None and engine_ not in ("yue2", "suno"):
-        raise HTTPException(400, "engine must be yue2 or suno")
+    if engine_ is not None and engine_ not in studio.GEN_ENGINES:
+        raise HTTPException(400, "engine must be yue2, ace or suno")
     kw = {k: v for k, v in {"title": title, "style": style, "lyrics": lyrics, "engine": engine_,
                             "brief": brief, "instrumental": instrumental}.items() if v is not None}
     so.set(**kw)
@@ -1392,8 +1407,8 @@ def song_run(sid: str, task: str = Body(...), clip_id: str | None = Body(None), 
         so.set(status="drafting", msg="")
         ENGINE.submit(f"song:{sid}", "draft")
     elif task == "generate":
-        if so.load()["engine"] not in ("yue2", "suno"):
-            raise HTTPException(400, "choose YuE2 or Suno first")
+        if so.load()["engine"] not in studio.GEN_ENGINES:
+            raise HTTPException(400, "choose YuE2, ACE Music or Suno first")
         ENGINE.submit(f"song:{sid}", "generate", new_seed=new_seed)
     elif task == "cover":   # (re)make the cover art; prompt = the user's own image prompt (else Claude writes one)
         if prompt is not None and len(prompt) > 2000:

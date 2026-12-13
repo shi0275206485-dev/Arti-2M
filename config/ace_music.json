@@ -1,0 +1,9 @@
+{
+  "exe": "G:/ACE-Music/bin/acemusic.exe",
+  "uv": "G:/ACE-Music/uv/uv.exe",
+  "runtime_dir": "G:/ACE-Music/runtime",
+  "uv_cache_dir": "G:/ACE-Music/uv-cache",
+  "models": "G:/models/acemusic",
+  "out": "G:/ACE-Music/songs",
+  "port": 23765
+}

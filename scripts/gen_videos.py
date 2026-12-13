@@ -14,6 +14,10 @@ it is also skipped when the i2v role is not an LTX joint-audio workflow (e.g. Mi
 First frames come from shots/frames/index.json ("chosen"). Each shot is generated
 gen_seconds long (slot + handle). Output never overwrites: clips/<id>_v<offset>_<time>.mp4;
 clips/index.json records versions and the chosen one.
+End frames (gen_frames.py --end): a shot whose index entry has an up-to-date "end" (made from the chosen first frame)
+renders with the role's end-frame workflow (wf_bindings.end_variant: LTX-2.5 + LTXVAddGuide on the last frame,
+--end-strength) and END_TAIL seconds longer: the last ~1s settles almost frozen on the end pose, the assembly
+cuts it off (it fills the slot from the start of the clip). Roles without an end variant ignore end frames.
 """
 import argparse
 import json
@@ -28,7 +32,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from comfy_client import download_outputs, submit, upload, wait  # noqa: E402
-from wf_bindings import fill, load_role  # noqa: E402
+from wf_bindings import end_variant, fill, load_role  # noqa: E402
 
 WF = {"i2v": "workflows/ltx23_i2v_api.json", "lipsync": "workflows/ltx23_ia2v_api.json"}
 WHO = {"NOVA": "the woman with the silver-white bob and black techwear jacket",
@@ -46,6 +50,7 @@ if _mj.exists():
         NATURE[_name] = ("object" if _cat == "object" else "creature" if _cat in ("animal", "creature", "other")
                          else "person")
 STYLE = os.environ.get("MV_VIDEO_STYLE", STYLE)
+END_TAIL = 1.0   # extra seconds rendered for end-frame shots (the frozen settle at the end is cut off)
 
 
 def video_prompt(s):
@@ -105,6 +110,8 @@ def main():
     ap.add_argument("--seed-offset", type=int, default=0)
     ap.add_argument("--no-real-audio", action="store_true",
                     help="plain i2v for shots with people (lets LTX invent the soundtrack; mouths may move)")
+    ap.add_argument("--end-strength", type=float, default=0.7,
+                    help="end-frame guide strength (0.7 holds the framing; 0.5-0.6 drift mid-shot)")
     ap.add_argument("--width", type=int, default=1280)
     ap.add_argument("--height", type=int, default=720)
     args = ap.parse_args()
@@ -133,6 +140,7 @@ def main():
     stems = sorted(f for f in Path(args.vocals).parent.glob("*.wav") if f.name != "vocals.wav")
     ltx_i2v = any(n.get("class_type") == "LTXVEmptyLatentAudio" for n in bases["i2v"][0].values())
     real_audio = not args.no_real_audio and ltx_i2v and bool(stems)
+    ends = {}   # role -> (workflow, binding) with an end frame, or None
     client = str(uuid.uuid4())
     tmp = Path(tempfile.mkdtemp(prefix="aimv_vocal_"))
     t_all = time.time()
@@ -149,18 +157,32 @@ def main():
         mode = s["video"]["mode"]
         # "figure": a montage character (no member, but a person): it also needs the instrumental, or LTX sings
         quiet = mode == "i2v" and real_audio and (bool(s["members"]) or bool(s.get("figure")))
-        base, b = bases["lipsync" if quiet else mode]
+        role = "lipsync" if quiet else mode
+        base, b = bases[role]
+        fr = frames[s["id"]]
+        end = (fr.get("end") or {}) if (fr.get("end") or {}).get("from") == fr["chosen"] else {}
+        end = end.get("chosen") if end.get("chosen") and Path(end["chosen"]).exists() else None
+        if end:
+            if role not in ends:
+                ends[role] = end_variant(role, b)
+            if ends[role]:
+                base, b = ends[role]
+            else:
+                end = None
+        secs = float(s["gen_seconds"]) + (END_TAIL if end else 0)
         seed = 2000 + int(s["id"][1:]) + args.seed_offset
-        values = {"image": upload(args.host, frames[s["id"]]["chosen"]), "prompt": video_prompt(s),
-                  "seconds": float(s["gen_seconds"]), "seed": seed, "width": args.width, "height": args.height,
+        values = {"image": upload(args.host, fr["chosen"]), "prompt": video_prompt(s),
+                  "seconds": secs, "seed": seed, "width": args.width, "height": args.height,
                   "output": f"ai-mv/clip_{s['id']}"}
+        if end:
+            values.update(end_image=upload(args.host, end), end_strength=args.end_strength)
         if mode == "lipsync":
             clip = tmp / f"{s['id']}_vocal.wav"
-            cut_vocal(args.vocals, s["start"], s["gen_seconds"], clip)
+            cut_vocal(args.vocals, s["start"], secs, clip)
             values["audio"] = upload(args.host, clip)
         elif quiet:
             clip = tmp / f"{s['id']}_inst.wav"
-            cut_instrumental(stems, s["start"], s["gen_seconds"], clip)
+            cut_instrumental(stems, s["start"], secs, clip)
             values["audio"] = upload(args.host, clip)
         wf = fill(json.loads(json.dumps(base)), b, values)
         t0 = time.time()
@@ -172,14 +194,15 @@ def main():
         dt = time.time() - t0
         entry = index.get(s["id"], {})
         entry.setdefault("versions", []).append({"file": saved[0].as_posix(), "seed": seed, "mode": mode,
-                                                 "frame": frames[s["id"]]["chosen"], "seconds": s["gen_seconds"],
+                                                 "frame": fr["chosen"], "seconds": secs,
+                                                 **({"end": end, "end_strength": args.end_strength} if end else {}),
                                                  "size": [args.width, args.height], "gen_time": round(dt, 1),
                                                  **({"audio": "instrumental"} if quiet else {})})
         if not entry.get("pinned"):
             entry["chosen"] = saved[0].as_posix()
         index[s["id"]] = entry
         index_path.write_text(json.dumps(index, indent=1, ensure_ascii=False), encoding="utf-8")
-        print(f"[{i}/{len(shots)}] {s['id']} {mode + ('+ins' if quiet else ''):<7} {s['gen_seconds']:.2f}s clip in {dt:6.1f}s -> {saved[0].name}",
+        print(f"[{i}/{len(shots)}] {s['id']} {mode + ('+ins' if quiet else '') + ('+end' if end else ''):<7} {secs:.2f}s clip in {dt:6.1f}s -> {saved[0].name}",
               flush=True)
     print(f"done: {len(shots)} clips in {time.time() - t_all:.0f}s")
 

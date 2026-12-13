@@ -290,8 +290,8 @@ def lyric_blocks(lyrics):
     for line in lyrics.splitlines():
         line = line.strip()
         m = re.fullmatch(r"\[([^\]]+)\]", line)
-        if m:
-            blocks.append((m.group(1), []))
+        if m:   # ACE Music tags carry an arrangement note: "[Chorus - Full Band, Stacked Harmonies]"
+            blocks.append((re.split(r"\s+[-–—:]\s+", m.group(1), 1)[0], []))
         elif line and blocks:
             blocks[-1][1].append(line)
     return blocks

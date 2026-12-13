@@ -794,6 +794,21 @@ def outline(shape, nb):
     return Q, N, T, b
 
 
+def polar_outline(m, nb):
+    """nb points of a regular m-gon (m=0: circle) at the same angles for every m (so outlines morph point to point),
+    bottom vertex first like outline(): positions and unit normals."""
+    th = 2 * math.pi * (np.arange(nb) + 0.5) / nb - math.pi / 2
+    if m:
+        rel = (th + math.pi / 2) % (2 * math.pi / m) - math.pi / m
+        r = math.cos(math.pi / m) / np.cos(rel)
+    else:
+        r = np.ones(nb)
+    Q = np.stack([r * np.cos(th), r * np.sin(th)], 1)
+    d = np.roll(Q, -1, 0) - np.roll(Q, 1, 0)
+    T = d / np.linalg.norm(d, axis=1, keepdims=True)
+    return Q, np.stack([T[:, 1], -T[:, 0]], 1), T
+
+
 class TrailMesh:
     """Polyfjord-style spectrum history: a ring of cubes is the spectrum of one moment (each cube's height = one
     band); ring k shows the spectrum `lag` x k frames ago, further back along +y and turned by the spin it had
@@ -819,6 +834,11 @@ class TrailMesh:
         self.ob = mesh_object(name, verts, faces, mat)
         self.attr = self.ob.data.attributes.new("glow", "FLOAT", "POINT")
         self.inner = np.tile(self.CORNERS[:, 0], nc)   # 1 on the vertices of the inner (displaced) face
+        # harmony: each ring's outline from the tension of its moment - home chord round, subdominant square,
+        # dominant / borrowed a triangle - so the tunnel records the song's harmony (not for the flat ribbon)
+        self.morph = shape != "ribbon" and float(np.max(CV.get("tension", [0]))) > 0
+        if self.morph:
+            self.shapes = [polar_outline(m, nb) for m in (0, 4, 3)]
 
     def update(self, fi, k_int):
         K, nb, lag = self.K, self.nb, self.lag
@@ -835,10 +855,19 @@ class TrailMesh:
         sign = 1.0 if self.shape == "ribbon" else -1.0        # ribbon cubes rise up, tunnel cubes grow inward
         # the inner face carries the band; the outer face steps too (less), so the outside reads as blocks
         r_off = np.where(a[None, None, :] > 0, sign * h[:, :, None], -sign * (self.th + 0.35 * h[:, :, None]))
-        px = (self.Q[:, 0][None, :, None] + self.N[:, 0][None, :, None] * r_off
-              + self.T[:, 0][None, :, None] * (bb - 0.5) * self.w)
-        pz = (self.Q[:, 1][None, :, None] + self.N[:, 1][None, :, None] * r_off
-              + self.T[:, 1][None, :, None] * (bb - 0.5) * self.w)
+        if self.morph:
+            u = np.clip(2 * CV["tension"][np.clip(fk, 0, len(CV["kick"]) - 1)], 0, 2)[:, None, None]   # K
+            (Q0, N0, T0), (Q1, N1, T1), (Q2, N2, T2) = self.shapes
+            lerp = lambda a, b, c: np.where(u < 1, a[None] + (b - a)[None] * u, b[None] + (c - b)[None] * (u - 1))
+            Q, N, T = lerp(Q0, Q1, Q2) * self.R, lerp(N0, N1, N2), lerp(T0, T1, T2)
+            N /= np.linalg.norm(N, axis=2, keepdims=True)
+            T /= np.linalg.norm(T, axis=2, keepdims=True)
+        else:
+            Q, N, T = self.Q[None], self.N[None], self.T[None]
+        px = (Q[:, :, 0][:, :, None] + N[:, :, 0][:, :, None] * r_off
+              + T[:, :, 0][:, :, None] * (bb - 0.5) * self.w)
+        pz = (Q[:, :, 1][:, :, None] + N[:, :, 1][:, :, None] * r_off
+              + T[:, :, 1][:, :, None] * (bb - 0.5) * self.w)
         ca, sa = np.cos(ang)[:, None, None], np.sin(ang)[:, None, None]
         X, Z = px * ca - pz * sa, px * sa + pz * ca
         Y = np.broadcast_to(y[:, None, None] + (c - 0.5) * self.d, X.shape)
@@ -4125,6 +4154,8 @@ def complete_curves(curves, n, fps):
     curves.setdefault("loud", (curves["level"] > 0.6).astype(float))
     curves.setdefault("build", z.copy())
     curves.setdefault("drop", z.copy())
+    for k in ("tension", "glow", "chordhit"):   # harmony (vj_curves.harmony_curves); flat without harmony.json
+        curves.setdefault(k, z.copy())
     # hits (kick or snare onsets) numbered: each hit of a loud section fires one move, chosen by its number
     hit = np.maximum(curves["kick"], curves["snare"])
     onset = (hit >= 0.999) & (np.concatenate([[0], hit[:-1]]) < 0.999)
@@ -4188,10 +4219,17 @@ def frame_handler(tpl, sec, si, curves, fps, n, bg, bg_base, glare):
         fi = min(max(f, 0), n - 1)
         t = f / fps
         v = {k: float(c[fi]) for k, c in curves.items()}
+        cam = scene.camera
+        if cam is not None and "hm_lens" in cam:
+            cam.data.lens = cam["hm_lens"]   # undo last frame's harmony zoom before the template sets its own
         if isinstance(tpl, Grid):
             tpl.update(t, v, {"kick": curves["kick"], "f": fi, "fps": fps, "n": n})
         else:
             tpl.update(t, v)
+        cam = scene.camera
+        if cam is not None and cam.data.type == "PERSP":   # harmonic tension pushes in (longer lens), home lets go
+            cam["hm_lens"] = cam.data.lens
+            cam.data.lens = cam.data.lens * (1 + 0.22 * v["tension"])
         flash = max(0.0, 1 - (t - sec["start"]) / 0.35) if si > 0 else 0.0   # section change: brief flash
         lift = 0.6 * intensity * v["kick"] + 6 * flash
         if isinstance(tpl, (LightShow, Portrait)):   # lit by its own glow; a drop only tints the black a little
@@ -4201,7 +4239,8 @@ def frame_handler(tpl, sec, si, curves, fps, n, bg, bg_base, glare):
         w = min(1.0, v["drop"] ** 1.5) * (0.08 if isinstance(tpl, LightShow) else 0.0 if isinstance(tpl, Portrait)
                                           else 1.0)   # the drop lands: the whole background goes white for a moment
         bg.inputs[0].default_value = tuple(min(1, c * (1 + 3 * lift)) * (1 - w) + w for c in bg_base[:3]) + (1,)
-        glare.inputs["Strength"].default_value = 0.7 + 0.6 * intensity * v["kick"] + 0.5 * flash + 0.8 * w
+        glare.inputs["Strength"].default_value = (0.7 + 0.6 * intensity * v["kick"] + 0.5 * flash + 0.8 * w
+                                                  + 0.35 * v["chordhit"] + 1.2 * v["glow"])
     return frame_update
 
 
@@ -4268,7 +4307,7 @@ def main():
     curves["beatno"] = curves["bar"] * 4 + np.floor(np.clip(ph, 0, 0.999) * 4)
     for k in ("kick", "beat", "bass", "vocal", "high", "level"):
         curves["c" + k] = np.cumsum(curves[k]) / fps
-    for k in ("voice", "snare", "loud", "build", "drop"):
+    for k in ("voice", "snare", "loud", "build", "drop", "tension", "glow", "chordhit"):   # new curves: add here too
         if k in cv:
             curves[k] = np.array(cv[k], dtype=float)
     complete_curves(curves, n, fps)

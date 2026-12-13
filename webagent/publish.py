@@ -84,6 +84,7 @@ def rights(p):
     notes = {
         # Chinese source text, translated by the page (i18n.js)
         "yue2": ("ok", "本机 YuE2（开源模型）生成，你是创作者"),
+        "ace": ("ok", "本机 ACE Music V1 Flash 生成：许可证不主张对生成音乐的权利，可以商用（公司年收入超过 50 万美元需通知 ACE Music；不能模仿真实歌手的声音）"),
         "suno": ("warn", "Suno 歌曲：只有在 Pro/Premier 付费期间生成的歌才能商用获利；免费套餐生成的歌只能非商用（升级不追溯）"),
         "upload": ("warn", "上传的音频：只有你拥有版权时才能获利（可能被 Content ID 认领）"),
     }

@@ -9,6 +9,12 @@ Member reference images come from shots.json (frame.refs). Seeds are fixed per s
 (1000 + shot number + seed offset) so a frame can be reproduced; use --seed-offset for
 a new variant. Output files never overwrite: shots/frames/<id>_v<offset>_<time>.png.
 Writes shots/frames/index.json mapping shot id -> chosen frame (latest unless pinned).
+
+--end: end frames instead (for LTX end-frame anchoring, gen_videos.py). shots/end_frames.json maps shot id -> the
+pose the shot ends in (the storyboard's end_state, names already replaced); each end frame is a Qwen edit of the
+shot's chosen first frame that keeps camera, framing, set, people and accessories and changes only the pose.
+Stored in the index entry as "end": {versions, chosen, from (the first frame it was made from), text}; an end frame
+whose first frame or text changed is made again, an up-to-date one is skipped (--force redoes it).
 """
 import argparse
 import json
@@ -91,6 +97,70 @@ def make_plates(args, bases, client):
         print(f"plate {loc}: generated")
 
 
+END_PROMPT = ("Edit image 1. Keep exactly the same camera position, lens, framing and distance{framing}, the same "
+              "background, set and lighting. Keep every character identical: the same face, hair, outfit and every "
+              "accessory, the same positions and the same size in the frame. Change only their pose and expression: "
+              "{end}.")
+FRAMING_RE = re.compile(r"\b(?:extreme |medium |)(?:close-up|medium|wide|full)(?: close-up)? shot\b|\bframed from the [a-z]+ up\b|"
+                        r"\b(?:low|high|eye-level)-angle shot[^,.]*", re.I)
+
+
+def framing_of(prompt):
+    """The first frame's framing words (shot size, 'framed from the waist up', camera angle): without them the edit
+    model drifts wider (s050: a waist-up medium shot came back as a knee-up wide shot)."""
+    found = []
+    for m in FRAMING_RE.finditer(prompt):
+        t = m.group(0).strip().lower()
+        if t not in found:
+            found.append(t)
+    return (": " + ", ".join(found)) if found else ""
+
+
+def end_ok(entry, text):
+    """The shot's end frame is up to date: made from the chosen first frame for this end pose."""
+    e = (entry or {}).get("end") or {}
+    return bool(e.get("chosen") and e.get("from") == entry.get("chosen") and e.get("text") == text
+                and Path(e["chosen"]).exists())
+
+
+def make_ends(args, shots, index, index_path, out, client):
+    want = json.loads(Path(args.end_file).read_text(encoding="utf-8")) if Path(args.end_file).exists() else {}
+    base, b = load_role("edit1")
+    n = 0
+    for i, s in enumerate(shots, 1):
+        sid, text = s["id"], want.get(s["id"])
+        if not text or sid not in index:
+            continue
+        stop = os.environ.get("MV_STOP_FILE")
+        if stop and os.path.exists(stop):
+            print("stop requested", flush=True)
+            break
+        entry = index[sid]
+        if end_ok(entry, text) and not args.force:
+            print(f"[{i}/{len(shots)}] {sid} end frame up to date")
+            continue
+        first = entry["chosen"]
+        seed = 3000 + int(sid[1:]) + args.seed_offset
+        values = {"prompt": END_PROMPT.format(end=text.strip().rstrip("."), framing=framing_of(s["frame"]["prompt"])),
+                  "seed": seed, "width": args.width,
+                  "height": args.height, "output": f"ai-mv/end_{sid}", "image1": upload(args.host, first)}
+        wf = fill(json.loads(json.dumps(base)), b, values)
+        t0 = time.time()
+        saved = download_outputs(args.host, wait(args.host, submit(args.host, wf, client)), out,
+                                 f"{sid}_end_v{args.seed_offset}_{int(time.time())}")
+        if not saved:
+            raise SystemExit(f"{sid}: no end frame")
+        e = entry.get("end") or {}
+        e.setdefault("versions", []).append({"file": saved[0].as_posix(), "seed": seed, "text": text, "from": first})
+        e.update(chosen=saved[0].as_posix(), text=text)
+        e["from"] = first
+        entry["end"] = e
+        index_path.write_text(json.dumps(index, indent=1, ensure_ascii=False), encoding="utf-8")
+        n += 1
+        print(f"[{i}/{len(shots)}] {sid} end frame {time.time() - t0:5.1f}s -> {saved[0].name}", flush=True)
+    print(f"done: {n} end frames")
+
+
 def select(shots, only, rng):
     if only:
         ids = set(only.split(","))
@@ -113,6 +183,9 @@ def main():
     ap.add_argument("--height", type=int, default=768)
     ap.add_argument("--plates", nargs="?", const="shots/plates", default=None,
                     help="generate missing location plates first (shots/plates/<loc>.png), then stop")
+    ap.add_argument("--end", action="store_true", help="end frames for the shots listed in --end-file")
+    ap.add_argument("--end-file", default="shots/end_frames.json")
+    ap.add_argument("--force", action="store_true", help="--end: redo end frames that are up to date")
     args = ap.parse_args()
     if args.plates:
         bases = {"t2i": load_role("t2i")}
@@ -124,8 +197,10 @@ def main():
     out.mkdir(parents=True, exist_ok=True)
     index_path = out / "index.json"
     index = json.loads(index_path.read_text(encoding="utf-8")) if index_path.exists() else {}
-    bases = {k: load_role(k) for k in WORKFLOWS}   # workflows/bindings.json may swap in other workflows
     client = str(uuid.uuid4())
+    if args.end:
+        return make_ends(args, shots, index, index_path, out, client)
+    bases = {k: load_role(k) for k in WORKFLOWS}   # workflows/bindings.json may swap in other workflows
     t_all = time.time()
 
     for i, s in enumerate(shots, 1):

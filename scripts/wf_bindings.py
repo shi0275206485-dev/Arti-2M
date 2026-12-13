@@ -41,6 +41,13 @@ DEFAULTS = {
     "i2v": {"name": "LTX-2.5 图生视频（内置）", "file": "workflows/ltx25_i2v_api.json", "bind": dict(_LTX)},
     "lipsync": {"name": "LTX-2.5 对口型 ia2v（内置）", "file": "workflows/ltx25_ia2v_api.json",
                 "bind": {**_LTX, "audio": ["900", "audio"]}},
+    # the same two with an end frame (LTXVAddGuide frame_idx -1 in both passes, strength 414): used by gen_videos.py
+    # for shots that have one, only when the role is the built-in 2.5 workflow (see end_variant)
+    "i2v_end": {"name": "LTX-2.5 图生视频 + 尾帧（内置）", "file": "workflows/ltx25_i2v_end_api.json",
+                "bind": {**_LTX, "end_image": ["410", "image"], "end_strength": ["414", "value"]}},
+    "lipsync_end": {"name": "LTX-2.5 对口型 + 尾帧（内置）", "file": "workflows/ltx25_ia2v_end_api.json",
+                    "bind": {**_LTX, "audio": ["900", "audio"], "end_image": ["410", "image"],
+                             "end_strength": ["414", "value"]}},
 }
 
 # role -> list of (param, required, label). "seconds|frames": one of the two must be bound.
@@ -86,6 +93,17 @@ def load_role(role, root="."):
         f.write_bytes(repo.read_bytes())
     wf = json.loads(f.read_text(encoding="utf-8"))
     return wf, b
+
+
+def end_variant(role, b, root="."):
+    """(workflow, binding) that also takes an end frame for this role, or None. A workflow whose binding maps
+    end_image is its own end variant; the built-in LTX-2.5 workflows switch to their *_end twins; anything else
+    (LTX-2.3 projects, MiniMax H3, user workflows) has none and renders without an end frame."""
+    if "end_image" in b.get("bind", {}):
+        return load_role(role, root)
+    if role in ("i2v", "lipsync") and b.get("file") == DEFAULTS[role]["file"]:
+        return load_role(role + "_end", root)
+    return None
 
 
 def validate(wf, b, role):

@@ -507,6 +507,10 @@ function postPanel(post, sections) {
         ${[0, 1, 2].map((i) => `<input data-ttlline="${i}" style="width:100%;margin-top:4px" maxlength="120" placeholder="${esc(t("小字第 {n} 行（可空）").replace("{n}", i + 1))}" value="${esc(((post.title || {}).lines || [])[i] || "")}">`).join("")}
         <div class="muted small">${t("开了歌词字幕时小字放到标题下面")}</div></div></div>
     <div>${t("调色")}</div>${sel("pgrade", GRADE_OPTS, post.grade)}
+    <div>${t("和声调色")}</div><div>${sel("pharm", [["off", "关"], ["light", "轻"], ["strong", "强"]], post.harmony || "off")}
+      <div class="muted small">${t("每个和弦有自己的色调（染在暗部），换和弦时一拍内滑过去；副歌前两小节收暗、第一拍绽放。和弦来自乐谱，没有乐谱时从分轨估计。")}</div></div>
+    <div>${t("和声镜头")}</div><div>${sel("pharmm", [["off", "关"], ["light", "轻"], ["strong", "强"]], post.harmony_motion || "off")}
+      <div class="muted small">${t("和声紧张时镜头慢慢推近、暗角收紧，回到主和弦时一下松开；借用的暗和弦变朦胧，大调提亮和副歌第一拍发光；段落落在主和弦时最后半拍定格。")}</div></div>
     <div>${t("导出")}</div><select id="pup">${[["off", "原始尺寸"], ["1080", "放大到 1080p（普通插值，很快）"], ["2k", "2K（AI 超分，每段动画约 1 分钟）"], ["2k_hq", "2K 高画质（SeedVR2，每段动画约 6.5 分钟）"]]
       .map(([v, l]) => `<option value="${v}" ${(post.upscale === true ? "1080" : post.upscale || "off") === v ? "selected" : ""}>${t(l)}</option>`).join("")}</select>
   </div><p class="muted">${t("鼓点效果用 Demucs 分出的鼓轨找底鼓；字幕按小节显示歌词，逐字高亮是均匀分配的。")}</p>`;
@@ -524,7 +528,7 @@ function bindPost() {
   const save = async () => {
     const post = { captions: { on: $("#pcap").checked, style: $("#pcapst").value },
       fx: { pulse: +$("#ppulse").value, punch: +$("#ppunch").value, where: $("#pwhere").value },
-      grade: $("#pgrade").value, upscale: $("#pup").value, mirror: $("#pmirror").value,
+      grade: $("#pgrade").value, harmony: $("#pharm").value, harmony_motion: $("#pharmm").value, upscale: $("#pup").value, mirror: $("#pmirror").value,
       title: { on: $("#pttl").checked, text: $("#pttltext").value.trim(), when: $("#pttlwhen").value,
         lines: [...document.querySelectorAll("[data-ttlline]")].map((el) => el.value.trim()) },
       split: $("#psplit").value, slant: $("#pslant").value, split_secs: [...document.querySelectorAll("[data-splitsec]:checked")].map((el) => +el.dataset.splitsec),
@@ -851,6 +855,7 @@ async function renderNewOpts() {
   document.querySelectorAll("input[name=naspect]").forEach((r) => r.onchange = () => { newOpts.aspect = r.value; });
   $("#ncast").closest("div").parentElement.style.opacity = newOpts.vmode === "visualizer" ? ".4" : "";
   document.querySelectorAll(".nmontrow").forEach((x) => x.classList.toggle("hidden", newOpts.vmode !== "montage"));
+  document.querySelectorAll(".npacerow").forEach((x) => x.classList.toggle("hidden", newOpts.vmode === "montage"));
   const mn = $("#nmontn").value || "8";
   $("#nmontn").innerHTML = MONTAGE_COUNTS.map((k) => `<option value="${k}" ${String(k) === mn ? "selected" : ""}>${k}</option>`).join("");
   // the VJ maker: aspect + range only (Blender builds its own picture, no style preset, no members)
@@ -869,7 +874,7 @@ $("#create").onclick = async () => {
   const mode = document.querySelector("input[name=nmode]:checked").value;
   const cast_ids = newOpts.vmode === "visualizer" ? [] : [...castPicked];
   const o = { vmode: newOpts.vmode, style: newOpts.style, aspect: newOpts.aspect, range: $("#nrange").value,
-    ...(newOpts.vmode === "montage" ? { montage_n: +$("#nmontn").value } : {}) };
+    ...(newOpts.vmode === "montage" ? { montage_n: +$("#nmontn").value } : { pacing: $("#npacing").value }) };
   let r;
   try { r = await api("/api/projects", song_id ? { title, brief, mode, song_id, cast_ids, ...o } : { title, brief, mode, music_source: "yue2", cast_ids, ...o }); }
   catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }

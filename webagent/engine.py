@@ -54,13 +54,77 @@ ASPECTS = {"16:9": None,
            "9:16": {"frame": (768, 1344), "video": (704, 1280), "out": (720, 1280)},
            "1:1": {"frame": (1024, 1024), "video": (960, 960), "out": (1080, 1080)}}
 RANGES = ("full", "chorus", "first45")
-DEFAULT_OPTS = {"vmode": "stage", "style": None, "aspect": "16:9", "range": "full"}
+DEFAULT_OPTS = {"vmode": "stage", "style": None, "aspect": "16:9", "range": "full", "endframe": "long",
+                "pacing": "beat"}
+# Shot pacing (opts["pacing"]): beat = 1-2 bar shots cut to the music (the original design); script = long takes
+# cut by the story, LONG_MIN_S..LONG_MAX_S each. Long takes rely on end frames (END_MIN_S below). The cap is set
+# by VRAM, not by quality: a clip is generated slot + 0.3 s handle + 1 s end tail long, and past ~16 s generated
+# the full-resolution second pass no longer fits (its first step alone took 5-7 min; 16 s slots = 17.3 s -> ~600 s
+# per clip, 15 s -> ~270 s, 16 s -> ~350 s), so 14 s slots (15.3 s generated).
+PACINGS = ("beat", "script")
+LONG_MIN_S, LONG_MAX_S = 7.0, 14.0
+# End frames (2026-12): shots at least this long (with members and an end_state) get an end frame that LTX-2.5 is
+# anchored to. Long shots drift (15 s: medium shot pushed into a big close-up, necks bent); an end frame edited from
+# the first frame (same camera, new pose) holds the framing. opts["endframe"]: long (default) / all / off.
+END_MIN_S = 7.0
+END_SEEDS = 3   # end-frame seeds tried per round until the framing matches the first frame
+# end pose that did not change from the first frame (the storyboard often repeats the action): a fixed, clearly
+# visible change is added. The local model's own suggestions were too weak ("leaning their heads together").
+END_CHANGE = {1: "now looking down with eyes closed and a soft smile",
+              2: "now resting their heads together, eyes closed, smiling softly"}
+
+
+FACE_MODEL = Path("E:/models/face_detection/face_detection_yunet_2023mar.onnx")   # OpenCV zoo YuNet, 230 KB
+
+
+def faces(path):
+    """Face boxes as (cx, cy, h) in image fractions, left to right; None without OpenCV / the YuNet model.
+    YuNet, not the Haar cascade: Haar misses tilted / eyes-closed faces, which are exactly the end poses we ask for."""
+    try:
+        import cv2
+    except ImportError:
+        return None
+    im = cv2.imread(str(path))
+    if im is None or not FACE_MODEL.exists():
+        return None
+    H, W = im.shape[:2]
+    det = cv2.FaceDetectorYN.create(str(FACE_MODEL), "", (W, H), 0.6)
+    _, r = det.detect(im)
+    r = [] if r is None else sorted(r.tolist(), key=lambda x: x[0])
+    return [((x + w / 2) / W, (y + h / 2) / H, h / H) for x, y, w, h, *_ in r]
+
+
+def same_framing(first, end):
+    """'' when the end frame keeps the first frame's framing, else the problem. The edit model redraws a bigger pose
+    change as a wider shot (s050: waist-up -> knees); the local vision model did not notice. Compares the faces' mean
+    size (camera distance) and mean position; one face moving alone is the pose change itself (heads together)."""
+    a, b = faces(first), faces(end)
+    if not a or b is None:
+        return ""   # no OpenCV / model, or no detectable face (e.g. a creature): nothing to compare
+    if len(b) != len(a):
+        return f"{len(a)} faces in the first frame, {len(b)} in the end frame"
+    mean = lambda fs, i: sum(f[i] for f in fs) / len(fs)
+    ratio = mean(b, 2) / mean(a, 2)
+    if not 0.88 <= ratio <= 1.15:
+        return f"faces {round(100 * (ratio - 1)):+d}% in size (the shot got {'closer' if ratio > 1 else 'wider'})"
+    if abs(mean(b, 0) - mean(a, 0)) > 0.08 or abs(mean(b, 1) - mean(a, 1)) > 0.06:
+        return "the people moved in the frame (camera or position changed)"
+    return ""   # no OpenCV / no detectable face (e.g. a creature): nothing to compare
+    if len(b) != len(a):
+        return f"{len(a)} faces in the first frame, {len(b)} in the end frame"
+    for (x0, y0, h0), (x1, y1, h1) in zip(a, b):
+        if abs(h1 / h0 - 1) > 0.15:
+            return f"a face is {round(100 * (h1 / h0 - 1))}% {'larger' if h1 > h0 else 'smaller'} (camera moved)"
+        if abs(x1 - x0) > 0.06 or abs(y1 - y0) > 0.06:
+            return "a face moved in the frame (camera or position changed)"
+    return ""
 STYLES_FILE = ROOT / "data" / "mv_styles.json"
 # post-production (st["post"]): captions, music-driven effects, colour grade, upscale; per-shot offset/transition
 # live in st["overrides"][sid] next to the prompt overrides
 DEFAULT_POST = {"captions": {"on": False, "style": "classic"}, "fx": {"pulse": 0.0, "punch": 0.0, "where": "all"},
-                "grade": "none", "upscale": False, "mirror": "off", "split": "off", "slant": "off",
+                "grade": "none", "harmony": "off", "harmony_motion": "off", "upscale": False, "mirror": "off", "split": "off", "slant": "off",
                 "title": {"on": False, "text": "", "lines": [], "when": "always"}}
+HARMONY = {"off": 0.0, "light": 0.55, "strong": 1.0}   # chord colour / camera breath (scripts/harmony.py): strength
 SLANTS = ("off", "loud", "all")   # slanted panel transitions at the cuts: off / choruses and loud sections / every cut
 SPLITS = ("off", "loud", "all", "pick")   # split screen 1 -> 4 -> 9 -> 4 -> 1 per 4 bars: off / loud sections /
 # everywhere / the sections ticked on the page (post["split_secs"], section indexes)
@@ -91,6 +155,17 @@ def positive_fix(fix):
 
 class Cancelled(Exception):
     pass
+
+
+def ace_release(log=None):
+    """Stop the ACE Music service if a song job left it running (a cancelled job kills only the client script)."""
+    if not (ROOT / "config" / "ace_music.json").exists():
+        return
+    r = subprocess.run([PY, SCRIPTS / "ace_music.py", "status"], capture_output=True, text=True)
+    if r.stdout.strip() == "running":
+        if log:
+            log("stopping the ACE Music service to free the GPU")
+        subprocess.run([PY, SCRIPTS / "ace_music.py", "stop"], capture_output=True, text=True)
 
 
 class NeedsUser(Exception):
@@ -288,8 +363,8 @@ class Engine:
         self.cancel_flag = False
         self.soft_stop = False       # "stop after this shot": the scripts see STOP_FILE, the engine stops after them
         # the local LLM (Unsloth Studio) and ComfyUI / YuE2 share the 16GB GPU: loading one evicts the other
-        llm_local.BEFORE_LOAD = lambda: subprocess.run([PY, SCRIPTS / "comfy_server.py", "stop"],
-                                                       capture_output=True, text=True)
+        llm_local.BEFORE_LOAD = lambda: (subprocess.run([PY, SCRIPTS / "comfy_server.py", "stop"],
+                                                        capture_output=True, text=True), ace_release())
         llm_local.idle_watch()       # unload the local model after 10 idle minutes (cfg idle_unload_min)
         self._reset_interrupted()
         threading.Thread(target=self._loop, daemon=True).start()
@@ -605,6 +680,7 @@ class Engine:
 
     def comfy(self, p, action):
         llm_local.release(p.log)   # "start" (ComfyUI) and "stop" (before YuE2) both need the GPU free
+        ace_release(p.log)
         args = [SCRIPTS / "comfy_server.py", action] + (["--cache-none"] if action == "start" else [])
         self.sh(p, args, check=(action == "start"))
 
@@ -914,9 +990,15 @@ class Engine:
         if rng:
             bi = {b["index"]: b for b in beats["bars"]}
             p.log(f"design: making bars {rng[0]}-{rng[1]} only ({bi[rng[0]]['start']:.1f}-{bi[rng[1]]['end']:.1f}s)")
+        harm = design.load_harmony(p.dir) if self.ensure_harmony(p) else None
+        self.ensure_imagery(p)
+        img = design.load_imagery(p.dir, beats)
         text = design.bars_text(beats, rng, p.dir)
         song = self.library_song(p)
         ctx = self.design_context(p)
+        pace = ctx["pacing"]
+        if pace:
+            p.log(f"design: long takes of {pace['lo']}-{pace['hi']} bars ({pace['lo_s']:.0f}-{pace['hi_s']:.0f} s)")
         feedback, rows, soft_retried = None, None, False
         for attempt in range(3):
             p.log(f"asking {brain.who('design')} for the shot design (attempt {attempt + 1})...")
@@ -925,29 +1007,59 @@ class Engine:
             rows, errors = design.validate(raw, beats, list(info), rng, list(locs) if len(locs) > 1 else None)
             # the brief asks for 1-2 bar shots; a retry once came back as 15 shots of up to 14 bars (26 s, far
             # past what LTX renders). Only here, not in validate: the board editor may merge shots on purpose.
-            errors += [f"row {r['first_bar']}-{r['last_bar']}: {r['last_bar'] - r['first_bar'] + 1} bars is too "
-                       f"long, split it into shots of 1-2 bars" for r in rows
-                       if r["last_bar"] - r["first_bar"] + 1 > design.MAX_MODEL_BARS]
+            # Long takes: rows over pace["hi"] bars (~16 s) are fixed in code (design.fit_lengths), not by asking
+            # again - told to split one row, the local model cut the whole song into 1-3 bar shots.
+            if pace and not errors:
+                rows, notes = design.fit_lengths(rows, pace["hi"])
+                for note in notes:
+                    p.log(f"design: shot longer than {pace['hi']} bars: {note}")
+                rows, errors = design.validate(rows, beats, list(info), rng, list(locs) if len(locs) > 1 else None)
+            elif not pace:
+                errors += [f"row {r['first_bar']}-{r['last_bar']}: {r['last_bar'] - r['first_bar'] + 1} bars is "
+                           f"too long, split it into shots of 1-2 bars" for r in rows
+                           if r["last_bar"] - r["first_bar"] + 1 > design.MAX_MODEL_BARS]
             p.log(f"design: {len(raw)} rows in {time.time() - t0:.0f}s")
             if not errors:
                 # soft check (generic / repeated actions, stage props unused): one redesign, then accept
                 soft = design.variety(rows, list(info), c.get("stage_plate") or "", c.get("subjects") or [])
+                cov, misses = design.imagery_coverage(rows, img)
+                if cov < 0.7:   # the lyric pictures (IMAGE / MOTIF bars) mostly not shown
+                    soft.append(f"only {cov:.0%} of the lyric-picture bars show their picture: " + "; ".join(misses[:8]))
+                elif img:
+                    p.log(f"design: lyric pictures shown on {cov:.0%} of their bars")
+                if pace:   # long takes cut into beat-length shots again (local models fall back to 1-2 bars)
+                    short = [r["first_bar"] for r in rows if r["last_bar"] - r["first_bar"] + 1 < pace["lo"]]
+                    if len(short) > max(1, len(rows) // 3):
+                        soft.append(f"{len(short)} of {len(rows)} rows are shorter than {pace['lo']} bars (rows "
+                                    f"starting at bars {', '.join(map(str, short[:12]))}): this is a long-take video, "
+                                    f"merge them into scene beats of {pace['lo']}-{pace['hi']} bars")
                 if not soft or soft_retried or attempt == 2:
                     for s in soft:
                         p.log(f"design (accepted anyway): {s}")
                     break
                 soft_retried = True
                 feedback = "\n".join(soft)
-                p.log(f"design too repetitive, asking again: {feedback}")
+                p.log(f"design needs another pass, asking again: {feedback}")
                 continue
             feedback = "\n".join(errors[:30])
             p.log(f"design problems: {feedback}")
         else:
             raise RuntimeError(f"{brain.who('design')} could not produce a design that covers every bar exactly once")
+        if harm:   # cuts on chord changes, a cut at every rhyme (the model is told; local models drift)
+            notes = design.harmonic_cuts(rows, beats, harm, pace["lo"] if pace else 1, pace["hi"] if pace else 4)
+            for note in notes:
+                p.log(f"design (harmony): {note}")
+            if notes:
+                rows, _ = design.validate(rows, beats, list(info), rng, list(locs) if len(locs) > 1 else None)
         if song and song.get("instrumental"):   # no vocals: never drive a mouth (audio-only "vocal" bars can be noise)
             for r in rows:
                 r["lipsync"] = None
-        for note in design.fix_cuts(rows):   # neighbouring shots must differ visibly (else they meet as a jump cut)
+        elif pace:
+            for note in design.long_take_fixes(rows, beats, info):
+                p.log(f"design: {note}")
+        for note in design.rhyme(rows, harm):   # returns of a progression are filmed like its first time
+            p.log(f"design (harmony): {note}")
+        for note in design.fix_cuts(rows, bool(pace)):   # neighbouring shots must differ visibly (else they meet as a jump cut)
             p.log(f"design: {note}")
         design.state_chain(rows)   # where each shot has to pick its members up (used by the frame QC)
         (p.dir / "shots/design_rows.json").write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
@@ -1126,6 +1238,7 @@ class Engine:
     def vj_design(self, p, feedback=None):
         """Audio curves for Blender + the model's plan over the bar grid -> shots/vj_plan.json + shots/vj.json."""
         beats = p.jload("analysis/beats.json")
+        self.ensure_harmony(p)   # tension / chord curves for Blender (vj_curves.harmony_curves)
         self.sh(p, [SCRIPTS / "vj_curves.py"])
         rng = self.bar_range(p, beats)
         ctx = self.vj_context(p)
@@ -1727,6 +1840,9 @@ class Engine:
             args += ["--upscale", up]
         if post.get("grade") and post["grade"] != "none":
             args += ["--grade", post["grade"]]
+        hc, hm = HARMONY.get(post.get("harmony"), 0), HARMONY.get(post.get("harmony_motion"), 0)
+        if hc > 0 or hm > 0:
+            args += self.harmony_args(p, hc, hm, log)
         if post.get("mirror") in MIRRORS[1:]:
             args += ["--mirror", self.mirror_spec(p, post["mirror"])]
         if post.get("split") in SPLITS[1:] and (post["split"] != "pick" or post.get("split_secs")):
@@ -1759,6 +1875,64 @@ class Engine:
             elif log:
                 p.log("captions: the song has no lyrics, skipped")
         return args
+
+    def ensure_imagery(self, p):
+        """analysis/imagery.json: the lyric lines whose words become pictures (brain.lyric_images), made once per
+        lyrics text (sha). Lines the model changed are dropped, a word not in its line is cleared. Never fails."""
+        song = self.library_song(p)
+        f, lyr_f = p.dir / "analysis/imagery.json", p.dir / "lyrics.txt"
+        lyrics = lyr_f.read_text(encoding="utf-8") if lyr_f.exists() else ""
+        if (song and song.get("instrumental")) or not lyrics.strip():
+            f.unlink(missing_ok=True)
+            return False
+        sha = hashlib.sha256(lyrics.encode("utf-8")).hexdigest()[:16]
+        if f.exists() and p.jload("analysis/imagery.json").get("lyrics_sha") == sha:
+            return True
+        c = p.load().get("concept") or {}
+        try:
+            r = brain.lyric_images(lyrics, c.get("title"), c.get("style"), p.load().get("brief") or "")
+        except Exception as e:
+            p.log(f"lyric pictures skipped: {e}")
+            return False
+        have = design.norm_line(lyrics)
+        def ok(it):
+            if not it or not design.norm_line(it.get("line")) or design.norm_line(it["line"]) not in have:
+                return None
+            if design.norm_line(it.get("word")) not in design.norm_line(it["line"]):
+                it["word"] = ""
+            return {k: (it.get(k) or "").strip() for k in ("line", "word", "image")}
+        motif = ok(r.get("motif"))
+        imgs = [x for x in (ok(it) for it in r.get("images") or []) if x
+                and not (motif and design.norm_line(x["line"]) == design.norm_line(motif["line"]))][:8]
+        doc = {"lyrics_sha": sha, "images": imgs, "motif": motif}
+        f.write_text(json.dumps(doc, indent=1, ensure_ascii=False), encoding="utf-8")
+        p.log(f"lyric pictures: {len(imgs)} lines" + (f", motif '{doc['motif']['image']}'" if doc["motif"] else "")
+              + " (" + "; ".join(f"{x['word'] or x['line'][:20]} -> {x['image']}" for x in imgs[:4]) + ")")
+        return True
+
+    def ensure_harmony(self, p):
+        """analysis/harmony.json (chords from the score, else estimated from the Demucs stems, ~20 s), made again
+        when the beat grid or the script is newer. False when it can't be made (logged; never fails a stage)."""
+        out, beats = p.dir / "analysis/harmony.json", p.dir / "analysis/beats.json"
+        if not beats.exists():
+            return False
+        src = SCRIPTS / "harmony.py"
+        if not out.exists() or out.stat().st_mtime < max(beats.stat().st_mtime, src.stat().st_mtime):
+            try:
+                self.sh(p, [src])
+            except Exception as e:
+                p.log(f"harmony analysis skipped: {e}")
+                return False
+        return True
+
+    def harmony_args(self, p, strength, motion, log=True):
+        """assemble.py arguments for the chord colour / camera breath (harmony.json made first if needed)."""
+        if not self.ensure_harmony(p):
+            return []
+        if log:
+            doc = p.jload("analysis/harmony.json")
+            p.log(f"harmony colour: key {doc.get('key')}, {len(doc.get('events', []))} events ({doc.get('source')})")
+        return ["--harmony", "analysis/harmony.json", "--harmony-strength", strength, "--harmony-motion", motion]
 
     def upscale_mode(self, p):
         """off / 1080 (plain lanczos of the cut) / 2k (RealESRGAN clips, cut at 2K) / 2k_hq (SeedVR2 clips, cut at 2K).
@@ -1958,7 +2132,23 @@ class Engine:
         return {"title": c.get("title"), "style": c.get("style"), "brief": st.get("brief"),
                 "stage_plate": c.get("stage_plate"), "instrumental": bool(song and song.get("instrumental")),
                 "subjects": c.get("subjects") or [],
-                "vmode": self.scene_mode(p), "locations": c.get("locations") or []}
+                "vmode": self.scene_mode(p), "locations": c.get("locations") or [],
+                "pacing": self.long_takes(p),
+                # extra bar-grid columns (design.bars_text adds them when the files exist)
+                "harmony": bool(design.load_harmony(p.dir)),
+                "imagery": (p.dir / "analysis/imagery.json").exists()}
+
+    def long_takes(self, p, beats=None):
+        """Long-take pacing for the design prompt: {lo, hi (bars), lo_s, hi_s, bar_s}, or None for beat pacing."""
+        if self.opts(p).get("pacing") != "script" or self.is_vj(p) or self.is_montage(p):
+            return None
+        beats = beats or p.jload("analysis/beats.json")
+        rng = self.bar_range(p, beats)
+        lens = sorted(b["end"] - b["start"] for b in beats["bars"] if not rng or rng[0] <= b["index"] <= rng[1])
+        bar_s = lens[len(lens) // 2] if lens else 2.0
+        hi = max(1, int(LONG_MAX_S / bar_s))
+        lo = max(1, min(hi, round(LONG_MIN_S / bar_s)))
+        return {"lo": lo, "hi": hi, "lo_s": lo * bar_s, "hi_s": hi * bar_s, "bar_s": bar_s}
 
     # -------- storyboard editor (board): edit rows, keep what is still valid
     def board_apply(self, p, rows, why):
@@ -2105,6 +2295,148 @@ class Engine:
                 self.sh(p, [SCRIPTS / "gen_frames.py", "--only", ",".join(todo[i:i + 8])] + self.size_args(p, "frame"),
                         env=self.style_env(p))
         self.qc_loop(p, "frames")
+        self.end_frames(p)
+
+    def end_wanted(self, p):
+        """shot id -> end pose text (names replaced) for the shots that get an end frame. A pose the end-frame check
+        replaced (shots/end_overrides.json {sid: {orig, text}}) is used while the storyboard's text is unchanged."""
+        mode = self.opts(p).get("endframe", "long")
+        if mode == "off" or self.is_montage(p):
+            return {}
+        rows = {r["first_bar"]: r for r in p.jload("shots/design_rows.json", [])}
+        mj = p.jload("shots/members.json", {}) if (p.dir / "shots/members.json").exists() else {}
+        info = mj.get("members", {}) if isinstance(mj, dict) else {}
+        ov = p.jload("shots/end_overrides.json", {}) if (p.dir / "shots/end_overrides.json").exists() else {}
+        out = {}
+        for s in self.shots(p):
+            r = rows.get(s["bars"][0]) or {}
+            if not s["members"] or not r.get("end_state") or (mode == "long" and s["seconds"] < END_MIN_S):
+                continue
+            text = design._short(r["end_state"], dict(r, members=s["members"]), info)
+            o = ov.get(s["id"]) or {}
+            out[s["id"]] = o["text"] if o.get("orig") == text and o.get("text") else text
+        return out
+
+    def end_capable(self, p):
+        """Can this MV's video workflows take an end frame? People shots render with the lipsync role (sung
+        or with the instrumental), so that is the one that matters (wf_bindings.end_variant)."""
+        if str(SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS))
+        import wf_bindings as wb
+        try:
+            _, b = wb.load_role("lipsync", p.dir)
+            return wb.end_variant("lipsync", b, p.dir) is not None
+        except Exception:
+            return False
+
+    def end_frames(self, p):
+        """Make the missing / out-of-date end frames (gen_frames.py --end) and check them: the first-frame QC
+        (people, accessories), same_framing (face boxes: the edit model sometimes comes back wider, and the local
+        vision model does not notice) and brain.end_pair_check's pose_changed (an end frame equal to the first frame
+        makes LTX drift). A pose that did not change gets END_CHANGE added for the retry (kept in
+        shots/end_overrides.json). One that still fails is dropped and its shot renders without an end frame."""
+        want = self.end_wanted(p)
+        if want and not self.end_capable(p):
+            p.log(f"end frames: this MV's video workflow has no end-frame version (only the built-in LTX-2.5 "
+                  f"has one; older MVs are fixed to LTX-2.3) - {len(want)} long shots render without end frames")
+            return
+        idx = p.jload("shots/frames/index.json", {})
+
+        def stale():
+            idx.update(p.jload("shots/frames/index.json", {}))
+            e = lambda sid: (idx.get(sid) or {}).get("end") or {}
+            return [sid for sid, text in want.items() if sid in idx and not (
+                e(sid).get("chosen") and e(sid).get("from") == idx[sid].get("chosen") and e(sid).get("text") == text
+                and (p.dir / e(sid)["chosen"]).exists())
+                and e(sid).get("rejected") != {"from": idx[sid].get("chosen"), "text": text}]
+
+        (p.dir / "shots/end_frames.json").write_text(json.dumps(want, indent=1, ensure_ascii=False), encoding="utf-8")
+        todo = stale()
+        if not todo:
+            return
+        p.log(f"end frames: {len(todo)} shots ({', '.join(todo)})")
+        self.need_ram(p, RAM_FRAMES_GB, "end frames")
+        shots = {s["id"]: s for s in self.shots(p)}
+        mj = p.jload("shots/members.json", {}) if (p.dir / "shots/members.json").exists() else {}
+        info = mj.get("members") or {}
+        looks = {n: m.get("look") for n, m in info.items() if isinstance(m, dict)}
+        for attempt in (0, 1):
+            (p.dir / "shots/end_frames.json").write_text(json.dumps(want, indent=1, ensure_ascii=False),
+                                                         encoding="utf-8")
+            # framing first (face boxes, no model): the edit model often redraws a bigger pose change as a wider
+            # shot; a new seed usually keeps it, so try up to END_SEEDS seeds before the slower model checks
+            redraw, framing = list(todo), {}
+            for k in range(END_SEEDS):
+                self.ensure_comfy(p)
+                self.sh(p, [SCRIPTS / "gen_frames.py", "--end", "--force", "--only", ",".join(redraw),
+                            "--seed-offset", str(10 * attempt + k)] + self.size_args(p, "frame"), env=self.style_env(p))
+                idx = p.jload("shots/frames/index.json", {})
+                for sid in redraw:
+                    e = (idx.get(sid) or {}).get("end") or {}
+                    framing[sid] = same_framing(p.dir / idx[sid]["chosen"], p.dir / e["chosen"]) if e.get("chosen") else ""
+                redraw = [sid for sid in redraw if framing[sid]]
+                if redraw:
+                    p.log(f"end frames: framing changed for {', '.join(redraw)} - new seed")
+                if not redraw:
+                    break
+            if not brain.ready("qc"):
+                return
+            idx = p.jload("shots/frames/index.json", {})
+            failed = []
+            for sid in todo:
+                if self.stopping():
+                    raise Cancelled()
+                e = (idx.get(sid) or {}).get("end") or {}
+                if not e.get("chosen"):
+                    continue
+                if framing.get(sid):   # still wrong after END_SEEDS seeds: no need to ask the model
+                    p.log(f"end frame QC {sid} FAIL: framing: {framing[sid]}")
+                    failed.append(sid)
+                    continue
+                s = shots[sid]
+                # the end pose replaces the first frame's pose / gaze; framing, set, people and outfits stay
+                q = dict(s, prev_state=None, frame=dict(s["frame"], prompt=(
+                    f"End pose of the shot: {want[sid]}. This pose and expression replace the ones below; framing, "
+                    f"camera, set, people, outfits and accessories are as described: {s['frame']['prompt']}")))
+                try:
+                    r = brain.qc_frame(q, p.dir / e["chosen"], self.ref_paths(p, s["members"]), looks)
+                    pair = brain.end_pair_check(p.dir / idx[sid]["chosen"], p.dir / e["chosen"], want[sid],
+                                                s["video"]["prompt"])
+                except Exception as ex:
+                    p.log(f"end frame QC {sid}: error {ex} (kept unchecked)")
+                    continue
+                issues = list(r["issues"]) if not r["ok"] else []
+                fr = framing.get(sid, "")
+                if fr:
+                    issues.append(f"framing: {fr}")
+                if not pair.get("pose_changed") and attempt == 0:
+                    issues.append(f"pose did not change (start: {pair.get('start_pose', '')[:120]})")
+                    change = END_CHANGE.get(len(s["members"])) if all(
+                        design.nature(info.get(m)) == "person" for m in s["members"]) else None
+                    if change and "now " not in want[sid]:
+                        ov = p.jload("shots/end_overrides.json", {}) if (p.dir / "shots/end_overrides.json").exists() else {}
+                        orig = (ov.get(sid) or {}).get("orig") or want[sid]
+                        want[sid] = f"{orig.strip().rstrip('.')}, {change}"
+                        ov[sid] = {"orig": orig, "text": want[sid]}
+                        (p.dir / "shots/end_overrides.json").write_text(json.dumps(ov, indent=1, ensure_ascii=False),
+                                                                        encoding="utf-8")
+                        issues.append(f"new end pose: {want[sid]}")
+                if issues:
+                    p.log(f"end frame QC {sid} FAIL: {'; '.join(issues)}")
+                    failed.append(sid)
+                else:
+                    p.log(f"end frame QC {sid} ok: {pair.get('end_pose', '')[:120]}")
+            if not failed:
+                return
+            todo = failed
+        idx = p.jload("shots/frames/index.json", {})
+        for sid in todo:   # still failing: no end frame for these shots (gen_videos.py renders them plainly)
+            e = (idx.get(sid) or {}).get("end")
+            if e:
+                e["chosen"] = None
+                e["rejected"] = {"from": idx[sid].get("chosen"), "text": want[sid]}   # not tried again
+        (p.dir / "shots/frames/index.json").write_text(json.dumps(idx, indent=1, ensure_ascii=False), encoding="utf-8")
+        p.log(f"end frames: {', '.join(todo)} failed the check twice - rendered without an end frame")
 
     def gen_frames(self, p, ids, offset):
         self.need_ram(p, RAM_FRAMES_GB, "first frames")
@@ -2118,6 +2450,8 @@ class Engine:
             return self.vj_render(p, preview=False)
         cidx = p.jload("clips/index.json", {})
         todo = [s for s in self.shots(p) if s["id"] not in cidx]
+        if todo:
+            self.end_frames(p)   # a first frame chosen / redone since the frames step leaves its end frame stale
         self.render_clips(p, [s["id"] for s in todo], 0)
         self.qc_loop(p, "clips")
 
@@ -2140,7 +2474,8 @@ class Engine:
                 if sh[i]["video"]["mode"] != role:
                     continue
                 g = sh[i]["gen_seconds"]
-                e = b.get("est_seconds") or (75 if g < 3 else (95 if g < 4.5 else 115))
+                # long shots: 7 s 115 s, 10 s 165 s, 15 s 250-430 s on the 5080 laptop (LTX-2.5)
+                e = b.get("est_seconds") or (75 if g < 3 else (95 if g < 4.5 else (115 if g < 7 else 25 * g)))
                 if chunk and tot + e > budget:
                     chunks.append(chunk)
                     chunk, tot = [], 0
@@ -2194,7 +2529,9 @@ class Engine:
         s = dict(s, prev_state=(rows.get(s["bars"][0]) or {}).get("prev_state"))
         if kind == "frames":
             f = p.jload("shots/frames/index.json")[s["id"]]["chosen"]
-            return brain.qc_frame(s, p.dir / f, refs)
+            members = p.jload("shots/members.json").get("members", {}) if (p.dir / "shots/members.json").exists() else {}
+            looks = {n: m.get("look") for n, m in members.items() if isinstance(m, dict)} if isinstance(members, dict) else {}
+            return brain.qc_frame(s, p.dir / f, refs, looks)
         c = p.jload("clips/index.json")[s["id"]]["chosen"]
         return brain.qc_clip(s, self.sample_clip(p.dir / c, s["seconds"]), refs)
 
@@ -2354,7 +2691,7 @@ class Engine:
         st = s.load()
         s.set(status="drafting", msg="")
         s.log(f"asking {brain.who('song')} to write the song...")
-        r = brain.song_draft(st["brief"], "Suno" if st["engine"] == "suno" else "YuE2", st.get("instrumental"),
+        r = brain.song_draft(st["brief"], {"suno": "Suno", "ace": "ACE Music"}.get(st["engine"], "YuE2"), st.get("instrumental"),
                              st.get("genre"), st.get("settings"))
         s.set(title=r["title"], style=r["style"], lyrics="" if r["instrumental"] else r["lyrics"],
               instrumental=r["instrumental"], settings=studio.clean_settings(r["settings"]), style_custom=False,
@@ -2388,9 +2725,29 @@ class Engine:
             s.set(status="needs", needs={"reason": "pick"}, msg="pick")
             s.log("Suno made 2 takes: listen to both on suno.com, then pick one on the song page")
             return
-        self.comfy(s, "stop")   # YuE2 needs the whole GPU
+        self.comfy(s, "stop")   # YuE2 / ACE Music need the whole GPU
         slug = re.sub(r"[^A-Za-z0-9]+", "_", st["title"]).strip("_")[:20].strip("_") or "song"
         t0 = time.time() - 2
+        if st["engine"] == "ace":   # ACE Music V1 Flash: its own local service, started and stopped per song
+            bpm = (st.get("settings") or {}).get("bpm")
+            lines = []
+            ace = studio.clean_ace(st.get("ace"))
+            self.sh(s, [SCRIPTS / "ace_music.py", "--root", ".", "--id", slug, "--style", st["style"],
+                        "--seed", st["seed"]] + (["--bpm", bpm] if bpm else []) + studio.ace_flags(ace)
+                    + (["--instrumental"] if inst else ["--lyrics-file", "lyrics.txt"]), capture=lines)
+            song = s.dir / "audio/song.wav"
+            if not song.exists() or song.stat().st_mtime < t0:
+                raise RuntimeError("ACE Music produced no new audio (see the log)")
+            run = self._tagged(lines, "ACE_RUN") or {}
+            takes = run.get("takes") or []
+            if ace["takes"] > 1:   # next generation starts after the seeds this one used
+                s.set(seed=st["seed"] + ace["takes"] - 1)
+            s.set(ace_takes=takes if len(takes) > 1 else None)
+            if len(takes) > 1:
+                s.log(f"{len(takes)} takes (seeds {', '.join(str(t['seed']) for t in takes)}): take 1 is current; "
+                      "listen to the others on the song page")
+            return self._song_ready(s, {"source": "ace", "seed": (takes[0]["seed"] if takes else st["seed"]),
+                                        "run": run.get("run_dir")})
         rc = self.sh(s, [SCRIPTS / "gen_music.py", "--root", ".", "--id", slug, "--style", st["style"],
                          "--seed", st["seed"]] + (["--instrumental"] if inst else ["--lyrics-file", "lyrics.txt"])
                      + studio.yue_flags(st.get("yue"), inst),
@@ -2401,6 +2758,19 @@ class Engine:
         if rc == 1:
             s.log("WARNING: YuE2 truncated the song; consider a new seed or shorter lyrics")
         self._song_ready(s, {"source": "yue2", "seed": st["seed"], "truncated": rc == 1})
+
+    def song_ace_take(self, s, run_dir):
+        """Make another take of the last ACE generation the current song (no GPU: copies its audio and score)."""
+        takes = s.load().get("ace_takes") or []
+        t = next((x for x in takes if x["run_dir"] == run_dir), None)
+        if not t:
+            raise ValueError("not a take of the last generation")
+        r = subprocess.run([PY, SCRIPTS / "ace_music.py", "promote", "--root", ".", "--run", f"music/{run_dir}"],
+                           cwd=s.dir, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            raise ValueError((r.stderr or r.stdout).strip()[-300:] or "promote failed")
+        s.log(f"take with seed {t['seed']} is now the current song")
+        self._song_ready(s, {"source": "ace", "seed": t["seed"], "run": run_dir})
 
     def _song_needs(self, s, lines):
         needs = self._tagged(lines, "SUNO_NEEDS") or {"reason": "unknown"}

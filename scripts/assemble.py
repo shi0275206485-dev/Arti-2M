@@ -194,7 +194,9 @@ def assemble_shots(args):
         out.parent.mkdir(parents=True, exist_ok=True)
         # finishing pass (one re-encode): colour grade -> upscale -> burned-in lyric captions
         post = finishing(args)
-        vcodec = ["-vf", ",".join(post), "-c:v", "libx264", "-preset", "medium", "-crf", "17"] if post \
+        # always end in yuv420p: a filter that works in RGB / 4:4:4 (harmony colour) otherwise leaves a High 4:4:4
+        # stream that common players (Windows Films & TV, browsers) can't open
+        vcodec = ["-vf", ",".join(post + ["format=yuv420p"]), "-c:v", "libx264", "-preset", "medium", "-crf", "17"] if post \
             else ["-c:v", "copy"]
         subprocess.run(
             ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", str(listfile),
@@ -245,6 +247,16 @@ def finishing(args):
             post.append(m)
     if args.grade in GRADES:
         post.append(GRADES[args.grade])
+    hs, hm = getattr(args, "harmony_strength", 0) or 0, getattr(args, "harmony_motion", 0) or 0
+    if getattr(args, "harmony", None) and Path(args.harmony).exists() and (hs > 0 or hm > 0):
+        import harmony   # chord colour + camera breath (scripts/harmony.py), after the grade
+        doc = json.loads(Path(args.harmony).read_text(encoding="utf-8"))
+        cmd = Path(args.harmony).with_name("harmony_cmd.txt")
+        size = (args.width, args.height)
+        if harmony.sendcmd(doc, cmd, args.start or 0.0, args.end, hs, hm, size):
+            post.append(harmony.ffmpeg_filter(cmd, colour=hs > 0, motion=hm > 0, size=size,
+                                              freezes=doc.get("freezes", []) if hm > 0 else (),
+                                              t_from=args.start or 0.0, fps=args.fps))
     if args.upscale:
         uw, uh = args.upscale.split("x")
         post.append(f"scale={uw}:{uh}:flags=lanczos")
@@ -346,6 +358,10 @@ def main():
     ap.add_argument("--captions", help="ASS subtitle file to burn in (scripts/captions.py)")
     ap.add_argument("--overlay", help="poster text overlay ASS (scripts/title_card.py): title on top, small lines")
     ap.add_argument("--grade", choices=sorted(GRADES), help="colour grade preset")
+    ap.add_argument("--harmony", help="harmony colour plan analysis/harmony.json (scripts/harmony.py)")
+    ap.add_argument("--harmony-strength", type=float, default=0.0, help="chord colour 0..1 (0 = off)")
+    ap.add_argument("--harmony-motion", type=float, default=0.0,
+                    help="camera breath on harmonic tension 0..1: push-in, vignette, soft focus, glow, cadence freezes")
     ap.add_argument("--mirror", help="mirror / kaleidoscope spec {ranges: [[start, end, lr|quad]]} (song timeline)")
     ap.add_argument("--split", help="split screen spec {keys: [[t, k]], dur} (song timeline; scripts/split_fx.py)")
     ap.add_argument("--slant", help="slanted panel transitions {cuts: [t], dur, pre} (song timeline; scripts/slant_fx.py)")
