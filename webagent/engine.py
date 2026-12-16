@@ -494,17 +494,31 @@ class Engine:
     def cast_gen(self, d, new_look=False):
         """A character on its own: the model writes the look (unless the user wrote it), then 4 portraits."""
         c = d.set(status="running", msg="")
+        src = cast.source_path(d.id) if c.get("source") else None
+        if src and not src.exists():
+            src = None
         if new_look or not c.get("look"):
             try:
-                r = brain.character(c["desc"], c["category"], c["render"], c.get("name", ""))
+                r = brain.character(c["desc"], c["category"], c["render"], c.get("name", ""), image=src)
                 c = d.set(**{k: r[k] for k in ("name", "noun", "look", "signature_color", "video_desc")})
                 d.log(f"character: {c['name']} - {c['look']}")
             except Exception as e:   # no model available: the user's own words are the look
-                if not c["desc"]:
+                if not c["desc"] and not src:
                     raise
+                if not c["desc"]:   # only a picture: the edit keeps what it shows
+                    c = d.set(desc=f"the {c['category']} character in the picture")
                 d.log(f"character: LLM unavailable ({str(e)[:150]}); using your description as the look")
                 c = d.set(look=c["desc"], name=c.get("name") or "Char", signature_color=c.get("signature_color") or "soft",
                           video_desc=c.get("video_desc") or f"the {c['category']} character")
+        if src:   # from the user's picture: Qwen edit redraws it as portraits; candidate 0 is the picture itself
+            (d.dir / "edit_prompt.txt").write_text(cast.edit_prompt(
+                c["category"], c["render"], c.get("noun"), c["look"], c.get("signature_color")), encoding="utf-8")
+            self._comfy_side_job(d, [SCRIPTS / "gen_char_from_image.py", "--image", "source.png", "--prompt-file",
+                                     "edit_prompt.txt", "--n", "3", "--start", "1", "--seed-base", 10 + 7 * c["gens"],
+                                     "--workflow", ROOT / "workflows/qwen21_edit_api.json"])
+            d.set(status="pick", gens=c["gens"] + 1)
+            d.log("portraits ready: pick one (the first is your own picture)")
+            return
         (d.dir / "members.json").write_text(json.dumps({
             "members": {"char": {"look": c["look"], "signature_color": c.get("signature_color") or "neutral"}},
             "reference_sheet_prompt": cast.sheet_prompt(c["category"], c["render"])}, indent=1, ensure_ascii=False),

@@ -166,10 +166,13 @@
         <div data-i18n>类型</div><select id="chcat"></select>
         <div data-i18n>画风</div><select id="chrender"></select>
         <div data-i18n>名字</div><input id="chname" maxlength="40" data-i18n-ph placeholder="可选，不填由模型取名">
+        <div data-i18n>参考图</div><div class="row chimgrow"><input type="file" id="chimg" accept="image/png,image/jpeg,image/webp">
+          <img id="chimgprev" class="hidden" alt=""><button type="button" id="chimgclear" class="small hidden" data-i18n>去掉图片</button>
+          <span class="muted small" data-i18n>可选：上传一张角色图，按图设计角色</span></div>
         <div data-i18n>描述</div><textarea id="chdesc" rows="3" data-i18n-ph placeholder="例如：一只戴蓝色围巾的小橘狐，大眼睛，尾巴尖是白色的"></textarea>
       </div>
       <div class="actions"><button id="chgo" class="primary" data-i18n>生成参考图</button>
-        <span class="muted small" data-i18n>模型写外形，再出 4 张候选图（用显卡，约 2 分钟），你挑一张存进角色库</span></div>
+        <span class="muted small" data-i18n>模型写外形，再出 4 张候选图（用显卡，约 2 分钟），你挑一张存进角色库；上传了图片时按图重画 3 张，原图也可直接选用</span></div>
     </div>
     <div id="chdrafts"></div>
     <div id="castcats"></div>

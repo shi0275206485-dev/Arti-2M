@@ -85,6 +85,8 @@ const castImg = (c) => `/castfiles/${encodeURIComponent(c.id)}/ref.png?t=${c.t}`
 let castDrafts = [], draftKey = "", castTimer = null;
 const draftSel = {};
 const CH_RENDERS = [["photo", "写实"], ["anime", "动漫"], ["3d", "3D 卡通"]];
+const CH_ORIG = ["orig", "照原图画风"];   // only for characters made from an uploaded picture
+const chRenders = (withOrig) => withOrig ? [CH_ORIG, ...CH_RENDERS] : CH_RENDERS;
 const CH_DEFAULT_RENDER = { cartoon: "anime" };
 
 async function refreshCast() {
@@ -104,15 +106,39 @@ async function refreshCast() {
 function initCharForm() {
   const cat = $("#chcat"); if (!cat || cat.options.length) return;
   cat.innerHTML = CAST_CATS.map(([id, label]) => `<option value="${id}">${esc(t(label))}</option>`).join("");
-  $("#chrender").innerHTML = CH_RENDERS.map(([id, label]) => `<option value="${id}">${esc(t(label))}</option>`).join("");
-  cat.onchange = () => { $("#chrender").value = CH_DEFAULT_RENDER[cat.value] || "photo"; };
+  const img = $("#chimg"), prev = $("#chimgprev"), clear = $("#chimgclear");
+  const fillRenders = () => {   // "照原图画风" only while a picture is chosen (and then it is the default)
+    const has = !!img.files.length, keep = $("#chrender").value;
+    $("#chrender").innerHTML = chRenders(has).map(([id, label]) => `<option value="${id}">${esc(t(label))}</option>`).join("");
+    $("#chrender").value = has ? "orig" : (keep && keep !== "orig" ? keep : CH_DEFAULT_RENDER[cat.value] || "photo");
+  };
+  fillRenders();
+  cat.onchange = () => { if (!img.files.length) $("#chrender").value = CH_DEFAULT_RENDER[cat.value] || "photo"; };
+  img.onchange = () => {
+    const f = img.files[0];
+    if (f && f.size > 25 * 1024 * 1024) { img.value = ""; alert(t("图片太大（最大 25 MB）")); }
+    if (prev.src) URL.revokeObjectURL(prev.src);
+    prev.src = img.files.length ? URL.createObjectURL(img.files[0]) : "";
+    prev.classList.toggle("hidden", !img.files.length); clear.classList.toggle("hidden", !img.files.length);
+    fillRenders();
+  };
+  clear.onclick = () => { img.value = ""; img.onchange(); };
   $("#chgo").onclick = async () => {
-    const desc = $("#chdesc").value.trim();
-    if (!desc) return alert(t("先写一下角色的样子"));
+    const desc = $("#chdesc").value.trim(), file = img.files[0];
+    if (!desc && !file) return alert(t("先写一下角色的样子，或上传一张图"));
+    const go = $("#chgo"); go.disabled = true;
     try {
-      await api("/api/cast/new", { desc, category: cat.value, render: $("#chrender").value, name: $("#chname").value.trim() });
+      if (file) {
+        const q = new URLSearchParams({ category: cat.value, render: $("#chrender").value, name: $("#chname").value.trim(), desc });
+        const r = await fetch(`/api/cast/new_image?${q}`, { method: "POST", body: file, headers: { "Content-Type": file.type || "application/octet-stream" } });
+        if (!r.ok) { let m = await r.text(); try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } throw new Error(m); }
+        img.value = ""; img.onchange();
+      } else {
+        await api("/api/cast/new", { desc, category: cat.value, render: $("#chrender").value, name: $("#chname").value.trim() });
+      }
       $("#chdesc").value = ""; $("#chname").value = "";
     } catch (e) { alert(e.message); }
+    go.disabled = false;
     refreshCast();
   };
 }
@@ -130,15 +156,15 @@ function renderDrafts() {
     const sel = draftSel[c.id];
     return `<div class="panel chdraft" data-cid="${esc(c.id)}">
       <div class="row chhead"><b>${esc(c.name || t("新角色"))}</b>
-        <span class="muted small">${esc(catName(c.category))} · ${esc(t((CH_RENDERS.find((r) => r[0] === c.render) || [, ""])[1]))} · ${esc(t(ST[c.status] || c.status))}</span>
+        <span class="muted small">${esc(catName(c.category))} · ${esc(t((chRenders(true).find((r) => r[0] === c.render) || [, ""])[1]))} · ${esc(t(ST[c.status] || c.status))}</span>
         <span class="grow"></span>${busy ? "" : `<button class="small" data-chdel="${esc(c.id)}">${t("删除")}</button>`}</div>
       ${c.status === "error" ? `<div class="issues">${esc(c.msg === "cancelled" ? t("已停止。") : c.msg)}</div>` : ""}
       <div class="muted small">${esc(c.desc)}</div>
-      ${c.cands?.length ? `<div class="chcands">${c.cands.map((k) => `<img src="/castfiles/${encodeURIComponent(c.id)}/cand/${k}.png?t=${c.t}" data-k="${k}" class="${sel === k ? "on" : ""} ${busy ? "dim" : ""}" alt="">`).join("")}</div>` : ""}
+      ${c.cands?.length ? `<div class="chcands">${c.cands.map((k) => `<figure><img src="/castfiles/${encodeURIComponent(c.id)}/cand/${k}.png?t=${c.t}" data-k="${k}" class="${sel === k ? "on" : ""} ${busy ? "dim" : ""}" alt="">${c.source && k === c.orig_cand ? `<figcaption class="muted small">${t("原图")}</figcaption>` : ""}</figure>`).join("")}</div>` : ""}
       ${c.look && !busy ? `<div class="kv">
         <div>${t("名字")}</div><input class="chn" maxlength="40" value="${esc(c.name)}">
         <div>${t("外形")}</div><textarea class="chl" rows="3">${esc(c.look)}</textarea>
-        <div>${t("画风")}</div><select class="chr">${CH_RENDERS.map(([id, label]) => `<option value="${id}" ${c.render === id ? "selected" : ""}>${esc(t(label))}</option>`).join("")}</select></div>
+        <div>${t("画风")}</div><select class="chr">${chRenders(c.source).map(([id, label]) => `<option value="${id}" ${c.render === id ? "selected" : ""}>${esc(t(label))}</option>`).join("")}</select></div>
       <div class="actions">
         <button class="primary" data-chpick ${sel === undefined ? "disabled" : ""}>${t("存入角色库")}</button>
         <button data-chregen>${t("按这个外形重新出图")}</button>

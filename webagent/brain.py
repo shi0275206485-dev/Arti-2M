@@ -930,8 +930,8 @@ CHAR_KINDS = {
 }
 
 
-def character(desc, category, render, name=""):
-    """Design one reusable character for the cast library from the user's description."""
+def character(desc, category, render, name="", image=None):
+    """Design one reusable character for the cast library from the user's description and/or their picture."""
     human = category in ("human", "cartoon")
     schema = _obj({"name": S, "noun": ({"type": "string", "enum": ["woman", "man"]} if human else S),
                    "look": S, "signature_color": S, "video_desc": S})
@@ -946,9 +946,18 @@ so the look must be very distinctive and stable.
 - signature_color: one or two colour words.
 - video_desc: a short identifying phrase starting with "the", e.g. "the small orange fox with a blue scarf".
 Write the user's idea faithfully; fill in what they left open so the character is memorable."""
+    if image:
+        system += """
+The user gave a picture of the character. The portrait will be redrawn from that picture, so `look` must describe
+exactly the character you SEE in it (the main figure only, not the background or other people): keep its real
+colours, hair, outfit and details; do not invent features that are not there. The user's description (if any) adds
+or overrides details. If the picture shows a real, recognisable person, still describe only the visible look."""
     text = (f"Kind of character: {CHAR_KINDS.get(category, CHAR_KINDS['other'])}.\nRendering style of the "
-            f"portrait: {render}.\n" + (f"Name: {name}\n" if name else "") + f"Description from the user:\n{desc}")
-    r = _call(system, [{"type": "text", "text": text}], schema, effort="low", max_tokens=4000, task="concept")
+            f"portrait: {'the same as the picture' if render == 'orig' else render}.\n" +
+            (f"Name: {name}\n" if name else "") + f"Description from the user:\n{desc or '(none: use the picture)'}")
+    content = ([{"type": "text", "text": "The user's picture of the character:"}, _image_block(image, 768)]
+               if image else []) + [{"type": "text", "text": text}]
+    r = _call(system, content, schema, effort="low", max_tokens=4000, task="concept")
     if name:
         r["name"] = name
     r["name"] = re.sub(r"[^\w-]", "", r["name"].replace(" ", ""))[:24] or "Char"

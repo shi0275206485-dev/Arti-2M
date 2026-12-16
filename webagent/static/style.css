@@ -264,6 +264,9 @@ button.danger:hover:not(:disabled) { background:var(--bad); color:#fff; }
 .chcands img { width:100%; aspect-ratio:1; object-fit:cover; border-radius:8px; border:2px solid transparent; cursor:pointer; }
 .chcands img.on { border-color:var(--accent); box-shadow:0 0 0 2px #36d6e744; }
 .chcands img.dim { opacity:.4; cursor:default; }
+.chcands figure { margin:0; text-align:center; }
+.chimgrow { gap:8px; align-items:center; flex-wrap:wrap; }
+#chimgprev { width:64px; height:64px; object-fit:cover; border-radius:6px; }
 .ccard .views { margin-top:6px; display:flex; flex-direction:column; gap:4px; align-items:flex-start; }
 .ccard .vrow { display:flex; align-items:center; gap:4px; }
 .ccard .vrow span { width:30px; }

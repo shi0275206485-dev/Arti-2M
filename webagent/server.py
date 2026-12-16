@@ -715,6 +715,29 @@ def cast_new(desc: str = Body(""), category: str = Body("human"), render: str | 
     return c
 
 
+@app.post("/api/cast/new_image")
+async def cast_new_image(request: Request, category: str = "human", render: str = "orig", name: str = "",
+                         desc: str = ""):
+    """A character designed from the user's own picture (raw image bytes in the body): the model describes it,
+    Qwen edit redraws it as 3 reference portraits, and the picture itself is candidate 0."""
+    import io
+    buf, size = io.BytesIO(), 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > 25 * 1024 * 1024:
+            raise HTTPException(413, "picture too large (25 MB max)")
+        buf.write(chunk)
+    if not size:
+        raise HTTPException(400, "no picture")
+    buf.seek(0)
+    try:
+        c = cast.create_draft(desc[:2000], category, render, name[:40], image=buf)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    ENGINE.submit(f"cast:{c['id']}", "gen")
+    return c
+
+
 @app.post("/api/cast/{cid}/regen")
 def cast_regen(cid: str, new_look: bool = Body(False), name: str | None = Body(None), look: str | None = Body(None),
                render: str | None = Body(None), desc: str | None = Body(None)):
