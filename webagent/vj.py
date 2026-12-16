@@ -154,9 +154,11 @@ ELEMENTS = {
              "triangle / square / circle / ribbon (count / layout / motion ignored; it sits behind the centre)",
     "floor": "black floor of square LED tiles flickering with the hi-hats and kicks, below everything "
              "(count / layout / motion ignored)",
-    "image": "a picture made from image_prompt, shown as a mosaic of thousands of glowing tiles with depth from "
-             "brightness; it assembles at the section start, explodes on kicks, ripples (count = tiles "
-             "3000-20000). Use it for concrete subjects geometry can't draw: an animal, a city, a face, a flower",
+    "image": "a picture made from image_prompt for concrete subjects geometry can't draw (an animal, a city, a "
+             "face, a flower). style animate = animated by a video model from motion_prompt and looped, whole and "
+             "sharp, pulsing with the music; plate = the still picture, whole; mosaic = thousands of glowing tiles "
+             "with depth from brightness that assemble at the section start and explode on kicks (count = tiles "
+             "3000-20000; the subject is no longer sharp)",
 }
 LAYOUTS = {"single": "one item in the centre (models)", "sphere": "filled ball", "shell": "hollow sphere surface", "cloud": "soft gaussian cloud",
            "helix": "double helix", "spiral": "spiral galaxy, flat (seen from above)", "ring": "circle facing the "
@@ -174,6 +176,10 @@ MATERIALS = ("original", "chrome", "dark_metal", "glossy", "neon_rim", "glow")
 COLORS = ("all", "first", "second", "last")
 SCENE_CAMERAS = ("orbit", "push", "drift", "front", "fly")   # front: flat things / images; fly: through a tunnel
 IMG_PATH = re.compile(r"^shots/vj_images/[0-9a-f]{12}\.png$")
+VID_PATH = re.compile(r"^shots/vj_videos/[0-9a-f]{12}_\d+$")
+# how an image layer shows its picture: tiles (blender_vj b_image), the whole still, or LTX loops of it
+IMAGE_STYLES = ("mosaic", "plate", "animate")
+ANIM_SEEDS = (11, 23)   # one clip per seed; sections take turns
 
 
 def _num(x, lo, hi, d):
@@ -205,6 +211,15 @@ def clean_scene(sc):
              "motion_speed": _num(L.get("motion_speed"), 0, 2, 0.6),
              "color": L.get("color") if L.get("color") in COLORS else "all", "glow": _num(L.get("glow"), 0, 1, 0.6),
              "react": react, "image_prompt": str(L.get("image_prompt") or "").strip()[:500] if el == "image" else ""}
+        if el == "image":
+            x["style"] = L.get("style") if L.get("style") in IMAGE_STYLES else "mosaic"
+            if x["style"] == "animate":
+                x["motion_prompt"] = str(L.get("motion_prompt") or "").strip()[:400]
+                if not x["motion_prompt"]:
+                    x["style"] = "plate"
+                vids = [d for d in (L.get("videos") or []) if VID_PATH.match(str(d))]
+                if vids:
+                    x["videos"] = vids
         if el == "image" and IMG_PATH.match(str(L.get("image") or "")):
             x["image"] = L["image"]
         if el == "model":

@@ -1081,6 +1081,9 @@ def layout_points(kind, n, rng):
     return rng.normal(size=(n, 3)) * 0.45   # cloud
 
 
+LOOP_XF = 18   # frames of crossfade at an animated picture's loop seam
+
+
 def image_material(name):
     m = bpy.data.materials.new(name)
     if not m.node_tree:
@@ -2387,6 +2390,8 @@ class Custom(Template):
             print(f"vj: image layer without a picture ({path}); using points", flush=True)
             L["element"] = "points"
             return self.b_points(L, i)
+        if L.get("style") in ("plate", "animate"):
+            return self.b_plate(L, i, path)
         img = bpy.data.images.load(path)
         w, h = img.size
         px = np.empty(w * h * 4, np.float32)
@@ -2425,6 +2430,115 @@ class Custom(Template):
         L["ext"] = max(Wd, Hd) * 0.6
         self.frame_dist = max(Wd * 0.85, Hd * 1.45)   # the picture fills the frame (lens 28)
         print(f"vj: image layer {Path(path).name}: {n} tiles ({cols}x{rows})", flush=True)
+
+    def b_plate(self, L, i, path):
+        """The whole picture on one plane (style plate), or its animation (style animate: LTX clips of it, see
+        vj_animate.py), played as a seamless loop: two frames crossfaded over the last LOOP_XF of the clip.
+        Frames are loaded by file per rendered frame, so the render stays stateless. Black is see-through."""
+        clips = []
+        for d in L.get("videos_abs") or []:
+            try:
+                meta = json.loads((Path(d) / "meta.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if meta.get("frames", 0) > 2 * LOOP_XF:
+                clips.append({"dir": Path(d), **meta})
+        L["clips"] = clips
+        first = str(clips[0]["dir"] / "0001.jpg") if clips else path
+        ia = bpy.data.images.load(first, check_existing=False)
+        ib = bpy.data.images.load(first, check_existing=False)
+        w, h = ia.size
+        Hd = 9.0 * L["S"] / 6
+        Wd = Hd * w / h
+        L["imgs"] = (ia, ib)
+        m = bpy.data.materials.new(f"plate{i}")
+        m.use_nodes = True
+        nt = m.node_tree
+        nt.nodes.clear()
+        out = nt.nodes.new("ShaderNodeOutputMaterial")
+        ta, tb = nt.nodes.new("ShaderNodeTexImage"), nt.nodes.new("ShaderNodeTexImage")
+        ta.image, tb.image = ia, ib
+        ta.extension = tb.extension = "CLIP"
+        mix = nt.nodes.new("ShaderNodeMix")
+        mix.data_type = "RGBA"
+        mix.name = "XF"
+        mix.inputs["Factor"].default_value = 0.0
+        nt.links.new(ta.outputs["Color"], mix.inputs["A"])
+        nt.links.new(tb.outputs["Color"], mix.inputs["B"])
+        raw = mix.outputs["Result"]
+        gam = nt.nodes.new("ShaderNodeGamma")   # lift the darks: dark wings and scales vanish under AgX otherwise
+        gam.inputs["Gamma"].default_value = 0.72
+        nt.links.new(raw, gam.inputs["Color"])
+        col = gam.outputs["Color"]
+        bw = nt.nodes.new("ShaderNodeRGBToBW")
+        nt.links.new(raw, bw.inputs[0])
+        mr = nt.nodes.new("ShaderNodeMapRange")   # black -> see-through (the embers and floor show behind)
+        mr.inputs["From Min"].default_value, mr.inputs["From Max"].default_value = 0.004, 0.03   # linear: dark scales stay
+        nt.links.new(bw.outputs[0], mr.inputs["Value"])
+        uvn = nt.nodes.new("ShaderNodeTexCoord")   # soft edges: no straight line where the picture ends
+        sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+        nt.links.new(uvn.outputs["UV"], sep.inputs[0])
+        alpha = mr.outputs[0]
+        for axis, lo, hi in (("X", 0.0, 0.07), ("X", 1.0, 0.93), ("Y", 0.0, 0.14), ("Y", 1.0, 0.9)):
+            e = nt.nodes.new("ShaderNodeMapRange")
+            e.inputs["From Min"].default_value, e.inputs["From Max"].default_value = lo, hi
+            nt.links.new(sep.outputs[axis], e.inputs["Value"])
+            mul = nt.nodes.new("ShaderNodeMath")
+            mul.operation = "MULTIPLY"
+            nt.links.new(alpha, mul.inputs[0])
+            nt.links.new(e.outputs[0], mul.inputs[1])
+            alpha = mul.outputs[0]
+        strength = nt.nodes.new("ShaderNodeValue")
+        strength.name = "STR"
+        strength.outputs[0].default_value = 1.0
+        em = nt.nodes.new("ShaderNodeEmission")
+        nt.links.new(col, em.inputs["Color"])
+        nt.links.new(strength.outputs[0], em.inputs["Strength"])
+        tr = nt.nodes.new("ShaderNodeBsdfTransparent")
+        ms = nt.nodes.new("ShaderNodeMixShader")
+        nt.links.new(alpha, ms.inputs[0])
+        nt.links.new(tr.outputs[0], ms.inputs[1])
+        nt.links.new(em.outputs[0], ms.inputs[2])
+        nt.links.new(ms.outputs[0], out.inputs["Surface"])
+        m.surface_render_method = "BLENDED"
+        L["mat"] = m
+        q = [(-Wd / 2, 0, -Hd / 2), (Wd / 2, 0, -Hd / 2), (Wd / 2, 0, Hd / 2), (-Wd / 2, 0, Hd / 2)]
+        ob = mesh_object(f"plate{i}", q, [(0, 1, 2, 3)], m)
+        uv = ob.data.uv_layers.new(name="UVMap")
+        uv.data.foreach_set("uv", np.array([0, 0, 1, 0, 1, 1, 0, 1], np.float32))
+        L["ob"], L["plate"] = ob, True
+        L["ext"] = max(Wd, Hd) * 0.6
+        self.frame_dist = max(Wd * 0.8, Hd * 1.42)   # the picture fills the frame (its black edges fade out)
+        L["base"] *= 1.6
+        if self.cam_mode == "orbit":   # a flat picture: no wide swing round it
+            self.cam_mode = "drift"
+        names = ", ".join(c["dir"].name for c in clips) or Path(path).name
+        print(f"vj: image layer as a {'loop of ' + names if clips else 'plate ' + names} ({w}x{h})", flush=True)
+
+    def u_plate(self, L, t, v, rc, ph):
+        clips = L["clips"]
+        if clips:
+            # one clip per section (they take turns); playback runs faster when the music is loud (a running sum
+            # of the level, so it stays stateless); a different start in every section
+            si = int(round(self.sec["start"] * 10))
+            c = clips[si % len(clips)]
+            n, xf = c["frames"], LOOP_XF
+            per = n - xf
+            pos = (0.75 * t + 0.5 * v["clevel"]) * c.get("fps", 24) * (0.8 + 0.4 * L["ms"]) + (si * 37) % per
+            f = int(pos) % per
+            a = c["dir"] / f"{f + 1:04d}.jpg"
+            if f < xf:   # the loop seam: the clip's tail fades into its head
+                b, fac = c["dir"] / f"{per + f + 1:04d}.jpg", 1 - f / xf
+            else:
+                b, fac = a, 0.0
+            for img, fp in zip(L["imgs"], (a, b)):
+                if img.filepath != str(fp):
+                    img.filepath = str(fp)
+                    img.reload()
+            L["mat"].node_tree.nodes["XF"].inputs["Factor"].default_value = fac
+        s = 1 + 0.035 * self.k * v["kick"] + 0.08 * rc["size"] + 0.02 * math.sin(ph * 2)
+        L["ob"].scale = (s, s, s)
+        L["ob"].location = (0, 0, 0.04 * L["S"] / 6 * math.sin(ph))
 
     # -------- update
     def react(self, L, v):
@@ -2580,6 +2694,8 @@ class Custom(Template):
         L["ob"].data.update()
 
     def u_image(self, L, t, v, rc, ph):
+        if L.get("plate"):
+            return self.u_plate(L, t, v, rc, ph)
         if L["element"] != "image" or "corner" not in L:
             return self.u_points(L, t, v, rc, ph)
         k, m = self.k, L.get("motion", "float")
@@ -4312,6 +4428,8 @@ def main():
         for L in (sec.get("scene") or {}).get("layers") or []:
             if L.get("image"):
                 L["image_abs"] = str(proj / L["image"])
+            if L.get("videos"):
+                L["videos_abs"] = [str(proj / d) for d in L["videos"]]
             if L.get("model_file"):
                 L["model_abs"] = L["model_file"]
     cv = json.loads(Path(args.curves).read_text(encoding="utf-8"))

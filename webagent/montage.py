@@ -65,48 +65,168 @@ def _loud(sec):
     return ("chorus" in n and "pre" not in n) or "drop" in n or sec.get("mean_energy", 0) >= 0.6
 
 
-def timeline(beats, rng, ids, t_from=None, t_to=None):
-    """The cut: a new character every bar in choruses / loud parts, every 2 bars elsewhere (cut at every section
-    start). Characters go round in a new order each round, never the same one twice in a row; every appearance of a
-    character starts its clip at another point."""
+# per-section cut density (人物快剪「剪切密度」): how long one character stays on screen
+EVERY = {"beat": ("beat", 1), "2beat": ("beat", 2), "bar": ("bar", 1), "2bar": ("bar", 2), "4bar": ("bar", 4)}
+RAMPS = ("auto", "on", "off")
+
+
+def default_every(sec):
+    return "bar" if _loud(sec) else "2bar"
+
+
+def default_ramp(sec, nxt):
+    """Auto: speed up into a loud section from a quieter one (the build into a chorus / drop)."""
+    return bool(nxt) and _loud(nxt) and not _loud(sec)
+
+
+def clean_cut(cut, sections):
+    """{section index (str): {every, ramp, pin}} from the page: known values only, defaults left out."""
+    idx = {str(x["index"]) for x in sections}
+    out = {}
+    for k, v in (cut or {}).items():
+        if str(k) not in idx or not isinstance(v, dict):
+            continue
+        x = {}
+        if v.get("every") in EVERY:
+            x["every"] = v["every"]
+        if v.get("ramp") in ("on", "off"):
+            x["ramp"] = v["ramp"]
+        if v.get("pin"):
+            x["pin"] = str(v["pin"])[:40]
+        if x:
+            out[str(k)] = x
+    return out
+
+
+def _beats_of(b, bpb, n):
+    """Bar b split into pieces of n beats (evenly: the bar grid is fitted to the audio)."""
+    step = (b["end"] - b["start"]) / bpb
+    return [(b["start"] + i * step, b["start"] + min(bpb, i + n) * step) for i in range(0, bpb, n)]
+
+
+def _section_slots(bars, every, ramp, bpb):
+    """[(start, end)] for one section's bars: chunks of the density counted from the section start; with the ramp
+    the end speeds up - 2 bars -> 1 bar -> every beat (from 1 bar: half bars -> beats)."""
+    unit, k = EVERY[every]
+    n = len(bars)
+    tail = []
+    if ramp and n >= 2:
+        if unit == "bar" and k >= 2 and n >= 5:
+            tail = [("bars", 2), ("bars", 1), ("beats", 1)]
+        elif unit == "bar" and n >= 2:
+            tail = [("beats", 2), ("beats", 1)]
+        elif unit == "beat" and k >= 2:
+            tail = [("beats", 1)]
+    t_bars = sum(m if kind == "bars" else 1 for kind, m in tail)
+    head, rest = bars[:n - t_bars], bars[n - t_bars:]
+    out = []
+    if unit == "bar":
+        out += [(head[i]["start"], head[min(len(head), i + k) - 1]["end"]) for i in range(0, len(head), k)]
+    else:
+        for b in head:
+            out += _beats_of(b, bpb, k)
+    for kind, m in tail:
+        if kind == "bars":
+            out.append((rest[0]["start"], rest[m - 1]["end"]))
+            rest = rest[m:]
+        else:
+            out += _beats_of(rest[0], bpb, m)
+            rest = rest[1:]
+    return out
+
+
+def timeline(beats, rng, ids, t_from=None, t_to=None, cut=None):
+    """The cut. Per section (cut = {section index: {every, ramp, pin}}, missing = default): a new character every
+    bar in choruses / loud parts, every 2 bars elsewhere; the ramp speeds the cuts up at the end of the section
+    (default: into a loud section); a pinned character (its shot id) opens the section. Every section start is a
+    cut. A slot longer than the ~5 s clip is split and the same character stays (it plays on in its clip, or starts
+    it again: a jump cut, "hold"). Characters go round in a new order each round, never the same one twice in a row
+    (a pin may break that); every appearance starts its clip at another point."""
+    cut = cut or {}
     bars = [b for b in beats["bars"] if b["end"] - b["start"] > 0.2
             and (not rng or rng[0] <= b["index"] <= rng[1])]
     if not bars or not ids:
         return []
-    secs = {s["index"]: s for s in beats["sections"]}
-    slots, run, cur = [], [], None
+    bpb = int(beats.get("beats_per_bar") or 4)
+    sections = beats["sections"]
+    secs = {s["index"]: s for s in sections}
+    nxt = {s["index"]: (sections[i + 1] if i + 1 < len(sections) else None) for i, s in enumerate(sections)}
+    groups = []   # (section index, [bars]) in time order
     for b in bars:
-        sec = secs.get(b.get("section_index"))
-        step = 1 if sec and _loud(sec) else 2
-        if run and (b.get("section_index") != cur or len(run) >= step
-                    or b["end"] - run[0]["start"] > CLIP_SECONDS - 0.2):   # slow songs: never past the clip
-            slots.append((run[0]["start"], run[-1]["end"], cur))
-            run = []
-        run.append(b)
-        cur = b.get("section_index")
-    if run:
-        slots.append((run[0]["start"], run[-1]["end"], cur))
+        si = b.get("section_index")
+        if not groups or groups[-1][0] != si:
+            groups.append((si, []))
+        groups[-1][1].append(b)
+    slots = []   # [start, end, section index, pin, first of the section]
+    for si, gb in groups:
+        sec = secs.get(si) or {"name": "", "index": si}
+        c = cut.get(str(si)) or {}
+        every = c.get("every") or default_every(sec)
+        ramp = c.get("ramp") == "on" or (c.get("ramp") != "off" and default_ramp(sec, nxt.get(si)))
+        pin = c.get("pin") if c.get("pin") in ids else None
+        for k, (a, e) in enumerate(_section_slots(gb, every, ramp, bpb)):
+            slots.append([a, e, si, pin if k == 0 else None, k == 0])
     a0 = bars[0]["start"] if t_from is None else t_from
     a1 = bars[-1]["end"] if t_to is None else t_to
-    slots[0] = (min(a0, slots[0][0]), slots[0][1], slots[0][2])   # the intro before the first bar
-    slots[-1] = (slots[-1][0], max(a1, slots[-1][1]), slots[-1][2])
-    order, out, seen, prev = [], [], {}, None
+    slots[0][0] = min(a0, slots[0][0])   # the intro before the first bar
+    slots[-1][1] = max(a1, slots[-1][1])
+    pieces = []   # [start, end, section index, pin, hold]
+    for a, e, si, pin, _ in slots:
+        m = max(1, int(-(-(e - a) // (CLIP_SECONDS - 0.2))))   # slow songs / long holds: never past the clip
+        for j in range(m):
+            pieces.append([a + (e - a) * j / m, a + (e - a) * (j + 1) / m, si, pin if j == 0 else None, j > 0])
+    order, out, seen, prev, r = [], [], {}, None, 0
     n = len(ids)
-    for k, (a, b, si) in enumerate(slots):
-        if not order:   # a new round: a fixed shuffle per round, not starting with the last one shown
-            r = k // n
-            order = sorted(ids, key=lambda x: hashlib.md5(f"{r}|{x}".encode()).hexdigest())
-            if n > 1 and order[0] == prev:
-                order.append(order.pop(0))
-        sid = order.pop(0)
-        cnt = seen.get(sid, 0)
-        seen[sid] = cnt + 1
+    for pi, (a, b, si, pin, hold) in enumerate(pieces):
         dur = b - a
-        spare = max(0.0, CLIP_SECONDS - dur)
-        off = round((cnt * 1.37) % (spare + 1e-6), 3) if spare > 0.05 else 0.0
-        out.append({"id": sid, "start": round(a, 3), "end": round(b, 3), "seconds": round(dur, 3),
-                    "offset": off, "section": (secs.get(si) or {}).get("name", "")})
+        if hold and out:
+            sid = prev
+            p = out[-1]
+            off = p["offset"] + p["seconds"]
+            off = round(off, 3) if off + dur <= CLIP_SECONDS + 1e-6 else 0.0
+        else:
+            if not order:   # a new round: a fixed shuffle per round, not starting with the last one shown
+                order = sorted(ids, key=lambda x: hashlib.md5(f"{r}|{x}".encode()).hexdigest())
+                r += 1
+                if n > 1 and order[0] == prev:
+                    order.append(order.pop(0))
+            if pin:
+                sid = pin
+                if sid in order:
+                    order.remove(sid)
+            else:
+                if n > 1 and order[0] == prev and len(order) > 1:
+                    order.append(order.pop(0))
+                sid = order.pop(0)
+            cnt = seen.get(sid, 0)
+            seen[sid] = cnt + 1
+            spare = max(0.0, CLIP_SECONDS - dur)
+            off = round((cnt * 1.37) % (spare + 1e-6), 3) if spare > 0.05 else 0.0
+            if pi + 1 < len(pieces) and pieces[pi + 1][4]:
+                off = 0.0   # held on: start at the clip start so it plays on as far as it can
+        e = {"id": sid, "start": round(a, 3), "end": round(b, 3), "seconds": round(dur, 3),
+             "offset": off, "section": (secs.get(si) or {}).get("name", "")}
+        if hold:
+            e["hold"] = True
+        out.append(e)
         prev = sid
+    return out
+
+
+def section_plan(beats, rng, cut):
+    """For the page: the sections the cut covers, with their density / ramp (set or default) and pin."""
+    sections = beats["sections"]
+    used = {b.get("section_index") for b in beats["bars"] if not rng or rng[0] <= b["index"] <= rng[1]}
+    out = []
+    for i, s in enumerate(sections):
+        if s["index"] not in used:
+            continue
+        c = (cut or {}).get(str(s["index"])) or {}
+        nx = sections[i + 1] if i + 1 < len(sections) else None
+        out.append({"index": s["index"], "name": s["name"], "start": round(s["start"], 2), "end": round(s["end"], 2),
+                    "bars": s.get("n_bars"), "loud": _loud(s), "every": c.get("every") or "",
+                    "default_every": default_every(s), "ramp": c.get("ramp") or "auto",
+                    "default_ramp": default_ramp(s, nx), "pin": c.get("pin") or ""})
     return out
 
 

@@ -72,6 +72,9 @@ END_SEEDS = 3   # end-frame seeds tried per round until the framing matches the 
 # visible change is added. The local model's own suggestions were too weak ("leaning their heads together").
 END_CHANGE = {1: "now looking down with eyes closed and a soft smile",
               2: "now resting their heads together, eyes closed, smiling softly"}
+# the same for helmeted / masked people and shots with weapons or props (Over the Ridge: a smile on a full-face helmet)
+END_CHANGE_ACTION = {1: "now standing still with the head turned to one side and the arms lowered",
+                     2: "now standing a step apart, both turned toward each other, arms lowered"}
 
 
 FACE_MODEL = Path("E:/models/face_detection/face_detection_yunet_2023mar.onnx")   # OpenCV zoo YuNet, 230 KB
@@ -1031,6 +1034,7 @@ class Engine:
                     soft.append(f"only {cov:.0%} of the lyric-picture bars show their picture: " + "; ".join(misses[:8]))
                 elif img:
                     p.log(f"design: lyric pictures shown on {cov:.0%} of their bars")
+                soft += design.motif_check(rows, img, harm, beats)   # motif inserts vs. the rhyme / singers
                 if pace:   # long takes cut into beat-length shots again (local models fall back to 1-2 bars)
                     short = [r["first_bar"] for r in rows if r["last_bar"] - r["first_bar"] + 1 < pace["lo"]]
                     if len(short) > max(1, len(rows) // 3):
@@ -1075,7 +1079,7 @@ class Engine:
         elif pace:
             for note in design.long_take_fixes(rows, beats, info):
                 p.log(f"design: {note}")
-        for note in design.rhyme(rows, harm):   # returns of a progression are filmed like its first time
+        for note in design.rhyme(rows, harm, beats):   # returns of a progression are filmed like its first time
             p.log(f"design (harmony): {note}")
         for note in design.fix_cuts(rows, bool(pace)):   # neighbouring shots must differ visibly (else they meet as a jump cut)
             p.log(f"design: {note}")
@@ -1152,12 +1156,22 @@ class Engine:
             chars = montage.clean_chars(chars)
         self.montage_write(p, chars)
 
-    def montage_timeline(self, p, ids=None):
+    def montage_timeline(self, p, shots=None):
+        """shots/montage.json from the bar grid and the page's per-section cut settings (st["montage"]["cut"];
+        a pin names a character by its content key, mapped here to its current shot id)."""
         beats = p.jload("analysis/beats.json")
-        ids = ids or [s["id"] for s in self.shots(p)]
+        shots = shots or self.shots(p)
+        ids = [s["id"] for s in shots]
+        by_key = {s.get("key"): s["id"] for s in shots if s.get("key")}
+        cut = {}
+        for k, v in ((p.load().get("montage") or {}).get("cut") or {}).items():
+            v = dict(v)
+            if v.get("pin"):
+                v["pin"] = by_key.get(v["pin"])
+            cut[k] = v
         ta = self.time_args(p)
         cut = montage.timeline(beats, self.bar_range(p, beats), ids,
-                               float(ta[1]) if ta else 0.0, float(ta[3]) if ta else beats["duration"])
+                               float(ta[1]) if ta else 0.0, float(ta[3]) if ta else beats["duration"], cut)
         p.jsave("shots/montage.json", cut)
         return cut
 
@@ -1169,7 +1183,7 @@ class Engine:
         for s, c in zip(shots, chars):
             if c.get("cast"):
                 shutil.copyfile(cast.ref_path(c["cast"]), p.dir / s["frame"]["refs"][0])
-        cut = self.montage_timeline(p, [s["id"] for s in shots])
+        cut = self.montage_timeline(p, shots)
         first = {}
         for e in cut:
             first.setdefault(e["id"], e["start"])
@@ -1187,7 +1201,7 @@ class Engine:
                 p.jsave(rel, new)
 
         def f(st):
-            st["montage"] = {"characters": chars}
+            st["montage"] = {**(st.get("montage") or {}), "characters": chars}   # keeps the cut settings
             for kind in ("frames", "clips"):
                 st["qc"][kind] = {sid: st["qc"][kind][o] for sid, o in moved.items() if o and o in st["qc"][kind]}
             st["overrides"] = {sid: st["overrides"][o] for sid, o in moved.items() if o and o in st["overrides"]}
@@ -1706,7 +1720,7 @@ class Engine:
         """Pictures for image layers (t2i, one per prompt and aspect, reused when they exist)."""
         aspect = self.opts(p)["aspect"]
         w, h = {"9:16": (768, 1344), "1:1": (1024, 1024)}.get(aspect, (1344, 768))
-        todo = []
+        todo, anims = [], []
         for sc in scenes:
             for L in sc["layers"]:
                 if L["element"] != "image":
@@ -1717,7 +1731,9 @@ class Engine:
                 else:
                     L.pop("image", None)
                     todo.append((L, rel))
-        if not todo:
+                anims.append(L)
+        anims = [L for L in anims if L.get("style") == "animate" and L.get("motion_prompt")]
+        if not todo and all(self._vj_anim_ready(p, L, aspect) for L in anims):
             return
         self.ensure_comfy(p)
         for L, rel in todo:
@@ -1729,7 +1745,40 @@ class Engine:
                 raise
             except Exception as e:
                 p.log(f"vj image: failed ({str(e)[:200]}); the layer falls back to points")
+        vw, vh = {"9:16": (720, 1280), "1:1": (960, 960)}.get(aspect, (1280, 720))
+        for L in anims:   # the picture brought to life: LTX clips of it, looped in Blender
+            if not L.get("image") or self._vj_anim_ready(p, L, aspect):
+                continue
+            done = []
+            for seed, rel in zip(vj.ANIM_SEEDS, self._vj_anim_dirs(L, aspect)):
+                if not (p.dir / rel / "meta.json").exists():
+                    try:
+                        self.sh(p, [SCRIPTS / "vj_animate.py", "--image", L["image"], "--prompt", L["motion_prompt"],
+                                    "--out", rel, "--seed", seed, "--width", vw, "--height", vh])
+                    except (Cancelled, NeedsUser):
+                        raise
+                    except Exception as e:
+                        p.log(f"vj animate: failed ({str(e)[:200]})")
+                        continue
+                done.append(rel)
+            if done:
+                L["videos"] = done
+            else:
+                L.pop("videos", None)
+                p.log("vj animate: no clip; the picture is shown still")
         self.comfy(p, "stop")
+
+    @staticmethod
+    def _vj_anim_dirs(L, aspect):
+        key = hashlib.sha1(f"{L.get('image')}|{L.get('motion_prompt')}|{aspect}".encode()).hexdigest()[:12]
+        return [f"shots/vj_videos/{key}_{k}" for k in range(len(vj.ANIM_SEEDS))]
+
+    def _vj_anim_ready(self, p, L, aspect):
+        dirs = [d for d in self._vj_anim_dirs(L, aspect) if (p.dir / d / "meta.json").exists()]
+        if len(dirs) == len(vj.ANIM_SEEDS):
+            L["videos"] = dirs
+            return True
+        return False
 
     def vj_stills(self, p, plan, beats, cache, ideas):
         """3 test frames per scene, at the first row that uses it: assembled, on the strongest kick, near the end."""
@@ -2073,7 +2122,13 @@ class Engine:
                 cuts += [b["start"] for n, b in enumerate(bars) if n % step == 0]
         elif (p.dir / self.cut_file(p)).exists():
             shots = p.jload(self.cut_file(p))
+            beat = 60.0 / max(60.0, beats.get("tempo_bpm") or 120)
+            gap = min(0.5, max(0.3, beat))
             for n, s in enumerate(shots):
+                if s.get("hold") or (n and s["id"] == shots[n - 1]["id"]):
+                    continue   # the same character plays on: no panel
+                if s["seconds"] < 2 * gap - 0.05 or (n and shots[n - 1]["seconds"] < 2 * gap - 0.05):
+                    continue   # beat-fast cuts (montage ramp): plain hard cuts, a panel would not fit
                 if n and (("offset" not in s and (edits or {}).get(s["id"], {}).get("trans") == "slant")
                           or on(s["start"])):
                     cuts.append(s["start"])
@@ -2437,6 +2492,10 @@ class Engine:
                     issues.append(f"pose did not change (start: {pair.get('start_pose', '')[:120]})")
                     change = END_CHANGE.get(len(s["members"])) if all(
                         design.nature(info.get(m)) == "person" for m in s["members"]) else None
+                    if change and (design.handles_props(s.get("row") or {"action": s["frame"]["prompt"]}, info)
+                                   or any(design.FACE_HIDDEN.search((info.get(m) or {}).get("look", ""))
+                                          for m in s["members"])):
+                        change = END_CHANGE_ACTION.get(len(s["members"]))   # a helmet / a sword fight: no smiles
                     if change and "now " not in want[sid]:
                         ov = p.jload("shots/end_overrides.json", {}) if (p.dir / "shots/end_overrides.json").exists() else {}
                         orig = (ov.get(sid) or {}).get("orig") or want[sid]

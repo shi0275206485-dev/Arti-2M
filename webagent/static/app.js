@@ -409,7 +409,9 @@ function montagePanel() {
   const chars = data.state.montage?.characters || [], m = data.montage;
   if (!chars.length) return `<p class="muted">${t("分析完节拍后，模型会写出一组不同的人物。")}</p>` + actionsBar("design");
   const byId = Object.fromEntries(data.shots.map((s) => [s.id, s]));
-  return montageRange() + `<p class="muted">${t("{0} 个人物 · 成片 {1} 个切点（副歌每小节、其他每 2 小节换一个人物）· 改了的人物会重新出图和动画，没改的保留", chars.length, m.cuts)}</p>
+  return montageRange() + `<p class="muted">${t("{0} 个人物 · 成片 {1} 个切点 · 改了的人物会重新出图和动画，没改的保留", chars.length, m.cuts)}</p>
+    ${montageCut(chars)}
+    <div class="label">${t("人物")}</div>
     <div id="montchars">${chars.map((c, i) => montageRow(c, byId[`s${String(i + 1).padStart(3, "0")}`])).join("")}</div>
     <div class="row" style="margin-top:8px"><button id="montadd">${t("添加人物")}</button><button id="montsave" class="primary">${t("保存人物")}</button></div>` +
     actionsBar("design", `<button data-act="regen_design" data-confirm="${esc(t("让模型重新写一组人物？当前人物和已生成的图都会换掉（文件保留）。"))}">${t("重新写一组人物")}</button>`);
@@ -429,6 +431,29 @@ function montageRange() {
     <button id="mropts" class="hidden">${t("应用")}</button>
     <span class="muted">${m.range ? t("当前：小节 {0}–{1}", a, b) : t("当前：整首")} · ${m.seconds}s</span></div>
     <p class="muted small">${t("改范围只重新排切点，已生成的人物图和动画都保留；改画幅要全部重新生成。")}</p>`;
+}
+
+// per-section cut: density, speed-up into the next section, a character pinned to the section start
+const EVERY_LABEL = { beat: "每拍", "2beat": "每 2 拍（半小节）", bar: "每小节", "2bar": "每 2 小节", "4bar": "每 4 小节" };
+function montageCut(chars) {
+  const m = data.montage;
+  if (!m.plan) return "";
+  const keyOf = (i) => data.shots[i]?.key, nameOf = {}, hue = {};
+  chars.forEach((c, i) => { if (keyOf(i)) { nameOf[keyOf(i)] = c.name; hue[keyOf(i)] = (i * 137) % 360; } });
+  const opt = (v, cur, l) => `<option value="${v}" ${v === cur ? "selected" : ""}>${esc(l)}</option>`;
+  const rows = m.plan.map((p) => `<tr data-msec="${p.index}">
+    <td>${esc(p.name)}${p.loud ? " 🔊" : ""}</td><td class="muted small">${p.start.toFixed(1)}–${p.end.toFixed(1)}s · ${p.bars || "?"} ${t("小节")}</td>
+    <td><select data-mc="every">${opt("", p.every, t("自动（{0}）", t(EVERY_LABEL[p.default_every])))}${m.every.map((k) => opt(k, p.every, t(EVERY_LABEL[k]))).join("")}</select></td>
+    <td><select data-mc="ramp">${opt("auto", p.ramp, t("自动（{0}）", p.default_ramp ? t("加速") : t("不加速")))}${opt("on", p.ramp, t("段尾加速"))}${opt("off", p.ramp, t("不加速"))}</select></td>
+    <td><select data-mc="pin">${opt("", p.pin, t("— 不指定"))}${chars.map((c, i) => keyOf(i) ? opt(keyOf(i), p.pin, c.name) : "").join("")}</select></td></tr>`).join("");
+  const tl = m.timeline || [], t0 = tl.length ? tl[0][1] : 0, total = tl.length ? tl[tl.length - 1][1] + tl[tl.length - 1][2] - t0 : 1;
+  const strip = tl.map(([k, st, sec, hold]) => `<div title="${esc((nameOf[k] || k) + " · " + st.toFixed(2) + "s · " + sec.toFixed(2) + "s")}"
+    style="flex:0 0 ${(sec / total * 100).toFixed(3)}%;background:hsl(${hue[k] ?? 0},55%,${hold ? 32 : 48}%);border-left:${hold ? "0" : "1px solid #000"};height:22px"></div>`).join("");
+  return `<div class="label">${t("剪切节奏")}</div>
+    <p class="muted small">${t("每段多久换一个人物；「段尾加速」让段落最后几小节越切越快（2 小节 → 1 小节 → 每拍）冲进下一段；「开场人物」让这个人物在段落第一拍出现。超过 5 秒的镜头同一人物继续（片段播完会从头再播）。只重新排切点，不用重新生成。")}</p>
+    <table class="mcut"><tr class="muted small"><th>${t("段落")}</th><th></th><th>${t("剪切密度")}</th><th>${t("段尾加速")}</th><th>${t("开场人物")}</th></tr>${rows}</table>
+    <div class="row" style="margin:6px 0"><button id="mcutsave">${t("应用剪切节奏")}</button><span class="muted small">${t("{0} 个切点，下方色条 = 成片时间轴（一种颜色一个人物，暗色 = 同一人物继续）", tl.length)}</span></div>
+    <div style="display:flex;width:100%;overflow:hidden;border-radius:4px">${strip}</div>`;
 }
 
 function montageRow(c, s) {
@@ -466,6 +491,16 @@ function bindMontage() {
     try { await api(`/api/projects/${cur}/montage/opts`, { range, aspect }); }
     catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
     lastPanelKey = ""; setTimeout(refresh, 1500);
+  };
+  const cs = $("#mcutsave"); if (cs) cs.onclick = async () => {
+    const sections = {};
+    document.querySelectorAll("[data-msec]").forEach((r) => {
+      const v = Object.fromEntries([...r.querySelectorAll("[data-mc]")].map((el) => [el.dataset.mc, el.value]));
+      sections[r.dataset.msec] = { every: v.every || undefined, ramp: v.ramp === "auto" ? undefined : v.ramp, pin: v.pin || undefined };
+    });
+    try { await api(`/api/projects/${cur}/montage/cut`, { sections }); }
+    catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
+    lastPanelKey = ""; refresh();
   };
   $("#montsave").onclick = async () => {
     const characters = read();

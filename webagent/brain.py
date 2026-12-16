@@ -604,7 +604,8 @@ HARMONY_DESIGN = """
     first time (A1), so the viewer recognises the moment when the music comes back to it. Make A1 a strong,
     memorable image. The action must DEVELOP each time - never copy the wording: the same pose a step further
     in the story (A1 one member alone reaching the spot, A2 the partner now beside her in that pose, A3 their
-    heads touching, the last one eyes closed and smiling). Same frame, new chapter.
+    heads touching, the last one eyes closed and smiling). Same frame, new chapter. Every return keeps the kind
+    and members of A1: if A1 is a duo shot, A2 and A3 are duo shots of the same two - never an empty insert.
   * ACT THE HARMONY (tension and release): over "tension" bars the shot tightens - a member alone, a closer size,
     gaze down or away from the partner, the two apart, a held breath, eyes closed. On the "home" bar that
     follows, it releases - the framing opens, eyes come up to the light or the camera, the members turn to each
@@ -619,7 +620,12 @@ IMAGERY_DESIGN = """
   of exactly that picture. Put it in the first frame: the video model can't make things appear later. Name the
   picture's key words in the action.
   "MOTIF: ..." is the hook's picture: show it on every MOTIF bar, the same picture each time (it may grow, like a
-  rhyme), so the chorus is recognised by its image."""
+  rhyme), so the chorus is recognised by its image. It is a picture IN the shot, not a shot type:
+  * At most ONE empty insert of the motif per chorus (its first MOTIF bar). On the other MOTIF bars put it inside
+    the people shot - behind, around or on the members (their shadows on the wall behind them, the object in
+    their hands, the light falling on them) - so the chorus keeps its singers.
+  * When a MOTIF bar is in or right before a RHYME shot, the motif goes INSIDE that rhyme shot (the rhyme's
+    members, size and angle stay as in A1); never turn a rhyme into a motif insert."""
 
 
 def _design_brief(members, lights, ctx):
@@ -852,7 +858,15 @@ Write a scene that shows the idea as clearly as these blocks allow:
   layer: image_prompt describes ONLY that subject, glowing / luminous / neon, centered, on a pure black background,
   no text (e.g. "a translucent glowing jellyfish with long trailing tentacles, bioluminescent cyan and magenta,
   centered, pure black background"). At most one image layer; use camera front with it. Other layers:
-  image_prompt "".
+  image_prompt "". Its style says how the picture is shown:
+  - "animate" (default for anything that acts or lives: a dragon breathing fire, wings beating, a dancer, waves,
+    smoke, a burning city): the picture is animated by a video model and looped, whole and sharp; motion_prompt =
+    one sentence of continuous motion of what is already in the picture (e.g. "the jellyfish pulses slowly upward,
+    its tentacles ripple and trail"). Write the action into image_prompt too (the fire must already be there).
+  - "plate": the still picture, whole and sharp (a still subject: a moon, a logo-like emblem, a city skyline).
+  - "mosaic": the picture as thousands of tiles that assemble and burst on kicks (a deliberately digital,
+    disintegrating look; the subject is no longer sharp). Only when the idea asks for particles / pixels.
+  Other layers: style "" and motion_prompt "".
 - A subject that matches a model in the library -> a "model" layer (better than an image: real 3D light,
   reflections and shadows; set model = its id). A single big model: camera front or orbit; a ring of copies
   around a centre piece looks like festival VJ footage. Never invent model ids.
@@ -866,8 +880,8 @@ Write a scene that shows the idea as clearly as these blocks allow:
 
 VJ_LAYER = _obj({"element": S, "layout": S, "shape": S, "count": {"type": "integer"}, "size": {"type": "number"},
                  "spread": {"type": "number"}, "motion": S, "motion_speed": {"type": "number"}, "color": S,
-                 "glow": {"type": "number"}, "image_prompt": S, "model": S, "material": S,
-                 "react": {"type": "array", "items": _obj({"curve": S, "target": S, "amount": {"type": "number"}})}})
+                 "glow": {"type": "number"}, "image_prompt": S, "style": S, "motion_prompt": S, "model": S,
+                 "material": S, "react": {"type": "array", "items": _obj({"curve": S, "target": S, "amount": {"type": "number"}})}})
 VJ_SCENE_SCHEMA = _obj({"desc": S, "camera": S, "layers": {"type": "array", "items": VJ_LAYER}})
 
 

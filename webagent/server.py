@@ -224,7 +224,7 @@ def project(pid: str, log_lines: int = 200):
                         "accents": list(montage.ACCENTS), "clip": montage.CLIP_SECONDS,
                         "range": ENGINE.bar_range(p) if (p.dir / "analysis/beats.json").exists() else None,
                         "seconds": round(sum(e["seconds"] for e in p.jload("shots/montage.json", []) or []), 1),
-                        "bars": _montage_bars(p)}
+                        "bars": _montage_bars(p), **_montage_cut_info(p)}
             if ENGINE.is_montage(p) else None,
             "stages": engine.STAGES,
             "has_audio": (p.dir / "audio/song.wav").exists(),
@@ -350,6 +350,41 @@ def _montage_bars(p):
     beats = p.jload("analysis/beats.json") or {}
     names = {s["index"]: s["name"] for s in beats.get("sections", [])}
     return [[b["index"], round(b["start"], 2), names.get(b.get("section_index"), "")] for b in beats.get("bars", [])]
+
+
+def _montage_cut_info(p):
+    """Per-section cut settings and the current cut, for the page's cut editor."""
+    beats = p.jload("analysis/beats.json")
+    if not beats:
+        return {}
+    cut = (p.load().get("montage") or {}).get("cut") or {}
+    keys = {s["id"]: s.get("key") for s in ENGINE.shots(p)}
+    return {"plan": montage.section_plan(beats, ENGINE.bar_range(p, beats), cut),
+            "timeline": [[keys.get(e["id"]) or e["id"], e["start"], e["seconds"], bool(e.get("hold"))]
+                         for e in p.jload("shots/montage.json", []) or []],
+            "every": list(montage.EVERY)}
+
+
+@app.post("/api/projects/{pid}/montage/cut")
+def montage_cut(pid: str, sections: dict = Body(..., embed=True)):
+    """Character montage: per-section cut density / speed-up / pinned character. Only the cut is redone (a few
+    seconds, no GPU), so it runs here instead of waiting in the GPU queue; the final cut goes back to pending."""
+    p = proj(pid)
+    if not ENGINE.is_montage(p):
+        raise HTTPException(400, "not a character montage")
+    if jobs_for(pid):
+        raise HTTPException(409, "this MV has a job running or queued: wait until it finishes")
+    beats = p.jload("analysis/beats.json")
+    if not beats:
+        raise HTTPException(400, "analyse the song first")
+    cut = montage.clean_cut(sections, beats["sections"])
+    keys = {s.get("key") for s in ENGINE.shots(p)}
+    for v in cut.values():
+        if v.get("pin") and v["pin"] not in keys:
+            raise HTTPException(400, "unknown character")
+    p.update(lambda st: st.__setitem__("montage", {**(st.get("montage") or {}), "cut": cut}))
+    ENGINE.task_montage_recut(p)
+    return {"ok": True, "cuts": len(p.jload("shots/montage.json", []) or [])}
 
 
 @app.post("/api/projects/{pid}/montage/opts")
