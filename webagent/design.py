@@ -27,7 +27,8 @@ NH_DUO = ", framed so both are fully visible and sharp"
 # sword or walks (Over the Ridge: "empty hands" next to "holding the cyan blade", "mouth clearly visible" on a
 # full-face helmet - QC failed the helmet; "very little hand movement" under a sword fight)
 HELD = re.compile(r"\b(hold|holds|holding|held|grip\w*|wield\w*|blade|sword|staff|spear|weapon\w*|hilt|gun|rifle|"
-                  r"shield|bow|axe|knife|dagger|touch\w*|palm|fist|strik\w*|swing\w*|parr\w*|block\w*|"
+                  r"shield|bow|axe|knife|dagger|touch\w*|palm|fist|strik\w*|swing\w*|parr\w*|block\w*|pistol|handgun|"
+                  r"launcher|cola|bottle|cup|"
                   r"fight\w*|clash\w*)\b", re.I)
 MOVES = re.compile(r"\b(walk\w*|step\w*|strik\w*|swing\w*|spin\w*|leap\w*|jump\w*|run\w*|fight\w*|push\w*|"
                    r"circl\w*|lung\w*|charg\w*|climb\w*|kneel\w*|rise\w*|rises|dodg\w*|retreat\w*|back\w* away)\b",
@@ -36,7 +37,7 @@ FACE_HIDDEN = re.compile(r"\b(full[- ]face helmet|helmet|visor|mask\w*|hood cove
 # a fight: the duo template's "faces still turned toward the camera" / "clear space between them" / "waist up" made
 # Over the Ridge's sword fights look like two people posing and slapping at each other (user: "像小学生互殴")
 FIGHT = re.compile(r"\b(fight\w*|strik\w*|swing\w*|slash\w*|parr\w*|clash\w*|duel\w*|lung\w*|thrust\w*|"
-                   r"attack\w*|jab\w*|trad\w* blows|combat|spar\w*|cut\w*|guard\w*|knocks? the)\b", re.I)
+                   r"attack\w*|jab\w*|trad\w* blows|combat|sparr\w*|cut\w*|guard\w*|knocks? the)\b", re.I)
 # "fast, full swings" made the second version flail (user: "打斗不要乱挥", 转圈, weapons changing shape, one-handed)
 FIGHT_FRAME = (", both hands gripping the weapon, a disciplined fighting stance, weight low, legs in a wide stance, "
                "each weapon keeps its exact shape and colour")
@@ -50,6 +51,41 @@ SOLO_FIGHT_MOTION = (", a slow, deliberate solo weapon form, alone in the frame 
                      "stays one solid straight shape with the same length and colour in every frame, crisp and sharp")
 
 
+# gunfights (Cyber City Nights): the sword wording ("two-handed sword fighting", "sparks where the weapons meet") is
+# wrong for guns; only a member who holds a gun gets the gun stance (a bystander hit by gunfire does not)
+GUN = re.compile(r"\b(handgun|pistol|rifle|machine gun|minigun|gun|rocket launcher|launcher|bazooka)s?\b", re.I)
+GUN_FRAME = ", the gun held firmly and aimed, a steady shooting stance, each gun keeps its exact shape"
+# holding a gun is not shooting it: drawing / reloading shots must not get muzzle flashes (user: take cover and draw
+# first, then fire)
+GUN_HOLD = ", the gun held firmly in hand, each gun keeps its exact shape"
+GUN_HOLD_MOTION = ", the gun stays firmly in hand and keeps its exact shape"
+SHOOT = re.compile(r"\b(fir(e|es|ed|ing)|shoot\w*|shots?|crossfire)\b", re.I)
+GUN_MOTION = (", a controlled cinematic gunfight: the guns stay firmly in hand and keep their exact shape, bright "
+              "muzzle flashes and glowing tracer rounds, sparks where the bullets hit, no wild flailing, no spinning "
+              "around")
+# a rocket launcher fires one rocket, not a stream: GUN_MOTION's "muzzle flashes and tracer rounds" made LTX fire the
+# launcher again and again (Cyber City s030, user: "can a rocket launcher fire continuously?")
+LAUNCHER = re.compile(r"\b(rocket launcher|launcher|bazooka)s?\b", re.I)
+ROCKET_MOTION = (", one single rocket fired only once, a heavy recoil and a cloud of backblast smoke, then the "
+                 "launcher stays still and keeps its exact shape")
+# someone who is not a member but must be in the frame (the little girl running past): the solo lock names them
+EXTRA = re.compile(r"\b(little girl|little boy|young girl|young boy|small child|child|kid|bystander|passer-?by)\b",
+                   re.I)
+
+
+def armed(r):
+    return bool(GUN.search(" ".join([r.get("action") or "", r.get("motion") or ""])))
+
+
+def shooting(r):
+    return bool(SHOOT.search(" ".join([r.get("action") or "", r.get("motion") or ""])))
+
+
+def extra(r):
+    m = EXTRA.search(r.get("action") or "")
+    return m.group(1).lower() if m else ""
+
+
 def _looks(r, members_info):
     return " ".join((members_info.get(m) or {}).get("look", "") for m in r.get("members") or [])
 
@@ -60,7 +96,7 @@ def handles_props(r, members_info):
 
 
 def fights(r):
-    return bool(FIGHT.search(" ".join([r.get("action") or "", r.get("motion") or ""])))
+    return armed(r) or bool(FIGHT.search(" ".join([r.get("action") or "", r.get("motion") or ""])))
 
 
 def moves_around(r):
@@ -71,7 +107,9 @@ def person_tail(r, members_info, close, duo=False):
     """Framing words for people: no "empty hands" when they hold something, no "mouth clearly visible" unless they
     sing (lip sync) and their face is not hidden under a helmet or mask."""
     held = handles_props(r, members_info)
-    parts = ["framed from the chest up" if close else "framed from the waist up"]
+    # a wide shot shows the whole body (it used to say "waist up" whatever the size)
+    parts = ["framed from the chest up" if close else "the whole body visible from head to feet"
+             if r.get("size") == "wide" else "framed from the waist up"]
     if not held:
         parts += ["hands out of frame"] if close else ["arms relaxed", "empty hands"]
     parts.append("no microphones" if duo else "no microphone")
@@ -188,7 +226,7 @@ def _layout(r, members_info, back=False):
 
 
 def _gaze(r):
-    if re.search(r"\b(look|looking|gaz|glanc|eyes|stare|staring)", r["action"], re.I):
+    if re.search(r"\b(look|looking|gaz|glanc|eyes|stare|staring|watch\w*)", r["action"], re.I):
         return ""   # the action already says where they look
     g = r.get("gaze", "camera")
     if r["kind"] == "duo" and fights(r):
@@ -766,9 +804,12 @@ def frame_prompt(r, lights, members_info, vmode="stage"):
         where = ("in the location" if story else STAGE_OBJ if nat == "object" else STAGE_SOLO.format(p=pron, o=obj))
         gaze = "" if nat == "object" else _gaze(r)
         if fights(r):   # no "looking out at the crowd" in a sword fight: the opponent is just off screen
-            gaze = ("" if "{" in gaze or not gaze else ", eyes fixed on an opponent just outside the frame") + FIGHT_FRAME
-        return (f"{action}{gaze}, {_angle(r, story)}, {where}, {light}{tail}, "
+            gaze = (("" if "{" in gaze or not gaze else ", eyes fixed on an opponent just outside the frame") +
+                    ((GUN_FRAME if shooting(r) else GUN_HOLD) if armed(r) else FIGHT_FRAME))
+        x = extra(r)
+        lock = (f"{{{one}}} and the {x} are the only two people in the frame" if x else
                 f"{{{one}}} is the only {'person' if nat == 'person' else 'character'} in the frame")
+        return f"{action}{gaze}, {_angle(r, story)}, {where}, {light}{tail}, {lock}"
     if k == "duo":
         a, b = r["members"][:2]
         people = all(nature(members_info.get(x)) == "person" for x in (a, b))
@@ -779,7 +820,8 @@ def frame_prompt(r, lights, members_info, vmode="stage"):
         tail = person_tail(r, members_info, False, duo=True) if people else NH_DUO
         if fight and r["size"] == "wide":
             tail = tail.replace("framed from the waist up", "both whole bodies visible from head to feet")
-        return (f"{action}{_layout(r, members_info)}{_gaze(r)}{FIGHT_FRAME if fight else ''}, {_angle(r, story)}, "
+        ff = ((GUN_FRAME if shooting(r) else GUN_HOLD) if armed(r) else FIGHT_FRAME) if fight else ""
+        return (f"{action}{_layout(r, members_info)}{_gaze(r)}{ff}, {_angle(r, story)}, "
                 f"{where}, {light}{tail}, exactly two {'people' if people else 'characters'} in the frame, "
                 + ("two separate bodies" if fight else "two separate bodies with clear space between them"))
     if k == "stage_wide" and story:
@@ -811,7 +853,13 @@ def motion_prompt(r, members_info, vmode="stage"):
     k = r["kind"]
     nats = [nature(members_info.get(x)) for x in r["members"]]
     if fights(r) and k in ("solo", "duo"):
-        m = m.rstrip(" .") + (FIGHT_MOTION if k == "duo" else SOLO_FIGHT_MOTION)
+        if armed(r):
+            fire = (ROCKET_MOTION if LAUNCHER.search(" ".join([r.get("action") or "", r.get("motion") or ""]))
+                    else GUN_MOTION)
+            m = m.rstrip(" .") + (fire if shooting(r) else GUN_HOLD_MOTION) + \
+                ("" if k == "duo" or extra(r) else ", nobody else enters the frame")
+        else:
+            m = m.rstrip(" .") + (FIGHT_MOTION if k == "duo" else SOLO_FIGHT_MOTION)
     if k == "solo" and nats and nats[0] != "person":
         n = members_info.get(r["members"][0], {}).get("noun") or "character"
         return m + (", it moves all by itself" if nats[0] == "object" else f", natural {n} movement")

@@ -334,3 +334,11 @@ label.btn.disabled { opacity: .5; pointer-events: none; }
 .take audio { grid-column: 1 / -1; width: 100%; height: 32px; }
 .take.on { border-color: var(--accent, #7aa2ff); }
 .take button, .take .pill { justify-self: start; }
+/* video remake */
+.rmcard { text-decoration:none; color:inherit; } .rmcard.on { outline:2px solid var(--accent); }
+.rmkeys { display:flex; flex-wrap:wrap; gap:8px; } .rmkeys figure { margin:0; }
+.rmkeys img { height:150px; width:auto; border-radius:8px; cursor:pointer; border:2px solid transparent; }
+.rmkeys img.on { border-color:var(--accent); } .rmkeys img.dim { opacity:.6; cursor:default; }
+.rmref { gap:10px; } .rmref figure { margin:0; } .rmref img { height:160px; border-radius:8px; }
+.rmout { margin:8px 0 14px; } .rmout video, video.rmsrc { width:100%; max-width:960px; border-radius:8px; background:#000; }
+#rmdetail textarea { width:100%; }

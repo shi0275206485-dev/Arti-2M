@@ -4,6 +4,32 @@ let LANG = "zh";
 try { LANG = localStorage.getItem("mv_lang") === "en" ? "en" : "zh"; } catch (e) { /* storage blocked */ }
 
 const EN = {
+  // video remake
+  "视频改编": "Video remake", "上传视频": "Upload a video", "视频": "Video", "可选": "Optional",
+  "上传一段视频，换成另一种画风，或把里面的人换成角色库里的角色。动作、镜头运动和构图跟原视频一样，原声保留。": "Upload a video and get it back in another art style, or with a person replaced by a character from the cast library. Motion, camera moves and framing follow the original; the original sound is kept.",
+  "上传并开始": "Upload and start", "换画风：先画 3 张关键帧让你挑，再生成视频。换人物（只换人）：整理好视频后直接可以生成。": "New style: 3 keyframes to pick from first, then the video. Replace a person (person only): ready to render once the video is prepared.",
+  "要做什么": "What to do", "换画风": "New art style", "换人物": "Replace a person", "换成": "Replace with", "替换谁": "Who to replace",
+  "角色库是空的：先去": "The cast library is empty: first go to the", "新建一个角色": "and make a character",
+  "英文描述，例如：the woman in the white jacket（留空 = 画面里的人）": "In English, e.g. the woman in the white jacket (empty = the person in the video)",
+  "方式": "Method", "只换人，其余保持原视频（SCAIL-2）": "Only the person; the rest stays as filmed (SCAIL-2)",
+  "整个画面重画，可同时换画风（LTX）": "Redraw the whole frame, optionally in a new style (LTX)",
+  "画风": "Style", "不换画风": "Keep the style", "— 用下面自己写的": "— use my own words below", "自己写画风": "Your own style",
+  "可选，英文更好，例如：a Studio Ghibli style hand-painted animation（写了就不用上面的预设）": "Optional, English works best, e.g. a hand-painted animation with watercolour backgrounds (overrides the preset)",
+  "用哪一段": "Which part", "到结尾": "to the end", "秒": "s", "最长 {0} 秒": "{0} s max",
+  "排队中（等显卡）…": "Queued (waiting for the GPU)…", "处理中…": "Working…", "选一张关键帧": "Pick a keyframe", "可以开始生成": "Ready to render",
+  "完成": "Done", "出错了": "Error", "整理视频": "preparing the video", "画关键帧": "drawing keyframes", "生成视频": "rendering the video",
+  "{0} 个成片": "{0} result(s)", "还没有改编过的视频。": "No remakes yet.",
+  "{0} 秒视频，分 {1} 段生成，约 {2} 分钟": "{0} s of video in {1} chunk(s), about {2} min",
+  "关键帧（第一帧重画后的样子，视频从它开始）": "Keyframes (the first frame redrawn; the video starts from it)", "原视频第一帧": "First frame of the original",
+  "再出 3 张": "3 more", "全部重画": "Redraw all", "换成这个角色": "Becomes this character",
+  "原视频 {0}×{1} → 生成 {2}×{3}，{4} 秒": "Original {0}×{1} → rendered at {2}×{3}, {4} s", "设置": "Settings", "保存设置": "Save settings",
+  "改了用哪一段会重新整理视频；改了画风或角色会重新画关键帧": "A new range prepares the video again; a new style or character draws new keyframes",
+  "提示词": "Prompt", "留空：生成时由模型看视频写（画风 + 画面里发生的事）": "Empty: written by the model from the video when rendering (the style + what happens)",
+  "再生成一版": "Render another version", "开始生成": "Render", "成片": "Results", "用时 {0} 分钟": "took {0} min", "下载": "Download",
+  "原视频（整理后）": "Original (prepared)", "删除这个改编视频？文件夹会移到 trash/remakes/。": "Delete this remake? The folder is moved to trash/remakes/.",
+  "先选一个视频文件": "Choose a video file first", "先在角色库里建一个角色": "Make a character in the cast library first",
+  "动漫": "Anime", "3D 动画": "3D animation", "水彩": "Watercolour", "油画": "Oil painting", "黏土动画": "Claymation", "铅笔素描": "Pencil sketch",
+  "浮世绘": "Ukiyo-e", "赛博朋克": "Cyberpunk", "像素风": "Pixel art", "写实电影": "Cinematic photo",
   // sample remix
   "采样 Remix": "Sample remix",
   "Remix 一段音频": "Remix a recording",

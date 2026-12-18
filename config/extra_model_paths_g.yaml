@@ -10,3 +10,4 @@ ai_mv_g:
   latent_upscale_models: latent_upscale_models/
   upscale_models: upscale_models/
   model_patches: model_patches/
+  clip_vision: clip_vision/

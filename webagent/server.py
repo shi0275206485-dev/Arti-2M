@@ -6,10 +6,10 @@ import sys
 import time
 from pathlib import Path
 
-from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse
 
-from . import brain, cast, design, engine, llm_local, models, montage, publish, studio, vj, workflows
+from . import brain, cast, design, engine, llm_local, models, montage, publish, remake, studio, vj, workflows
 
 sys.path.insert(0, str(engine.SCRIPTS))
 import spotify_genres  # noqa: E402
@@ -682,6 +682,146 @@ def llm_unload():
         return llm_local._req("/v1/unload", {"model_path": cfg["model"], "force_cancel_active": True}, timeout=120)
     except RuntimeError as e:
         raise HTTPException(502, str(e))
+
+
+# ---------- video remakes: an uploaded video redrawn in another style / with a cast member (webagent/remake.py)
+
+def _remake(rid):
+    try:
+        r = remake.get(rid)
+    except ValueError:
+        raise HTTPException(400, "bad remake id")
+    if not r:
+        raise HTTPException(404, "no such remake")
+    return r
+
+
+def _remake_idle(rid):
+    if jobs_for(f"remake:{rid}"):
+        raise HTTPException(409, "this video already has a job in the GPU queue")
+
+
+@app.get("/api/remakes")
+def remake_list():
+    return {"remakes": remake.list_remakes(),
+            "styles": [{"id": k, "name": v[0]} for k, v in remake.STYLES.items()],
+            "max_seconds": remake.MAX_SECONDS}
+
+
+@app.get("/api/remakes/{rid}")
+def remake_one(rid: str):
+    r = _remake(rid)
+    r["log"] = remake.log_tail(rid)
+    r["busy"] = bool(jobs_for(f"remake:{rid}"))
+    return r
+
+
+@app.post("/api/remakes/new")
+async def remake_new(request: Request, name: str = "video.mp4", title: str = "", mode: str = "style",
+                     style: str = "", style_text: str = "", engine_: str = Query("scail", alias="engine"),
+                     cast_id: str = "", target: str = "", start: float = 0, end: float = 0):
+    """The video file is the request body. Saved as remakes/<id>/source.<ext>, then the prep job is queued."""
+    ext = Path(name).suffix.lower()
+    if ext not in remake.VIDEO_EXT:
+        raise HTTPException(400, "upload a video file (mp4 / mov / webm / mkv / m4v / avi)")
+    if mode == "replace" and not _cast_ok(cast_id):
+        raise HTTPException(400, "pick a character from the cast library")
+    r = remake.create(title or Path(name).stem, ext, {"mode": mode, "style": style, "style_text": style_text,
+                                                       "engine": engine_, "cast_id": cast_id, "target": target,
+                                                       "start": start, "end": end})
+    size = 0
+    try:
+        with open(remake.source_path(r), "wb") as f:
+            async for chunk in request.stream():
+                size += len(chunk)
+                if size > 2 * 1024 ** 3:
+                    raise HTTPException(413, "video too large (2 GB max)")
+                f.write(chunk)
+        if not size:
+            raise HTTPException(400, "no video")
+    except BaseException:
+        remake.delete(r["id"])
+        raise
+    ENGINE.submit(f"remake:{r['id']}", "prep")
+    return r
+
+
+@app.post("/api/remakes/{rid}/edit")
+def remake_edit(rid: str, opts: dict = Body(...)):
+    """Change style / character / range / prompt. A new range or engine re-preps; a new look makes new keyframes."""
+    r = _remake(rid)
+    _remake_idle(rid)
+    o = remake.clean_opts({**r, **{k: v for k, v in opts.items() if k != "prompt"}})
+    if o["mode"] == "replace" and not _cast_ok(o["cast_id"]):
+        raise HTTPException(400, "pick a character from the cast library")
+    reprep = (o["start"], o["end"], o["engine"]) != (r["start"], r["end"], r["engine"])
+    relook = any(o[k] != r.get(k) for k in ("style", "style_text", "cast_id", "target", "mode"))
+    j = remake.Job(rid)
+    prompt = (opts.get("prompt") or "").strip()[:2000] if "prompt" in opts else r.get("prompt", "")
+    if relook and "prompt" not in opts:
+        prompt = ""   # written again from the new look
+    j.set(**o, prompt=prompt)
+    if reprep:
+        j.set(status="queued", msg="", stage="prep")
+        ENGINE.submit(f"remake:{rid}", "prep")
+    elif relook and o["engine"] == "ltx":
+        j.set(status="queued", msg="", stage="keys")
+        ENGINE.submit(f"remake:{rid}", "keys")
+    elif relook and o["engine"] == "scail":
+        j.set(status="queued", msg="", stage="prep")
+        ENGINE.submit(f"remake:{rid}", "prep")
+    return remake.get(rid)
+
+
+@app.post("/api/remakes/{rid}/keys")
+def remake_keys(rid: str, more: bool = Body(False, embed=True)):
+    r = _remake(rid)
+    _remake_idle(rid)
+    if r["engine"] != "ltx" or not r.get("meta"):
+        raise HTTPException(400, "no keyframes for this video")
+    remake.Job(rid).set(status="queued", msg="", stage="keys")
+    ENGINE.submit(f"remake:{rid}", "keys", more=more)
+    return {"ok": True}
+
+
+@app.post("/api/remakes/{rid}/pick")
+def remake_pick(rid: str, k: int = Body(..., embed=True)):
+    r = _remake(rid)
+    _remake_idle(rid)
+    if k not in r["keys"]:
+        raise HTTPException(400, "no such keyframe")
+    return remake.Job(rid).set(key=k, status="ready" if r["status"] in ("pick", "ready", "done", "error") else r["status"])
+
+
+@app.post("/api/remakes/{rid}/render")
+def remake_render(rid: str):
+    r = _remake(rid)
+    _remake_idle(rid)
+    if not r.get("meta"):
+        raise HTTPException(400, "the video is not prepared yet")
+    if r["engine"] == "ltx" and r.get("key") is None:
+        raise HTTPException(400, "pick a keyframe first")
+    remake.Job(rid).set(status="queued", msg="", stage="render")
+    ENGINE.submit(f"remake:{rid}", "render")
+    return {"ok": True}
+
+
+@app.post("/api/remakes/{rid}/delete")
+def remake_delete(rid: str):
+    _remake(rid)
+    _remake_idle(rid)
+    remake.delete(rid)
+    return {"ok": True}
+
+
+@app.get("/remakefiles/{rid}/{path:path}")
+def remake_file(rid: str, path: str):
+    _remake(rid)
+    d = remake._dir(rid).resolve()
+    f = (d / path).resolve()
+    if d not in f.parents or not f.is_file() or f.suffix.lower() not in (".png", ".jpg", ".mp4", ".m4a"):
+        raise HTTPException(404)
+    return FileResponse(f, headers={"Cache-Control": "no-cache"})
 
 
 # ---------- cast library (members reused across MVs)

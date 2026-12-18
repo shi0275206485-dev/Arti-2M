@@ -21,7 +21,7 @@ from pathlib import Path
 
 import psutil
 
-from . import brain, cast, design, llm_local, models, montage, studio, vj
+from . import brain, cast, design, llm_local, models, montage, remake, studio, vj
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -42,7 +42,7 @@ QC_GIVE_UP = 3            # consecutive QC errors after which the round stops (t
 # MiniMax H3 needs ~20GB: a library entry may set "min_free_ram_gb"). Below this the job pauses (needs user)
 # instead of running into Claude Code / Windows killing processes when memory runs out.
 RAM_FRAMES_GB = 10
-SIDE_JOBS = ("song:", "cast:", "model:")   # queue targets that are not MV projects
+SIDE_JOBS = ("song:", "cast:", "model:", "remake:")   # queue targets that are not MV projects
 RAM_VIDEOS_GB = 16
 RAM_LOW_GB = 2.5     # logged once per run when free RAM falls below this while a script runs
 # Creation options (project st["opts"]): video mode, style preset, aspect ratio, part of the song.
@@ -444,6 +444,9 @@ class Engine:
             if pid.startswith("model:"):
                 self._model_job(pid[6:], task, kw)
                 continue
+            if pid.startswith("remake:"):
+                self._remake_job(pid[7:], task, kw)
+                continue
             p = Project(pid)
             llm_local.LOG = p.log   # local-LLM load/unload messages go to this job's log
             try:
@@ -527,6 +530,114 @@ class Engine:
                                  "--workflow", ROOT / "workflows/qwen21_t2i_api.json", "--seed-base", 10 + 7 * c["gens"]])
         d.set(status="pick", gens=c["gens"] + 1)
         d.log("portraits ready: pick one")
+
+    # -------- video remakes (remakes/<id>/, see webagent/remake.py and scripts/v2v.py)
+    def _remake_job(self, rid, task, kw):
+        try:
+            j = remake.Job(rid)
+            if not j.load():
+                return   # deleted while queued
+        except ValueError:
+            return
+        llm_local.LOG = j.log
+        try:
+            getattr(self, "remake_" + task)(j, **kw)
+        except Cancelled:
+            j.log(f"{task}: cancelled")
+            j.set(status="error", msg="cancelled")
+        except Exception as e:
+            j.log(f"{task}: ERROR {e}\n{traceback.format_exc()}")
+            j.set(status="error", msg=str(e)[:500])
+        finally:
+            self.current = None
+            self.proc = None
+
+    def remake_member(self, r):
+        if r["mode"] != "replace":
+            return None
+        m = cast.get(r.get("cast_id") or "") if r.get("cast_id") else None
+        if not m or not cast.ref_path(m["id"]).exists():
+            raise RuntimeError("pick a character from the cast library first")
+        return m
+
+    def remake_prep(self, j, keys=True):
+        """Size the upload (prep/), then the keyframes to pick from (LTX), or straight to 'ready' (SCAIL)."""
+        r = j.set(status="running", msg="", stage="prep")
+        member = self.remake_member(r)
+        self.sh(j, [SCRIPTS / "v2v.py", "prep", "--src", r["source"], "--mode",
+                    "replace" if r["engine"] == "scail" else "style", "--start", r["start"], "--end", r["end"]])
+        if r["engine"] == "scail":
+            shutil.copy(cast.ref_path(member["id"]), j.dir / "ref.png")
+            j.set(status="ready", stage="", key=None)
+            j.log("ready: press render")
+            return
+        if keys:
+            self.remake_keys(j)
+
+    def remake_keys(self, j, more=False):
+        """3 keyframes: the first source frame redrawn by Qwen edit (style, or the person swapped in)."""
+        r = j.set(status="running", msg="", stage="keys")
+        member = self.remake_member(r)
+        (j.dir / "key_prompt.txt").write_text(remake.key_prompt(r, member), encoding="utf-8")
+        args = [SCRIPTS / "v2v.py", "key", "--prompt-file", "key_prompt.txt", "--n", 3,
+                "--start", len(r["keys"]) if more else 0, "--seed-base", 10 + 7 * r.get("key_gens", 0)]
+        if member:
+            shutil.copy(cast.ref_path(member["id"]), j.dir / "ref.png")
+            args += ["--ref", "ref.png"]
+        if not more:
+            for f in (j.dir / "keys").glob("key*.png"):
+                f.unlink()
+        self.need_ram(j, RAM_FRAMES_GB, "keyframes")
+        self._comfy_side_job(j, args)
+        j.set(status="pick", stage="", key=None, key_gens=r.get("key_gens", 0) + 1)
+        j.log("keyframes ready: pick one")
+
+    def remake_render(self, j):
+        r = j.set(status="running", msg="", stage="render")
+        member = self.remake_member(r)
+        meta = r.get("meta") or {}
+        frames = [j.dir / "prep/first.png"]
+        if meta.get("frames"):   # middle and last frame for the description
+            n = meta["frames"]
+            for k, at in (("third", n // 3), ("two_thirds", 2 * n // 3), ("last", n - 1)):
+                f = j.dir / f"prep/{k}.png"
+                if not f.exists():
+                    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", j.dir / "prep/src.mp4", "-vf",
+                                    f"select=eq(n\\,{at})", "-frames:v", "1", f], capture_output=True)
+                if f.exists():
+                    frames.append(f)
+        if not r.get("prompt"):   # the user may have written / edited it
+            who = (r.get("target") or "the main person") if member else ""
+            try:
+                desc = brain.remake_describe(frames, who)
+            except Exception as e:
+                j.log(f"description: model unavailable ({str(e)[:150]}); using the style words only")
+                desc = ""
+            r = j.set(prompt=remake.video_prompt(r, desc, member))
+        j.log(f"prompt: {r['prompt']}")
+        (j.dir / "prompt.txt").write_text(r["prompt"], encoding="utf-8")
+        seed = 42 + 7 * r.get("render_gens", 0)
+        if r["engine"] == "scail":
+            args = [SCRIPTS / "v2v.py", "replace", "--ref", "ref.png", "--prompt-file", "prompt.txt",
+                    "--target", r.get("target") or "person", "--seed", seed,
+                    "--ref-target", "human" if (member.get("category") or "human") in ("human", "cartoon")
+                    else (member.get("noun") or "character")]
+        else:
+            if r.get("key") is None:
+                raise RuntimeError("pick a keyframe first")
+            args = [SCRIPTS / "v2v.py", "style", "--key", f"keys/key{r['key']}.png", "--prompt-file", "prompt.txt",
+                    "--seed", seed]
+        self.need_ram(j, RAM_VIDEOS_GB, "video remake")
+        before = {p.name for p in (j.dir / "out").glob("*.mp4")} if (j.dir / "out").exists() else set()
+        t0 = time.time()
+        self._comfy_side_job(j, args)
+        new = [p for p in (j.dir / "out").glob("*.mp4") if p.name not in before] or \
+            sorted((j.dir / "out").glob("*.mp4"), key=lambda p: p.stat().st_mtime)[-1:]
+        outs = [o for o in r.get("outputs", []) if o["file"] != f"out/{new[0].name}"]
+        outs.append({"file": f"out/{new[0].name}", "t": time.time(), "engine": r["engine"], "key": r.get("key"),
+                     "prompt": r["prompt"], "secs": round(time.time() - t0)})
+        j.set(status="done", stage="", outputs=outs, render_gens=r.get("render_gens", 0) + 1)
+        j.log(f"done: out/{new[0].name} ({round(time.time() - t0)}s)")
 
     # -------- 3D models from a description (models/gen_*/, see webagent/models.py)
     def _model_job(self, mid, task, kw):

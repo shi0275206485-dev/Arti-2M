@@ -1,8 +1,9 @@
 // Page router + bottom player. Routes are URL hashes so the browser's back button works:
 //   #create (music maker)  #library (music lib)  #song/<id>  #mv (MV maker)  #mvlib (MV lib)  #mv/<projectId>  #cast
+//   #remake, #remake/<id> (video remake)
 //   #vj (VJ maker)  #vjlib (VJ lib)  #vj/<projectId> (a VJ project: same project page)  #models (3D models)  #settings
 // `tab` (used by app.js / studio.js polling) is "music" on a song page, "mv" on a project page, else the page name.
-const PAGES = ["create", "library", "song", "mv", "mvlib", "project", "cast", "vj", "vjlib", "models", "settings"];
+const PAGES = ["create", "library", "song", "mv", "mvlib", "project", "cast", "remake", "vj", "vjlib", "models", "settings"];
 const NAV_OF = { song: "library", project: "mvlib" };
 let page = "create";
 
@@ -28,6 +29,7 @@ function route() {
   if (page === "mv" || page === "vj") refreshSongs().catch(() => {});
   if (page === "models" || page === "vj") loadModels();
   if (page === "mv" || page === "cast") refreshCast().catch(() => {});
+  if (page === "remake") routeRemake(id);
   if (page === "settings") { loadLlm().catch(() => {}); loadYoutube().catch(() => {}); }
   $("#main").scrollTop = 0;
 }

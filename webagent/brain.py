@@ -1121,6 +1121,24 @@ def portrait_facing(image):
                  max_tokens=4000, task="qc").get("facing")
 
 
+REMAKE_SCHEMA = _obj({"desc": S})
+
+
+def remake_describe(frames, who=""):
+    """What happens in an uploaded video (a few frames in order), for the prompt that redraws it. `who`: the person
+    being replaced, to be called "the character" (their new look is added by the caller)."""
+    content = [_image_block(f, 640) for f in frames] + [{"type": "text", "text": (
+        "These are frames from one video, evenly spaced in time, in order (the first is the start, the last is the end). Describe it for a video model that will "
+        "redraw it: in 2-4 plain English sentences say who is in it and where they are in the frame, what they do "
+        "from start to end, the setting, and how the camera moves (static, pan, push in, handheld...). Describe "
+        "only what is visible; no art-style words (the style is given separately), no colours of the lighting "
+        "grade, no text, no names." +
+        (f" The person \"{who}\" will be replaced by another character: call them \"the character\" and do not "
+         "describe their face, hair or clothes." if who else ""))}]
+    return _call("You describe videos precisely and briefly.", content, REMAKE_SCHEMA, effort="low",
+                 max_tokens=4000, task="qc").get("desc", "")
+
+
 def pick_reference(look, paths):
     content = []
     for i, p in enumerate(paths):
