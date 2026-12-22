@@ -426,8 +426,9 @@ const EN = {
   "镜头": "Shot", "小节": "Bars", "时长": "Length", "景别": "Framing", "口型": "Lip-sync", "首帧": "First frame", "运动": "Motion",
   "重新设计全部分镜？": "Redesign all shots?", "重新设计分镜": "Redesign shots",
   // frames / videos
-  "{0}/{1} 已生成 · 质检未通过 {2} · 点击镜头可改提示词并单独重做":
-    "{0}/{1} generated · {2} failed QC · click a shot to edit its prompt and redo it",
+  "{0}/{1} 已生成 · 需要你看 {2} · 点击镜头可改提示词并单独重做":
+    "{0}/{1} generated · {2} need your look · click a shot to edit its prompt and redo it",
+  "需要你看": "Needs your look", "有备注": "notes", "质检备注（不影响通过）：{0}": "QC notes (not a failure): {0}",
   "空镜": "no people", "按小节时间轴把所有片段拼接成片。": "Cuts all clips together on the bar timeline.",
   "下载 {0}": "Download {0}", "重新拼接": "Re-assemble",
   // shot modal
@@ -511,7 +512,12 @@ const EN = {
   "已应用，正在更新镜头表…": "Applied, updating the shot list…",
   // creation options
   "画风": "Look", "画幅": "Aspect", "范围": "Range",
-  "镜头节奏": "Shot pacing", "按节拍快切": "Cut on the beat", "按剧本长镜头": "Long takes by the script",
+  "视频模型": "Video model",
+  "Wan2.2：运镜和方位更稳，但慢；人物镜头不喂伴奏、没有尾帧锚定。唱歌镜头仍用 LTX-2.3 对口型。":
+    "Wan2.2: steadier camera and directions, but slow; no instrumental feed or end-frame anchoring for people. Singing shots still use LTX-2.3 lip sync.",
+  "只影响不唱歌的镜头；唱歌镜头用 LTX-2.3 对口型。建好后也可在项目页「工作流」里改。":
+    "Only affects shots without singing; singing shots use LTX-2.3 lip sync. Can be changed later under Workflows on the project page.",
+  "镜头节奏": "Shot pacing","按节拍快切": "Cut on the beat", "按剧本长镜头": "Long takes by the script",
   "按节拍快切（每镜头 1–2 小节）": "Cut on the beat (1–2 bars per shot)", "按剧本长镜头（每镜头 7–14 秒）": "Long takes by the script (7–14 s per shot)",
   "长镜头：镜头少、每个镜头是一段完整的小情节，自动生成结束姿势图锚定结尾；每个镜头渲染约 5–8 分钟。": "Long takes: fewer shots, each a small complete scene; an end-pose picture is made automatically to anchor its ending. About 5–8 min of rendering per shot.",
   "先只做一段副歌试效果，满意后再做整首。": "Try one chorus first; make the whole song once you like it.",

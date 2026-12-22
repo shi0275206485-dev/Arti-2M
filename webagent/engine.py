@@ -36,7 +36,11 @@ LABELS = {"concept": "Concept & lyrics", "music": "Song", "analysis": "Beat / se
           "videos": "Video clips + QC", "assemble": "Final cut"}
 VJ_LABELS = {**LABELS, "refs": "Members (none in VJ mode)", "design": "VJ plan", "frames": "Preview (skipped)",
              "videos": "Blender render"}
-MAX_QC_RETRIES = 2
+MAX_QC_RETRIES = 1        # one automatic redo; a shot that still fails is left for the user (a new seed rarely helps)
+# Measured, not asked: over 1877 finished clips the vision model called moving clips "a static image" and passed a
+# white-out. Median brightness 0-255 (the only clips over 200 were white-outs) and mean change between 2 fps frames
+# (the calmest real clip had 0.66).
+QC_WHITE, QC_BLACK, QC_STILL = 200, 4, 0.3
 QC_GIVE_UP = 3            # consecutive QC errors after which the round stops (the model is unavailable)
 # Free RAM (GB) wanted before a ComfyUI session starts (machine has 32GB; LTX leaves ~4GB free while rendering,
 # MiniMax H3 needs ~20GB: a library entry may set "min_free_ram_gb"). Below this the job pauses (needs user)
@@ -154,6 +158,28 @@ def positive_fix(fix):
     the word itself pulls the thing into the video."""
     parts = [x.strip() for x in fix.split(",")]
     return ", ".join(x for x in parts if x and not re.match(r"(no|not|without|never|avoid)\b", x, re.I))
+
+
+def measure_clip(clip):
+    """Major defects that can be measured: [(kind, text, prompt fix)]. Empty when ffmpeg cannot read the clip."""
+    w, h = 160, 90
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(clip), "-an", "-vf", f"fps=2,scale={w}:{h},format=gray",
+                          "-f", "rawvideo", "-"], capture_output=True).stdout
+    n = len(raw) // (w * h)
+    if n < 2:
+        return []
+    import numpy as np
+    a = np.frombuffer(raw[:n * w * h], np.uint8).reshape(n, -1).astype(np.int16)
+    light, move = float(np.median(a.mean(1))), float(np.abs(np.diff(a, axis=0)).mean())
+    out = []
+    if light >= QC_WHITE:
+        out.append(("white", f"画面大部分时间过曝发白（亮度 {light:.0f}/255）",
+                    "soft dim light, deep rich colours, the scene stays clearly visible"))
+    elif light <= QC_BLACK:
+        out.append(("black", f"画面几乎全黑（亮度 {light:.0f}/255）", "the scene is clearly lit"))
+    if move < QC_STILL:
+        out.append(("still", f"画面完全静止（变化 {move:.2f}）", "clear continuous motion"))
+    return out
 
 
 class Cancelled(Exception):
@@ -2723,7 +2749,7 @@ class Engine:
     def sample_clip(self, clip, seconds):
         tmp = Path(tempfile.mkdtemp(prefix="mvqc_"))
         out = []
-        for label, f in (("15%", 0.15), ("50%", 0.5), ("90%", 0.9)):
+        for label, f in (("3%", 0.03), ("27%", 0.27), ("50%", 0.5), ("73%", 0.73), ("95%", 0.95)):
             dest = tmp / f"{label[:-1]}.jpg"
             subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{seconds * f:.2f}", "-i", str(clip),
                             "-frames:v", "1", "-vf", "scale=640:-2", str(dest)], check=False)
@@ -2739,9 +2765,19 @@ class Engine:
             f = p.jload("shots/frames/index.json")[s["id"]]["chosen"]
             members = p.jload("shots/members.json").get("members", {}) if (p.dir / "shots/members.json").exists() else {}
             looks = {n: m.get("look") for n, m in members.items() if isinstance(m, dict)} if isinstance(members, dict) else {}
-            return brain.qc_frame(s, p.dir / f, refs, looks)
+            subjects = [str(x) for x in (p.load().get("concept") or {}).get("subjects") or [] if x]
+            return brain.qc_frame(s, p.dir / f, refs, looks, subjects)
         c = p.jload("clips/index.json")[s["id"]]["chosen"]
-        return brain.qc_clip(s, self.sample_clip(p.dir / c, s["seconds"]), refs)
+        frames = self.sample_clip(p.dir / c, s["seconds"])
+        try:
+            r = brain.qc_clip(s, frames, refs)
+            for k, what, fix in measure_clip(p.dir / c):
+                r = dict(r, ok=False, issues=r["issues"] + [what], kinds=r["kinds"] + [k],
+                         fix=", ".join(x for x in (r["fix"], fix) if x))
+            return r
+        finally:
+            if frames:
+                shutil.rmtree(frames[0][1].parent, ignore_errors=True)
 
     def qc_loop(self, p, kind):
         if not brain.ready("qc"):
@@ -2794,6 +2830,8 @@ class Engine:
                 if not r["ok"]:
                     p.log(f"QC {kind} {sid} FAIL: {'; '.join(r['issues'])} | fix: {r['fix']}")
                     failed.append((sid, r))
+                elif r.get("minor"):
+                    p.log(f"QC {kind} {sid} ok, notes: {'; '.join(r['minor'])}")
             if gave_up:
                 checked_now = sum(1 for sid in pending if sid in p.load()["qc"][kind])
                 p.log(f"QC {kind}: stopped after {QC_GIVE_UP} errors in a row - the QC model is not available ({gave_up}). "
@@ -2805,6 +2843,9 @@ class Engine:
                 p.log(f"QC {kind} round {attempt + 1}: {len(pending) - len(failed) - errors}/{len(pending)} passed"
                       + (f", {errors} not checked (QC error; they stay unchecked and are retried next run)" if errors else ""))
             if not failed or attempt == MAX_QC_RETRIES:
+                if failed:
+                    p.log(f"QC {kind}: still not right after {MAX_QC_RETRIES} redo, please look at: "
+                          + ", ".join(sid for sid, _ in failed))
                 break
             # add the suggested fix to the prompt and re-render with a new seed; "redo" marks the shot so a stop
             # during the re-render resumes it instead of treating the failed result as final

@@ -206,6 +206,96 @@
    "frame_multiple": 1,
    "file": "workflows/ltx25_ia2v_api.json",
    "t": 1797202502.8219912
+  },
+  "wan22_i2v_720p": {
+   "role": "i2v",
+   "bind": {
+    "image": [
+     "10",
+     "image"
+    ],
+    "prompt": [
+     "6",
+     "text"
+    ],
+    "seed": [
+     "13",
+     "noise_seed"
+    ],
+    "frames": [
+     "12",
+     "length"
+    ],
+    "width": [
+     "20",
+     "width"
+    ],
+    "height": [
+     "20",
+     "height"
+    ],
+    "output": [
+     "17",
+     "filename_prefix"
+    ]
+   },
+   "fps": 16,
+   "frame_multiple": 4,
+   "file": "workflows/wan22_i2v_api.json",
+   "t": 1797628632.3684428,
+   "chunk_budget": 900,
+   "name": "Wan2.2 图生视频（720p，听方位稳，约 7 分钟/5s，无对口型）",
+   "fixed": {
+    "21": {
+     "megapixels": 0.92
+    }
+   },
+   "est_seconds": 480
+  },
+  "wan22_i2v_480p": {
+   "role": "i2v",
+   "bind": {
+    "image": [
+     "10",
+     "image"
+    ],
+    "prompt": [
+     "6",
+     "text"
+    ],
+    "seed": [
+     "13",
+     "noise_seed"
+    ],
+    "frames": [
+     "12",
+     "length"
+    ],
+    "width": [
+     "20",
+     "width"
+    ],
+    "height": [
+     "20",
+     "height"
+    ],
+    "output": [
+     "17",
+     "filename_prefix"
+    ]
+   },
+   "fps": 16,
+   "frame_multiple": 4,
+   "file": "workflows/wan22_i2v_api.json",
+   "t": 1797628632.3684428,
+   "chunk_budget": 900,
+   "name": "Wan2.2 图生视频（480p 快速，约 3 分钟/6s，成片放大）",
+   "fixed": {
+    "21": {
+     "megapixels": 0.4
+    }
+   },
+   "est_seconds": 200
   }
  }
 }

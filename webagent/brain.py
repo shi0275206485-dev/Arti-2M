@@ -63,10 +63,11 @@ def who(task):
     return "the local model" if llm_local.uses_local(task) else "Claude"
 
 
-def _call(system, content, schema, effort="high", max_tokens=32000, task=None):
+def _call(system, content, schema, effort="high", max_tokens=32000, task=None, thinking=None, seed=None):
     if task and llm_local.uses_local(task):   # settings page: this task runs on the local model (Unsloth Studio)
         try:
-            return llm_local.chat_json(system, content, schema, max_tokens=min(max_tokens, 24000))
+            return llm_local.chat_json(system, content, schema, max_tokens=min(max_tokens, 24000),
+                                       thinking=thinking, seed=seed)
         except llm_local.Unavailable as e:   # Studio down / not loadable: use Claude if a key is set
             if not status()["ok"]:
                 raise
@@ -1151,31 +1152,36 @@ def pick_reference(look, paths):
 
 
 # ---------------------------------------------------------------- QC
-QC_SCHEMA = _obj({"ok": {"type": "boolean"}, "issues": {"type": "array", "items": S}, "fix": S})
-# first frames: the model must list every member's accessories before judging (s050 of Velvet Winter Lights
-# passed with the Santa hat and one antler missing - the old rules only named hair and outfit)
-QC_FRAME_SCHEMA = _obj({"accessories": S, "ok": {"type": "boolean"}, "issues": {"type": "array", "items": S},
-                        "fix": S})
+# 2026-12, user: "it misses the big problems and keeps redoing small ones". Now:
+#  - the main object is looked at blindly (no prompt, no thinking, 3 votes): a mast standing in the open sea with no
+#    boat passed every time the model was told "mast of the sailboat" first. Asking "what is wrong here?" made it find
+#    a fault in every good picture; asking what is there and for a 0-10 score separated them (5/5 bad ones found,
+#    about 4 false alarms in 95 frames of 20 projects);
+#  - people are checked against the references as before;
+#  - only major problems fail a shot. Framing, camera moves and differences from the prompt are notes.
+QC_KINDS = {
+    "body": "deformed or extra hands / fingers / limbs / heads, a melted or distorted face",
+    "extra_person": "a person who has no reason to be there (a crowd in the audience is fine)",
+    "wrong_person": "a member is missing, or has clearly different hair or outfit than the reference portrait, or a "
+                    "non-human member turned into a person",
+    "accessory": "something worn on the head or face in the reference portrait is missing or changed",
+    "text": "large gibberish letters that catch the eye",
+    "morph": "(video) something turns into something else, or pops up or vanishes in the middle of the picture",
+}
+QC_VERDICT_SCHEMA = _obj({
+    "major": {"type": "array", "items": _obj({"kind": {"type": "string", "enum": list(QC_KINDS)}, "what": S})},
+    "minor": {"type": "array", "items": S}, "fix": S})
 
-QC_RULES = """Fail (ok=false) only for clear defects a viewer would notice:
-- deformed or extra hands/fingers/limbs, melted or distorted faces, faces too small/blurred to read in a shot
-  meant to show a face
-- wrong person: a member does not match their reference portrait (hair colour/cut, outfit), or a member is missing,
-  or an extra unexplained person appears (crowd in the audience is fine)
-- missing or changed accessory: anything worn on the head or face in the reference portrait (hat, headband, antlers,
-  ears, crown, glasses, mask, hair clip, earrings that stand out) or a signature prop must be there, complete and
-  the same (both antlers, the hat with its pompom); one missing counts even if the face is right
-- members not standing ON the stage when the shot is supposed to be on stage
-- visible text/letters, faces or people shown on screens/LED walls, microphones
-- non-human members (animals, creatures, objects): judge them by shape, colours, markings and accessories
-  instead of face/hair/outfit; fail if one turns into a person or grows human hands
-- (video) the camera drifts so far that the shot loses its subject, a member walks out of frame, the image
-  blows out to white/black for most of the shot, sudden morphing
-Minor stylistic imperfections are fine. fix: a short phrase to ADD to the prompt that would avoid the defect
-(e.g. "static tripod shot, both stay in place"), or "" when ok. Write the fix in POSITIVE words (what should be
-seen): never "no people" / "without X" - the video model ignores negations and they put the thing in. For an
-unwanted person in a shot without members, describe the scene as it should be (e.g. "only the moonlit street and
-the trumpet, still camera")."""
+QC_RULES = ("""Sort the defects into major and minor.
+major = a viewer would stop and say "that is wrong". ONLY these kinds:
+""" + "\n".join(f"- {k}: {v}" for k, v in QC_KINDS.items()) + """
+minor = everything else worth a note: framing or shot size different from the prompt, the camera moving or zooming,
+motion or lighting that is not exactly as described, a missing detail, small blemishes. These never go into major.
+Do not judge brightness, blown-out or still pictures: that is measured separately.
+Something leaving the frame because it moves past the camera is normal. When unsure, it is minor. Empty lists when
+nothing is wrong.
+fix: a short phrase to ADD to the prompt that would avoid the major defect, or "". Write it in POSITIVE words (what
+should be seen): never "no people" / "without X" - the video model ignores negations and puts the thing in.""")
 
 
 def _figure(shot):
@@ -1194,23 +1200,112 @@ def _continuity(shot):
             "camera angle or a small change of pose is fine.")
 
 
+def _glance(content, schema, n=1):
+    """n quick answers without thinking (about 1 s each on the local model; one from Claude, which needs no vote)."""
+    n = n if llm_local.uses_local("qc") else 1
+    return [_call("You describe images precisely and literally.", content, schema, effort="low", max_tokens=2000,
+                  task="qc", thinking=False, seed=k + 1) for k in range(n)]
+
+
+OBJECT_SCHEMA = _obj({"what": S, "below": S, "part_of": S,
+                      "bigger_thing_visible": {"type": "string",
+                                               "enum": ["yes", "cut off by the frame edge", "no", "whole"]},
+                      "strangeness": {"type": "integer"}})
+OBJECT_Q = (
+    "Describe the most prominent object in this picture. what: what it is, literally. below: what is directly under "
+    "its lower end, literally (water, ground, a deck, a hull, the frame edge...). part_of: if it is only a part of "
+    "something bigger (a mast, a wheel, a tail, an arm), the bigger thing; else 'whole'. bigger_thing_visible: 'yes', "
+    "'cut off by the frame edge', 'no', or 'whole'. strangeness: 0-10, how much an ordinary viewer of a stylised music "
+    "video would think the object itself is wrong; 0 = looks right, 3 = a small flaw, 8 = obviously broken or impossible.")
+BODY_SCHEMA = _obj({"at_the_end": S, "main_body_visible": {"type": "boolean"}})
+STRANGE = 5   # median of the votes
+
+
+DESIGN_SCHEMA = _obj({"drawn": S, "subject": S, "main_body_visible": {"type": "boolean"}, "touching": S,
+                      "position": {"type": "string", "enum": [
+                          "swimming, flying or floating freely", "standing, driving or sailing normally",
+                          "lying or stranded on the ground", "growing out of or stuck in something",
+                          "held or attached normally"]}})
+DESIGN_BAD = ("lying or stranded on the ground", "growing out of or stuck in something")
+
+
+def _is_subject(what, subject):
+    """Does an uninformed description name this subject? By its main noun: 'a huge humpback whale with ...' -> whale."""
+    head = re.findall(r"[a-z]+", re.split(r"\b(?:with|covered|in|on|of|that|and)\b", subject.lower())[0])
+    return bool(head) and any(w == head[-1] or len(w) > 2 and head[-1].endswith(w)   # boat ~ sailboat
+                              for w in re.findall(r"[a-z]+", what.lower()))
+
+
+def _designed(img, votes, subjects):
+    """Second look at an object called strange: is it a subject of this MV (a glowing whale), complete and naturally
+    placed? Facts, not a new score: told "the glow is intended", the model scored every broken mast 0. It must also
+    have been recognised in the first look, without the list: offered "sailboat", it sees one in a pole of light."""
+    known = [x for x in subjects if 2 * sum(_is_subject(v["what"], x) for v in votes) > len(votes)]
+    if not known:
+        return False
+    seen = _glance([img, {"type": "text", "text": (
+        "Look at the most prominent object in this picture. drawn: literally which parts of it are drawn. subject: "
+        f"which of these it is, copied exactly, or 'none': {'; '.join(subjects)}. main_body_visible: true only if the "
+        "main body of that subject itself is drawn (a boat: its hull; an animal: its head and torso; a car: its "
+        "body); a mast, pole, tail, beam or glow alone is false. touching: what its lowest part touches, literally. "
+        "position: how it is placed.")}], DESIGN_SCHEMA, 3)
+    good = [v for v in seen if v["main_body_visible"] and v["position"] not in DESIGN_BAD
+            and any(_is_subject(v["subject"], x) for x in known)]
+    return 2 * len(good) > len(seen)
+
+
+def qc_object(frame_path, subjects=()):
+    """What is broken about the main object ("" = nothing): very strange, or a part without the thing it belongs to.
+    subjects: the MV's designed subjects (concept). They can only clear a frame called strange, so a frame that
+    passed never changes."""
+    img = _image_block(frame_path, 1024)
+    votes = _glance([img, {"type": "text", "text": OBJECT_Q}], OBJECT_SCHEMA, 3)
+    a = votes[0]
+    score = sorted(v["strangeness"] for v in votes)[len(votes) // 2]
+    if score >= STRANGE and not _designed(img, votes, subjects):
+        return f"{a['what']} looks wrong (strangeness {score}/10, {a['below']} under it)"
+    parts = [v for v in votes if v["part_of"].lower().strip(" .") not in ("", "whole", "none")
+             and v["bigger_thing_visible"] != "yes"]
+    if 2 * len(parts) <= len(votes):
+        return ""
+    a = parts[0]   # a part of something: is the thing it belongs to in the picture? (counting visible pieces failed:
+    # ropes and struts of the lone mast counted too)
+    seen = _glance([img, {"type": "text", "text": (
+        f"The picture shows {a['what']}. In real life that is fixed to the main body of {a['part_of']} (a boat: its "
+        f"hull or deck; an animal: its torso; a car: its body). Look right where {a['what']} ends. at_the_end: what is "
+        "really drawn there. main_body_visible: true only if at least a piece of that main body itself is drawn; "
+        "water, ground, ropes, struts and fittings are not the main body.")}], BODY_SCHEMA, 3)
+    if 2 * sum(not v["main_body_visible"] for v in seen) > len(seen):
+        return f"{a['what']} stands alone: {a['part_of']} it belongs to is not in the picture ({a['below']} under it)"
+    return ""
+
+
 HEADS_SCHEMA = _obj({"heads": S})
 
 
 def frame_heads(frame_path):
     """What each person in the frame wears on head and face, looked at WITHOUT the reference portraits.
     With the references in the same request the local vision model "sees" their hat in a frame that has none."""
-    return _call("You describe images precisely and literally.", [_image_block(frame_path, 1024), {"type": "text", "text": (
+    return _glance([_image_block(frame_path, 1024), {"type": "text", "text": (
         "Person by person from left to right: exactly what is on top of each head and on the face (hat, headband, "
         "antlers, ears, glasses...). If nothing but hair, say 'bare hair'. Only what is visible; no guessing.")}],
-        HEADS_SCHEMA, effort="low", max_tokens=6000, task="qc").get("heads", "")
+        HEADS_SCHEMA)[0].get("heads", "")
 
 
-def qc_frame(shot, frame_path, ref_paths, looks=None):
-    try:   # a helper: when it fails (the local model once ran out of tokens on it) the check goes on without it
+def _verdict(r):
+    """{ok, issues (major), kinds, minor, fix}: ok / issues / fix are what the engine and the page always used."""
+    major = [m for m in r.get("major") or [] if m.get("what")]
+    return {"ok": not major, "issues": [m["what"] for m in major], "kinds": [m["kind"] for m in major],
+            "minor": [x for x in r.get("minor") or [] if x], "fix": r.get("fix") or ""}
+
+
+def qc_frame(shot, frame_path, ref_paths, looks=None, subjects=()):
+    try:   # helpers: when one fails the check goes on without it
         heads = frame_heads(frame_path) if any(ref_paths) else ""
     except Exception:
         heads = ""
+    # people are judged by the verdict below; the object look would call a drawn character in a photo set strange
+    broken = "" if shot["members"] or shot.get("figure") else qc_object(frame_path, subjects)
     content = []
     for name, p in ref_paths.items():
         look = (looks or {}).get(name)
@@ -1219,14 +1314,16 @@ def qc_frame(shot, frame_path, ref_paths, looks=None):
     content += [{"type": "text", "text": "Generated first frame:"}, _image_block(frame_path)]
     content.append({"type": "text", "text": (
         f"Shot {shot['id']} ({shot['shot']}, members: {', '.join(shot['members']) or 'none'}).{_figure(shot)}\n"
-        f"Intended: {shot['frame']['prompt']}{_continuity(shot)}\n\n{QC_RULES}\n"
-        + (f"An independent look at the generated frame alone (made without the references, trust it for what is "
-           f"on heads and faces): {heads}\n" if heads else "")
-        + "accessories: for every head/face accessory a member wears in the reference portrait, say whether the "
-        "generated frame has it, complete (use the independent look above). 'none' if no member wears any. "
-        "A missing or changed one means ok=false.")})
-    return _call("You are the quality checker of an AI music video pipeline. Judge the still frame.",
-                 content, QC_FRAME_SCHEMA, effort="low", max_tokens=8000, task="qc")
+        f"Intended: {shot['frame']['prompt']}{_continuity(shot)}\n\n{QC_RULES}"
+        + (f"\nAn independent look at the generated frame alone (made without the references, trust it for what is on "
+           f"heads and faces): {heads}\nCheck every head/face accessory of the reference portraits against it."
+           if heads else ""))})
+    r = _verdict(_call("You are the quality checker of an AI music video pipeline. Judge the still frame.",
+                       content, QC_VERDICT_SCHEMA, effort="low", max_tokens=8000, task="qc"))
+    if broken:
+        r.update(ok=False, issues=[broken] + r["issues"], kinds=["broken_object"] + r["kinds"],
+                 fix=r["fix"] or "the complete object is visible in its natural place")
+    return r
 
 
 END_PAIR_SCHEMA = _obj({"start_pose": S, "end_pose": S, "camera_same": {"type": "boolean"},
@@ -1266,5 +1363,5 @@ def qc_clip(shot, sample_paths, ref_paths):
         f"Shot {shot['id']} ({shot['shot']}, members: {', '.join(shot['members']) or 'none'}).{_figure(shot)}\n"
         f"Intended first frame: {shot['frame']['prompt']}\nIntended motion: {shot['video']['prompt']}\n\n"
         f"{QC_RULES}\nfix must be a MOTION prompt addition.")})
-    return _call("You are the quality checker of an AI music video pipeline. Judge the video clip from its frames.",
-                 content, QC_SCHEMA, effort="low", max_tokens=8000, task="qc")
+    return _verdict(_call("You are the quality checker of an AI music video pipeline. Judge the video clip from its frames.",
+                          content, QC_VERDICT_SCHEMA, effort="low", max_tokens=8000, task="qc"))

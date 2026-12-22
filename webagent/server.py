@@ -92,7 +92,7 @@ def create(title: str = Body(...), brief: str = Body(""), mode: str = Body("revi
            vmode: str = Body("stage"), style: str | None = Body(None), aspect: str = Body("16:9"), rng: str = Body("full", alias="range"),
            hero: str | None = Body(None), vjkind: str | None = Body(None), vjcast: str | None = Body(None),
            vjcasts: list[str] | None = Body(None), vjleads: int = Body(1), montage_n: int = Body(0),
-           pacing: str = Body("beat")):
+           pacing: str = Body("beat"), i2v: str | None = Body(None)):
     if mode not in ("review", "auto"):
         raise HTTPException(400, "mode must be review or auto")
     opts = _check_opts({"vmode": vmode, "style": style or None, "aspect": aspect, "range": rng,
@@ -141,7 +141,16 @@ def create(title: str = Body(...), brief: str = Body(""), mode: str = Body("revi
         raise HTTPException(400, str(e))
     if len({m["name"] for m in chosen}) != len(chosen):
         raise HTTPException(400, "two cast members have the same name")
+    if i2v and not i2v.startswith("builtin:"):   # video model picked at creation (else the built-in default)
+        try:
+            if workflows.entry(i2v)["role"] != "i2v":
+                raise KeyError(i2v)
+        except KeyError:
+            raise HTTPException(400, "unknown video model")
     p = engine.create_project(title, brief, mode, music_source, song_id, cast_ids, opts)
+    if i2v and not i2v.startswith("builtin:"):
+        workflows.set_project_role(p.dir, "i2v", i2v)
+        p.log(f"workflow: i2v -> {workflows.entry(i2v)['name']}")
     ENGINE.submit(p.id, "concept")
     return {"id": p.id}
 

@@ -383,10 +383,10 @@ function renderPanel(stage) {
     const vid = stage === "videos";
     const n = data.shots.length, have = data.shots.filter((s) => vid ? s.clip_file : s.frame_file).length;
     const fails = data.shots.filter((s) => (vid ? s.qc_clip : s.qc_frame)?.ok === false).length;
-    h += `<p class="muted">${t("{0}/{1} 已生成 · 质检未通过 {2} · 点击镜头可改提示词并单独重做", have, n, fails)}</p><div class="grid">` +
+    h += `<p class="muted">${t("{0}/{1} 已生成 · 需要你看 {2} · 点击镜头可改提示词并单独重做", have, n, fails)}</p><div class="grid">` +
       data.shots.map((s) => {
         const q = vid ? s.qc_clip : s.qc_frame;
-        const badge = q ? `<span class="badge ${q.ok ? "ok" : "bad"}">${q.ok ? "QC ✓" : "QC ✗"}</span>` : "";
+        const badge = q ? `<span class="badge ${q.ok ? "ok" : "bad"}" title="${esc((q.ok ? q.minor || [] : q.issues).join("\n"))}">${q.ok ? "QC ✓" + (q.minor?.length ? " · " + t("有备注") : "") : "⚠ " + t("需要你看")}</span>` : "";
         const media = vid ? (s.clip_file ? `<video src="${F(s.clip_file)}" muted loop preload="metadata"></video>` : `<img>`)
           : (s.frame_file ? `<img src="${F(s.frame_file)}" loading="lazy">` : `<img>`);
         return `<div class="card" data-shot="${s.id}">${media}${badge}<div class="meta">${s.id} · ${esc(s.shot)}${s.figure ? "" : " · " + esc(s.members.join("+") || t("空镜"))}${s.lipsync ? " · 🎤" + esc(s.lipsync) : ""}</div></div>`;
@@ -753,6 +753,7 @@ function openShot(sid, vid, keepText) {
       <button id="medit">${t("保存剪辑")}</button></div>` : "";
   $("#mbox").innerHTML = `<h2>${esc(t("{0} · 小节 {1} · {2}s", sid, s.bars.join("–"), s.seconds.toFixed(2)))}</h2>${media}${strip}${cutEdit}
     ${q && !q.ok ? `<div class="issues">${esc(t("质检：{0}", q.issues.join(LANG === "en" ? "; " : "；")))}</div>` : ""}
+    ${q?.minor?.length ? `<p class="muted small">${esc(t("质检备注（不影响通过）：{0}", q.minor.join(LANG === "en" ? "; " : "；")))}</p>` : ""}
     <div class="label">${vid ? t("运动提示词") : t("首帧提示词")}</div>
     <textarea id="mprompt" rows="6">${esc(keepText ?? (vid ? s.video.prompt : s.frame.prompt))}</textarea>
     <div class="actions"><button class="primary" id="mregen">${t("用此提示词重做")}</button><button id="mclose">${t("关闭")}</button></div>
@@ -917,6 +918,16 @@ async function renderNewOpts() {
   $("#ncast").closest("div").parentElement.style.opacity = newOpts.vmode === "visualizer" ? ".4" : "";
   document.querySelectorAll(".nmontrow").forEach((x) => x.classList.toggle("hidden", newOpts.vmode !== "montage"));
   document.querySelectorAll(".npacerow").forEach((x) => x.classList.toggle("hidden", newOpts.vmode === "montage"));
+  if (!$("#ni2v").options.length) {   // video model: the i2v workflows of the library (built-in default first)
+    try {
+      const lib = (await api("/api/workflows")).library.filter((e) => e.role === "i2v");
+      $("#ni2v").innerHTML = lib.map((e) => `<option value="${esc(e.id)}">${esc(t(e.name))}${e.builtin ? " · " + esc(t("默认")) : ""}</option>`).join("");
+    } catch (e) { $("#ni2v").innerHTML = `<option value="builtin:i2v">${esc(t("默认"))}</option>`; }
+    const hint = () => { $("#ni2vhint").textContent = t(/wan/i.test($("#ni2v").value)
+      ? "Wan2.2：运镜和方位更稳，但慢；人物镜头不喂伴奏、没有尾帧锚定。唱歌镜头仍用 LTX-2.3 对口型。"
+      : "只影响不唱歌的镜头；唱歌镜头用 LTX-2.3 对口型。建好后也可在项目页「工作流」里改。"); };
+    $("#ni2v").onchange = hint; hint();
+  }
   const mn = $("#nmontn").value || "8";
   $("#nmontn").innerHTML = MONTAGE_COUNTS.map((k) => `<option value="${k}" ${String(k) === mn ? "selected" : ""}>${k}</option>`).join("");
   // the VJ maker: aspect + range only (Blender builds its own picture, no style preset, no members)
@@ -934,7 +945,7 @@ $("#create").onclick = async () => {
   if (!title || (!brief && !song_id)) return alert(t(song_id ? "请填写名称" : "请填写名称和描述"));
   const mode = document.querySelector("input[name=nmode]:checked").value;
   const cast_ids = newOpts.vmode === "visualizer" ? [] : [...castPicked];
-  const o = { vmode: newOpts.vmode, style: newOpts.style, aspect: newOpts.aspect, range: $("#nrange").value,
+  const o = { vmode: newOpts.vmode, style: newOpts.style, aspect: newOpts.aspect, range: $("#nrange").value, i2v: $("#ni2v").value || null,
     ...(newOpts.vmode === "montage" ? { montage_n: +$("#nmontn").value } : { pacing: $("#npacing").value }) };
   let r;
   try { r = await api("/api/projects", song_id ? { title, brief, mode, song_id, cast_ids, ...o } : { title, brief, mode, music_source: "yue2", cast_ids, ...o }); }

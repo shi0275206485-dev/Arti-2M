@@ -824,6 +824,15 @@ def frame_prompt(r, lights, members_info, vmode="stage"):
         return (f"{action}{_layout(r, members_info)}{_gaze(r)}{ff}, {_angle(r, story)}, "
                 f"{where}, {light}{tail}, exactly two {'people' if people else 'characters'} in the frame, "
                 + ("two separate bodies" if fight else "two separate bodies with clear space between them"))
+    if k in ("stage_wide", "back_view") and len(r["members"]) < 2:   # one-member project (validate allows it)
+        a = r["members"][0] if r["members"] else None
+        who = f"{{{a}}}" if a else "the place"
+        if k == "back_view":
+            return (f"{who} seen from behind, looking into the {'location' if story else 'stage lights'}, "
+                    f"back to the camera, {action}, {light}, {who} is the only person in the frame")
+        return (f"Wide establishing shot of {who} {'in the location' if story else 'on the stage'}, {action}, "
+                f"{light}, the whole place visible around {'them' if a else 'it'}"
+                + (f", {who} is the only person in the frame" if a else ""))
     if k == "stage_wide" and story:
         a, b = r["members"][:2]
         return (f"Wide establishing shot of {{{a}}} and {{{b}}} in the location{_layout(r, members_info)}, {action}, "

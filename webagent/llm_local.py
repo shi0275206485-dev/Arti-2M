@@ -217,6 +217,11 @@ def models():
 
 
 # ---------------------------------------------------------------- load / unload (shares the GPU)
+# Studio's own launch keeps the vision encoder on the CPU with 2 threads: 30 s per picture. On the GPU 1.3 s (about
+# 0.8 GB more VRAM: 15.3 of 16 GB with a 32k context); on the CPU with 8 threads 11 s, when it does not fit.
+LOAD_ARGS = (["--mmproj-offload", "--threads", "8"], ["--threads", "8"], None)
+
+
 def ensure_loaded(log=None):
     cfg, log = load_cfg(), log or LOG
     with _lock:
@@ -240,12 +245,21 @@ def ensure_loaded(log=None):
                 "cache_type_kv": "q8_0", "force_reload": loaded, "force_cancel_active": True}
         if cfg["gguf_variant"]:
             body["gguf_variant"] = cfg["gguf_variant"]
-        try:
-            _req("/v1/load", body, timeout=1800)
-        except Unavailable:
-            raise
-        except RuntimeError as e:
-            raise Unavailable(f"Unsloth Studio could not load {cfg['model']}: {e}") from None
+        for args in LOAD_ARGS:
+            if args:
+                body["llama_extra_args"] = args
+            else:
+                body.pop("llama_extra_args", None)
+            try:
+                _req("/v1/load", body, timeout=1800)
+                break
+            except Unavailable:
+                raise
+            except RuntimeError as e:
+                if args is None:
+                    raise Unavailable(f"Unsloth Studio could not load {cfg['model']}: {e}") from None
+                log(f"local LLM: loading with {' '.join(args)} failed ({str(e)[:160]}); trying plainer options")
+                body["force_reload"] = True
         for _ in range(600):   # the load call usually returns when ready; poll in case it returns early
             if _is_loaded(_req("/v1/status", timeout=10), cfg["model"]):
                 break
@@ -363,14 +377,16 @@ def _parse(text):
         return json.JSONDecoder().raw_decode(text[start:])[0]
 
 
-def chat_json(system, content, schema, max_tokens=8000, log=None):
+def chat_json(system, content, schema, max_tokens=8000, log=None, thinking=None, seed=None):
     cfg = load_cfg()
     ensure_loaded(log)
     body = {"model": cfg["model"], "stream": False, "max_tokens": max_tokens, "temperature": 0.7,
-            "enable_thinking": cfg["thinking"], "enable_tools": False,
+            "enable_thinking": cfg["thinking"] if thinking is None else thinking, "enable_tools": False,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": _content(content)}],
             "response_format": {"type": "json_schema",
                                 "json_schema": {"name": "answer", "schema": schema, "strict": True}}}
+    if seed is not None:
+        body["seed"] = seed
     global _busy
     _busy += 1
     try:

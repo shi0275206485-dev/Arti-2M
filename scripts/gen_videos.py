@@ -21,6 +21,8 @@ renders with the role's end-frame workflow (wf_bindings.end_variant: LTX-2.5 + L
 cuts it off (it fills the slot from the start of the clip). Roles without an end variant ignore end frames.
 """
 import argparse
+import atexit
+import shutil
 import json
 import os
 import re
@@ -145,6 +147,7 @@ def main():
     ends = {}   # role -> (workflow, binding) with an end frame, or None
     client = str(uuid.uuid4())
     tmp = Path(tempfile.mkdtemp(prefix="aimv_vocal_"))
+    atexit.register(shutil.rmtree, tmp, True)   # vocal / instrumental snippets: only needed during this run
     t_all = time.time()
 
     for i, s in enumerate(shots, 1):
