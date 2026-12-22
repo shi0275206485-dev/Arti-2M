@@ -27,7 +27,7 @@ CFG_FILE = ROOT / ".llm" / "unsloth.json"
 TASKS = ["song", "cover", "concept", "design", "pick", "qc", "publish"]
 DEFAULT = {"base_url": "http://127.0.0.1:8888", "api_key": "", "model": "", "gguf_variant": "",
            "thinking": False, "unload_for_gpu": True, "context": 32768, "tasks": {t: "local" for t in TASKS},   # local first (saves Claude tokens)
-           "autostart": True, "launch": ""}
+           "autostart": True, "launch": "", "idle_unload_min": 10}   # 0 = keep the model loaded while idle
 LAUNCH_CANDIDATES = [r"G:\Unsloth\studio\bin\unsloth.cmd",
                      os.path.expandvars(r"%LOCALAPPDATA%\Unsloth\studio\bin\unsloth.cmd"),
                      os.path.expanduser(r"~\.unsloth\studio\bin\unsloth.cmd")]
@@ -36,6 +36,8 @@ STUDIO_LOG = ROOT / "logs" / "unsloth_studio.log"
 BEFORE_LOAD = None    # set by the engine: frees the GPU (stops ComfyUI) before a model is loaded
 LOG = print           # set by the engine to the running job's log
 _lock = threading.RLock()
+_last_use = 0.0       # time of the last load / chat by this server (idle watch)
+_busy = 0             # chats in flight
 
 
 class Unavailable(RuntimeError):
@@ -215,6 +217,11 @@ def models():
 
 
 # ---------------------------------------------------------------- load / unload (shares the GPU)
+# Studio's own launch keeps the vision encoder on the CPU with 2 threads: 30 s per picture. On the GPU 1.3 s (about
+# 0.8 GB more VRAM: 15.3 of 16 GB with a 32k context); on the CPU with 8 threads 11 s, when it does not fit.
+LOAD_ARGS = (["--mmproj-offload", "--threads", "8"], ["--threads", "8"], None)
+
+
 def ensure_loaded(log=None):
     cfg, log = load_cfg(), log or LOG
     with _lock:
@@ -238,24 +245,34 @@ def ensure_loaded(log=None):
                 "cache_type_kv": "q8_0", "force_reload": loaded, "force_cancel_active": True}
         if cfg["gguf_variant"]:
             body["gguf_variant"] = cfg["gguf_variant"]
-        try:
-            _req("/v1/load", body, timeout=1800)
-        except Unavailable:
-            raise
-        except RuntimeError as e:
-            raise Unavailable(f"Unsloth Studio could not load {cfg['model']}: {e}") from None
+        for args in LOAD_ARGS:
+            if args:
+                body["llama_extra_args"] = args
+            else:
+                body.pop("llama_extra_args", None)
+            try:
+                _req("/v1/load", body, timeout=1800)
+                break
+            except Unavailable:
+                raise
+            except RuntimeError as e:
+                if args is None:
+                    raise Unavailable(f"Unsloth Studio could not load {cfg['model']}: {e}") from None
+                log(f"local LLM: loading with {' '.join(args)} failed ({str(e)[:160]}); trying plainer options")
+                body["force_reload"] = True
         for _ in range(600):   # the load call usually returns when ready; poll in case it returns early
             if _is_loaded(_req("/v1/status", timeout=10), cfg["model"]):
                 break
             time.sleep(2)
         else:
             raise Unavailable(f"Unsloth Studio did not finish loading {cfg['model']}")
+        _touch()
         st = _req("/v1/status", timeout=10)
         log(f"local LLM: {cfg['model']} ready ({time.time() - t0:.0f}s, context {st.get('context_length')}, "
             f"{st.get('offloaded_layers')}/{st.get('n_layers')} layers on GPU)")
 
 
-def release(log=None):
+def release(log=None, why="GPU needed by ComfyUI / YuE2"):
     """Unload the local model so ComfyUI / YuE2 get the GPU. Cheap no-op when local models are not used."""
     cfg = load_cfg()
     if not (any_local() and cfg["unload_for_gpu"]):
@@ -271,9 +288,66 @@ def release(log=None):
         try:
             _req("/v1/unload", {"model_path": st.get("model_identifier") or cfg["model"],
                                 "force_cancel_active": True}, timeout=120)
-            log(f"local LLM: unloaded {cfg['model']} (GPU needed by ComfyUI / YuE2)")
+            log(f"local LLM: unloaded {cfg['model']} ({why})")
         except Exception as e:
             log(f"local LLM: unload failed ({e})")
+
+
+# ---------------------------------------------------------------- idle unload
+# last use shared between processes: a script driving the engine on its own (or a second server) uses the model
+# while the server's idle watch sees no local task of its own - it unloaded the model mid-QC every 10 minutes
+USE_FILE = ROOT / ".llm" / "last_use"
+
+
+def _touch():
+    global _last_use
+    _last_use = time.time()
+    try:
+        USE_FILE.parent.mkdir(exist_ok=True)
+        USE_FILE.write_text(f"{_last_use:.0f}", encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _shared_use():
+    try:
+        return USE_FILE.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def idle_watch(every=60):
+    """Background thread: unload the model after cfg["idle_unload_min"] minutes without a local task (publishing
+    and other non-GPU jobs used to leave ~14GB of VRAM taken for hours). A model found loaded with no use by this
+    server (loaded before a restart, or by hand in Studio) counts as idle from when it was first seen."""
+    def loop():
+        seen = None   # when the model was first seen loaded while idle
+        while True:
+            time.sleep(every)
+            try:
+                cfg = load_cfg()
+                limit = float(cfg.get("idle_unload_min") or 0) * 60
+                if limit <= 0 or not cfg["model"] or _busy:
+                    seen = None
+                    continue
+                if not _listening(cfg):
+                    seen = None
+                    continue
+                if not _is_loaded(_req("/v1/status", timeout=5), cfg["model"]):
+                    seen = None
+                    continue
+                seen = seen or time.time()
+                if time.time() - max(_last_use, seen, _shared_use()) < limit or not _lock.acquire(blocking=False):
+                    continue
+                try:
+                    if not _busy:
+                        release(print, why=f"idle for {limit / 60:g} min")
+                        seen = None
+                finally:
+                    _lock.release()
+            except Exception as e:   # Studio restarting, bad key...: try again next round
+                print(f"local LLM idle watch: {e}")
+    threading.Thread(target=loop, name="llm-idle-unload", daemon=True).start()
 
 
 # ---------------------------------------------------------------- chat
@@ -303,16 +377,24 @@ def _parse(text):
         return json.JSONDecoder().raw_decode(text[start:])[0]
 
 
-def chat_json(system, content, schema, max_tokens=8000, log=None):
+def chat_json(system, content, schema, max_tokens=8000, log=None, thinking=None, seed=None):
     cfg = load_cfg()
     ensure_loaded(log)
     body = {"model": cfg["model"], "stream": False, "max_tokens": max_tokens, "temperature": 0.7,
-            "enable_thinking": cfg["thinking"], "enable_tools": False,
+            "enable_thinking": cfg["thinking"] if thinking is None else thinking, "enable_tools": False,
             "messages": [{"role": "system", "content": system}, {"role": "user", "content": _content(content)}],
             "response_format": {"type": "json_schema",
                                 "json_schema": {"name": "answer", "schema": schema, "strict": True}}}
-    with _lock:
-        r = _req("/v1/chat/completions", body, timeout=3600)
+    if seed is not None:
+        body["seed"] = seed
+    global _busy
+    _busy += 1
+    try:
+        with _lock:
+            r = _req("/v1/chat/completions", body, timeout=3600)
+    finally:
+        _busy -= 1
+        _touch()
     ch = (r.get("choices") or [{}])[0]
     msg = ch.get("message") or {}
     if ch.get("finish_reason") == "length":

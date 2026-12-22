@@ -1,0 +1,348 @@
+{
+ "1": {
+  "class_type": "UNETLoader",
+  "inputs": {
+   "unet_name": "wan2.1_14B_SCAIL_2_int8_convrot.safetensors",
+   "weight_dtype": "default"
+  }
+ },
+ "2": {
+  "class_type": "LoraLoaderModelOnly",
+  "inputs": {
+   "lora_name": "wan2.1_SCAIL_2_DPO_lora_bf16.safetensors",
+   "strength_model": 1.0,
+   "model": [
+    "1",
+    0
+   ]
+  }
+ },
+ "3": {
+  "class_type": "LoraLoaderModelOnly",
+  "inputs": {
+   "lora_name": "lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors",
+   "strength_model": 0.8,
+   "model": [
+    "2",
+    0
+   ]
+  }
+ },
+ "4": {
+  "class_type": "ModelSamplingSD3",
+  "inputs": {
+   "shift": 5.0,
+   "model": [
+    "3",
+    0
+   ]
+  }
+ },
+ "5": {
+  "class_type": "CLIPLoader",
+  "inputs": {
+   "clip_name": "umt5_xxl_fp8_e4m3fn_scaled.safetensors",
+   "type": "wan",
+   "device": "default"
+  }
+ },
+ "6": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "PROMPT",
+   "clip": [
+    "5",
+    0
+   ]
+  }
+ },
+ "7": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "",
+   "clip": [
+    "5",
+    0
+   ]
+  }
+ },
+ "8": {
+  "class_type": "VAELoader",
+  "inputs": {
+   "vae_name": "Wan2_1_VAE_bf16.safetensors"
+  }
+ },
+ "9": {
+  "class_type": "CLIPVisionLoader",
+  "inputs": {
+   "clip_name": "clip_vision_h.safetensors"
+  }
+ },
+ "10": {
+  "class_type": "LoadImage",
+  "inputs": {
+   "image": "REF.png"
+  }
+ },
+ "11": {
+  "class_type": "CLIPVisionEncode",
+  "inputs": {
+   "clip_vision": [
+    "9",
+    0
+   ],
+   "image": [
+    "10",
+    0
+   ],
+   "crop": "none"
+  }
+ },
+ "12": {
+  "class_type": "LoadVideo",
+  "inputs": {
+   "file": "SEGMENT.mp4"
+  }
+ },
+ "13": {
+  "class_type": "GetVideoComponents",
+  "inputs": {
+   "video": [
+    "12",
+    0
+   ]
+  }
+ },
+ "14": {
+  "class_type": "GetImageSize",
+  "inputs": {
+   "image": [
+    "13",
+    0
+   ]
+  }
+ },
+ "15": {
+  "class_type": "CheckpointLoaderSimple",
+  "inputs": {
+   "ckpt_name": "sam3.1_multiplex_fp16.safetensors"
+  }
+ },
+ "16": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "person",
+   "clip": [
+    "15",
+    1
+   ]
+  }
+ },
+ "17": {
+  "class_type": "CLIPTextEncode",
+  "inputs": {
+   "text": "human",
+   "clip": [
+    "15",
+    1
+   ]
+  }
+ },
+ "18": {
+  "class_type": "SAM3_VideoTrack",
+  "inputs": {
+   "images": [
+    "13",
+    0
+   ],
+   "model": [
+    "15",
+    0
+   ],
+   "detection_threshold": 0.5,
+   "max_objects": 1,
+   "detect_interval": 1,
+   "conditioning": [
+    "16",
+    0
+   ]
+  }
+ },
+ "19": {
+  "class_type": "SAM3_VideoTrack",
+  "inputs": {
+   "images": [
+    "10",
+    0
+   ],
+   "model": [
+    "15",
+    0
+   ],
+   "detection_threshold": 0.5,
+   "max_objects": 1,
+   "detect_interval": 1,
+   "conditioning": [
+    "17",
+    0
+   ]
+  }
+ },
+ "20": {
+  "class_type": "SCAIL2ColoredMask",
+  "inputs": {
+   "driving_track_data": [
+    "18",
+    0
+   ],
+   "ref_track_data": [
+    "19",
+    0
+   ],
+   "object_indices": "",
+   "sort_by": "left_to_right",
+   "replacement_mode": true
+  }
+ },
+ "21": {
+  "class_type": "WanSCAILToVideo",
+  "inputs": {
+   "positive": [
+    "6",
+    0
+   ],
+   "negative": [
+    "7",
+    0
+   ],
+   "vae": [
+    "8",
+    0
+   ],
+   "width": [
+    "14",
+    0
+   ],
+   "height": [
+    "14",
+    1
+   ],
+   "length": [
+    "14",
+    2
+   ],
+   "batch_size": 1,
+   "pose_strength": 1.0,
+   "pose_start": 0.0,
+   "pose_end": 1.0,
+   "video_frame_offset": 0,
+   "previous_frame_count": 5,
+   "pose_video": [
+    "13",
+    0
+   ],
+   "pose_video_mask": [
+    "20",
+    0
+   ],
+   "replacement_mode": true,
+   "reference_image": [
+    "10",
+    0
+   ],
+   "reference_image_mask": [
+    "20",
+    1
+   ],
+   "clip_vision_output": [
+    "11",
+    0
+   ]
+  }
+ },
+ "22": {
+  "class_type": "KSamplerSelect",
+  "inputs": {
+   "sampler_name": "euler"
+  }
+ },
+ "23": {
+  "class_type": "BasicScheduler",
+  "inputs": {
+   "scheduler": "simple",
+   "steps": 6,
+   "denoise": 1.0,
+   "model": [
+    "3",
+    0
+   ]
+  }
+ },
+ "24": {
+  "class_type": "SamplerCustom",
+  "inputs": {
+   "model": [
+    "4",
+    0
+   ],
+   "add_noise": true,
+   "noise_seed": 1,
+   "cfg": 1.0,
+   "positive": [
+    "21",
+    0
+   ],
+   "negative": [
+    "21",
+    1
+   ],
+   "sampler": [
+    "22",
+    0
+   ],
+   "sigmas": [
+    "23",
+    0
+   ],
+   "latent_image": [
+    "21",
+    2
+   ]
+  }
+ },
+ "25": {
+  "class_type": "VAEDecode",
+  "inputs": {
+   "samples": [
+    "24",
+    0
+   ],
+   "vae": [
+    "8",
+    0
+   ]
+  }
+ },
+ "26": {
+  "class_type": "CreateVideo",
+  "inputs": {
+   "fps": 24.0,
+   "images": [
+    "25",
+    0
+   ]
+  }
+ },
+ "27": {
+  "class_type": "SaveVideo",
+  "inputs": {
+   "filename_prefix": "ai-mv/v2v_replace",
+   "format": "auto",
+   "codec": "auto",
+   "video": [
+    "26",
+    0
+   ]
+  }
+ }
+}

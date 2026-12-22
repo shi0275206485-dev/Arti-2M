@@ -25,6 +25,41 @@ STYLES = {
 }
 
 
+EMPH = "{\\1c&H0040C8FF&\\b1\\fscx118\\fscy118}"   # a lyric-picture word: bigger, bold, fills gold when sung
+EMPH_END = "{\\r}"
+
+
+def norm(t):
+    return re.sub(r"\s+", " ", re.sub(r"[^\w\s']", " ", (t or "").lower())).strip()
+
+
+FUNCTION_WORDS = set("a an the to me my you your i we our it is are and or of in on at so oh".split())
+
+
+def load_keywords(path):
+    """analysis/imagery.json (engine.ensure_imagery) -> [(normalised line, {keyword tokens})]."""
+    p = Path(path)
+    if not p.exists():
+        return []
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    out = []
+    for it in (doc.get("images") or []) + ([doc["motif"]] if doc.get("motif") else []):
+        if it.get("word") and it.get("line"):
+            toks = [w for w in norm(it["word"]).split() if w not in FUNCTION_WORDS][:2]   # a whole line is no accent
+            out.append((norm(it["line"]), set(toks)))
+    return out
+
+
+def key_tokens(keys, line):
+    """The keyword tokens to emphasise in this sung line (the picked line, or a line containing it)."""
+    n = norm(line)
+    out = set()
+    for ln, toks in keys:
+        if ln and (ln == n or ln in n or n in ln):
+            out |= toks
+    return out
+
+
 def ts(t):
     t = max(0.0, t)
     h, rem = divmod(t, 3600)
@@ -58,7 +93,7 @@ def lines_with_times(beats):
     return out
 
 
-def timed_events(timing, cut0, cut1, karaoke):
+def timed_events(timing, cut0, cut1, karaoke, keys=()):
     """One caption per sung line: up a moment before the first word, held a little after the last (until the
     next line), each word's highlight running over its own sung time."""
     out = []
@@ -72,23 +107,26 @@ def timed_events(timing, cut0, cut1, karaoke):
         if b - a < 0.3:
             continue
         words = ln["words"] or [[ln["text"], ln["start"], ln["end"]]]
+        kt = key_tokens(keys, ln["text"])
+        hl = lambda w, raw: f"{EMPH}{w}{EMPH_END}" if kt and norm(raw) in kt else w
         if karaoke:
             parts, t = [], a
             for i, (w, ws, we) in enumerate(words):
                 cjk = re.search(r"[぀-ヿ㐀-鿿가-힯]", w)   # Chinese/Japanese/Korean: no spaces between characters
                 w = w.replace("{", "(").replace("}", ")") + ("" if i == len(words) - 1 or cjk else " ")
+                raw = w
                 if we <= a:                      # already sung before the cut starts
-                    parts.append(f"{{\\k0}}{w}")
+                    parts.append(f"{{\\k0}}{hl(w, raw)}")
                     continue
                 gap = max(0.0, ws - t)
                 if gap >= 0.01:
                     parts.append(f"{{\\k{round(gap * 100)}}}")
                 dur = max(0.05, we - max(ws, t))
-                parts.append(f"{{\\kf{round(dur * 100)}}}{w}")
+                parts.append(f"{{\\kf{round(dur * 100)}}}{hl(w, raw)}")
                 t = max(ws, t) + dur
             text = "".join(parts)
         else:
-            text = ln["text"].replace("{", "(").replace("}", ")")
+            text = " ".join(hl(w, w) for w in ln["text"].replace("{", "(").replace("}", ")").split())
         out.append(f"Dialogue: 0,{ts(a - cut0)},{ts(b - cut0)},Lyric,,0,0,0,,{{\\fad(120,120)}}{text.strip()}")
     return out
 
@@ -103,6 +141,7 @@ def main():
     ap.add_argument("--end", type=float, help="end of the cut in song time (s)")
     ap.add_argument("--font", default="Microsoft YaHei")
     ap.add_argument("--out", default="output/captions.ass")
+    ap.add_argument("--imagery", default="analysis/imagery.json", help="lyric-picture words to emphasise")
     args = ap.parse_args()
 
     beats = json.loads(Path(args.beats).read_text(encoding="utf-8"))
@@ -124,20 +163,25 @@ Style: Lyric,{args.font},{round(short * size)},{primary},{secondary},&H00000000,
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events = []
+    keys = load_keywords(args.imagery)
     timing = load_timing(args.beats)
     if timing:
-        events = timed_events(timing, args.start, end, karaoke)
+        events = timed_events(timing, args.start, end, karaoke, keys)
     for ln in ([] if timing else lines_with_times(beats)):
         a, b = max(ln["start"], args.start), min(ln["end"], end)
         if b - a < 0.3:
             continue
         text = ln["text"].replace("{", "(").replace("}", ")")
+        kt = key_tokens(keys, ln["text"])
+        hl = lambda t: f"{EMPH}{t}{EMPH_END}" if kt and norm(t) in kt else t
         if karaoke:
             toks = tokens(text)
             sung = (ln["end"] - ln["start"]) * 0.85   # the line is usually sung before the bar ends
             cs = max(1, round(sung * 100 / max(1, len(toks))))
             done = min(len(toks), int((a - ln["start"]) * 100 // cs))   # cut starts mid-line: already sung
-            text = "".join(f"{{\\k0}}{t}" for t in toks[:done]) + "".join(f"{{\\kf{cs}}}{t}" for t in toks[done:])
+            text = "".join(f"{{\\k0}}{hl(t)}" for t in toks[:done]) + "".join(f"{{\\kf{cs}}}{hl(t)}" for t in toks[done:])
+        else:
+            text = " ".join(hl(t) for t in text.split())
         events.append(f"Dialogue: 0,{ts(a - args.start)},{ts(b - args.start)},Lyric,,0,0,0,,"
                       f"{{\\fad(120,120)}}{text.strip()}")
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)

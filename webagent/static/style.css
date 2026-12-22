@@ -229,6 +229,7 @@ button.danger:hover:not(:disabled) { background:var(--bad); color:#fff; }
 .optcard i { width:100%; height:22px; border-radius:6px; margin-bottom:4px; }
 .optcard.on { border-color:var(--accent); box-shadow:0 0 0 2px #36d6e744; }
 .rangebar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:0 0 10px; font-size:13px; }
+.rangebar select { width:auto; }
 
 /* ---------- versions, cut editing, post-production */
 .verstrip { display:flex; gap:8px; flex-wrap:wrap; }
@@ -263,6 +264,9 @@ button.danger:hover:not(:disabled) { background:var(--bad); color:#fff; }
 .chcands img { width:100%; aspect-ratio:1; object-fit:cover; border-radius:8px; border:2px solid transparent; cursor:pointer; }
 .chcands img.on { border-color:var(--accent); box-shadow:0 0 0 2px #36d6e744; }
 .chcands img.dim { opacity:.4; cursor:default; }
+.chcands figure { margin:0; text-align:center; }
+.chimgrow { gap:8px; align-items:center; flex-wrap:wrap; }
+#chimgprev { width:64px; height:64px; object-fit:cover; border-radius:6px; }
 .ccard .views { margin-top:6px; display:flex; flex-direction:column; gap:4px; align-items:flex-start; }
 .ccard .vrow { display:flex; align-items:center; gap:4px; }
 .ccard .vrow span { width:30px; }
@@ -297,6 +301,14 @@ button.danger:hover:not(:disabled) { background:var(--bad); color:#fff; }
 .heroc img, .heroc .vjmnothumb { width:96px; height:96px; object-fit:cover; border-radius:8px; background:#000; }
 .heroc.on { border-color:#8a7bff; box-shadow:0 0 0 2px #8a7bff55; }
 .heroc span { max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.vjbackdrop { display:flex; gap:14px; align-items:flex-start; flex-wrap:wrap; margin-bottom:10px; }
+.vjprops { margin:4px 0 12px; padding:10px 12px; border:1px solid #ffffff1a; border-radius:10px; }
+.vjprops .row { gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:4px; }
+.vjbackdrop img { width:320px; max-width:100%; border-radius:8px; background:#000; }
+.vjbackdrop .col { display:flex; flex-direction:column; gap:6px; }
+.vjbackdrop textarea { width:100%; }
+.vjvariant { padding-left:18px; border-left:3px solid var(--line, #333); }
+.vjvariant img { width:240px; }
 .vjlead { display:flex; align-items:center; gap:12px; margin-bottom:8px; flex-wrap:wrap; }
 .vjlead img { width:64px; height:64px; border-radius:8px; object-fit:cover; background:#000; }
 
@@ -308,3 +320,25 @@ button.danger:hover:not(:disabled) { background:var(--bad); color:#fff; }
 .rigdot.eye { border-color:#ff3355; }
 .rigdot.mouth { border-color:#33ff88; }
 .rigedit .col { display:flex; flex-direction:column; gap:8px; }
+
+/* sample remix: the vocal samples cut from the upload */
+.rmxsamples { display: grid; gap: 6px; margin: 4px 0 8px; }
+.rmxs { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.rmxs audio { height: 30px; flex: 1; min-width: 220px; }
+label.btn.disabled { opacity: .5; pointer-events: none; }
+
+/* ACE Music takes of one run (song page) */
+.takes { display: grid; gap: 6px; margin: 6px 0 10px; }
+.take { display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 4px 10px; padding: 8px 10px;
+  border: 1px solid var(--line, #333); border-radius: 8px; }
+.take audio { grid-column: 1 / -1; width: 100%; height: 32px; }
+.take.on { border-color: var(--accent, #7aa2ff); }
+.take button, .take .pill { justify-self: start; }
+/* video remake */
+.rmcard { text-decoration:none; color:inherit; } .rmcard.on { outline:2px solid var(--accent); }
+.rmkeys { display:flex; flex-wrap:wrap; gap:8px; } .rmkeys figure { margin:0; }
+.rmkeys img { height:150px; width:auto; border-radius:8px; cursor:pointer; border:2px solid transparent; }
+.rmkeys img.on { border-color:var(--accent); } .rmkeys img.dim { opacity:.6; cursor:default; }
+.rmref { gap:10px; } .rmref figure { margin:0; } .rmref img { height:160px; border-radius:8px; }
+.rmout { margin:8px 0 14px; } .rmout video, video.rmsrc { width:100%; max-width:960px; border-radius:8px; background:#000; }
+#rmdetail textarea { width:100%; }

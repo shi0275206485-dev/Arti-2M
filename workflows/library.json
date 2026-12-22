@@ -81,6 +81,221 @@
    "t": 1795163322.2720258,
    "est_seconds": 240,
    "chunk_budget": 900
+  },
+  "ltx_2_3_dev_fp8_20261212_183311": {
+   "name": "LTX-2.3 图生视频（dev fp8，原默认）",
+   "role": "i2v",
+   "bind": {
+    "image": [
+     "269",
+     "image"
+    ],
+    "prompt": [
+     "320:319",
+     "value"
+    ],
+    "seconds": [
+     "320:301",
+     "value"
+    ],
+    "seed": [
+     "320:277",
+     "noise_seed"
+    ],
+    "width": [
+     "320:312",
+     "value"
+    ],
+    "height": [
+     "320:299",
+     "value"
+    ],
+    "output": [
+     "75",
+     "filename_prefix"
+    ]
+   },
+   "fixed": {},
+   "fps": 24,
+   "frame_multiple": 1,
+   "file": "workflows/user/ltx_2_3_dev_fp8_20261212_183311.json",
+   "t": 1797053591.1463287
+  },
+  "ltx_2_3_ia2v_dev_fp8_20261212_183311": {
+   "name": "LTX-2.3 对口型 ia2v（dev fp8）",
+   "role": "lipsync",
+   "bind": {
+    "image": [
+     "269",
+     "image"
+    ],
+    "prompt": [
+     "320:319",
+     "value"
+    ],
+    "seconds": [
+     "320:301",
+     "value"
+    ],
+    "seed": [
+     "320:277",
+     "noise_seed"
+    ],
+    "width": [
+     "320:312",
+     "value"
+    ],
+    "height": [
+     "320:299",
+     "value"
+    ],
+    "output": [
+     "75",
+     "filename_prefix"
+    ],
+    "audio": [
+     "900",
+     "audio"
+    ]
+   },
+   "fixed": {},
+   "fps": 24,
+   "frame_multiple": 1,
+   "file": "workflows/user/ltx_2_3_ia2v_dev_fp8_20261212_183311.json",
+   "t": 1797053591.1505134
+  },
+  "ltx_2_5_ia2v_distilled_int8": {
+   "name": "LTX-2.5 对口型 ia2v（distilled int8，G 盘；口型会拖尾）",
+   "role": "lipsync",
+   "bind": {
+    "image": [
+     "269",
+     "image"
+    ],
+    "prompt": [
+     "320:319",
+     "value"
+    ],
+    "seconds": [
+     "320:301",
+     "value"
+    ],
+    "seed": [
+     "320:277",
+     "noise_seed"
+    ],
+    "width": [
+     "320:312",
+     "value"
+    ],
+    "height": [
+     "320:299",
+     "value"
+    ],
+    "output": [
+     "75",
+     "filename_prefix"
+    ],
+    "audio": [
+     "900",
+     "audio"
+    ]
+   },
+   "fixed": {},
+   "fps": 24,
+   "frame_multiple": 1,
+   "file": "workflows/ltx25_ia2v_api.json",
+   "t": 1797202502.8219912
+  },
+  "wan22_i2v_720p": {
+   "role": "i2v",
+   "bind": {
+    "image": [
+     "10",
+     "image"
+    ],
+    "prompt": [
+     "6",
+     "text"
+    ],
+    "seed": [
+     "13",
+     "noise_seed"
+    ],
+    "frames": [
+     "12",
+     "length"
+    ],
+    "width": [
+     "20",
+     "width"
+    ],
+    "height": [
+     "20",
+     "height"
+    ],
+    "output": [
+     "17",
+     "filename_prefix"
+    ]
+   },
+   "fps": 16,
+   "frame_multiple": 4,
+   "file": "workflows/wan22_i2v_api.json",
+   "t": 1797628632.3684428,
+   "chunk_budget": 900,
+   "name": "Wan2.2 图生视频（720p，听方位稳，约 7 分钟/5s，无对口型）",
+   "fixed": {
+    "21": {
+     "megapixels": 0.92
+    }
+   },
+   "est_seconds": 480
+  },
+  "wan22_i2v_480p": {
+   "role": "i2v",
+   "bind": {
+    "image": [
+     "10",
+     "image"
+    ],
+    "prompt": [
+     "6",
+     "text"
+    ],
+    "seed": [
+     "13",
+     "noise_seed"
+    ],
+    "frames": [
+     "12",
+     "length"
+    ],
+    "width": [
+     "20",
+     "width"
+    ],
+    "height": [
+     "20",
+     "height"
+    ],
+    "output": [
+     "17",
+     "filename_prefix"
+    ]
+   },
+   "fps": 16,
+   "frame_multiple": 4,
+   "file": "workflows/wan22_i2v_api.json",
+   "t": 1797628632.3684428,
+   "chunk_budget": 900,
+   "name": "Wan2.2 图生视频（480p 快速，约 3 分钟/6s，成片放大）",
+   "fixed": {
+    "21": {
+     "megapixels": 0.4
+    }
+   },
+   "est_seconds": 200
   }
  }
 }

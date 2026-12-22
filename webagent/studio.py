@@ -4,7 +4,7 @@ Each song folder has the same layout the music scripts expect (audio/song.wav, a
 song_source.json, music/<runs>), so scripts/gen_music.py and scripts/suno_music.py run there with --root .
 An MV project takes a finished song from here (engine.import_song copies audio, score and lyrics).
 
-song.json: id, title, brief, engine (yue2|suno|upload), style, lyrics, seed, status, msg, needs, suno, current,
+song.json: id, title, brief, engine (yue2|ace|suno|upload), style, lyrics, seed, status, msg, needs, suno, current,
 runs, duration, created.   status: drafting | draft | generating | needs | ready | error
 """
 import json
@@ -16,7 +16,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SONGS = ROOT / "songs"
-ENGINES = ("yue2", "suno", "upload")
+ENGINES = ("yue2", "ace", "suno", "upload", "remix")
+GEN_ENGINES = ("yue2", "ace", "suno")   # the ones that write a song from style + lyrics
 _locks = defaultdict(threading.RLock)
 
 # Click-to-choose song settings. Values are the English tags the generators understand (YuE2's style field
@@ -50,6 +51,33 @@ def yue_flags(yue, instrumental=False):
     if instrumental and y["cot"] == "off":   # the instrumental workflow needs a planned score
         y["cot"] = "full"
     return [str(a) for k in YUE_CHOICES for a in YUE_CHOICES[k].get(y[k], [])]
+
+
+# ACE Music knobs (scripts/ace_music.py flags). key/timesig/duration "" = the model decides.
+ACE_KEYS = [f"{n} {m}" for m in ("major", "minor") for n in
+            ("C", "C#", "D", "E♭", "E", "F", "F#", "G", "A♭", "A", "B♭", "B")]
+ACE_CHOICES = {"key": [""] + ACE_KEYS, "timesig": ["", "4", "3", "6"],
+               "duration": ["", "60", "90", "120", "150", "180", "240", "300"],
+               "takes": [1, 2, 3, 4], "creativity": ["low", "normal", "high"]}
+ACE_DEFAULTS = {"key": "", "timesig": "", "duration": "", "takes": 1, "creativity": "normal"}
+
+
+def clean_ace(a):
+    a = a or {}
+    return {k: (a.get(k) if a.get(k) in ACE_CHOICES[k] else ACE_DEFAULTS[k]) for k in ACE_DEFAULTS}
+
+
+def ace_flags(a):
+    a = clean_ace(a)
+    out = []
+    for k, flag in (("key", "--key"), ("timesig", "--timesig"), ("duration", "--duration")):
+        if a[k]:
+            out += [flag, a[k]]
+    if a["takes"] > 1:
+        out += ["--takes", str(a["takes"])]
+    if a["creativity"] != "normal":
+        out += ["--creativity", a["creativity"]]
+    return out
 
 
 def clean_settings(s):
@@ -120,7 +148,7 @@ def create_song(title, brief, engine, style="", lyrics="", instrumental=False, g
         (s.dir / sub).mkdir(parents=True, exist_ok=True)
     s.save({"id": sid, "title": title or "", "brief": brief or "", "engine": engine, "style": style or "",
             "lyrics": lyrics or "", "instrumental": bool(instrumental), "genre": genre,
-            "settings": clean_settings({}), "yue": clean_yue({}), "style_custom": bool(style), "seed": 42, "status": "draft", "msg": "", "needs": None, "suno": None,
+            "settings": clean_settings({}), "yue": clean_yue({}), "ace": clean_ace({}), "style_custom": bool(style), "seed": 42, "status": "draft", "msg": "", "needs": None, "suno": None,
             "current": None, "runs": [], "duration": None, "created": time.time()})
     s.log(f"song created ({engine})")
     return s

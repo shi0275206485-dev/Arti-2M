@@ -66,6 +66,26 @@ def preview_size(w, h):
     return int(round(w * s / 2) * 2), int(round(h * s / 2) * 2)
 
 
+def split_jobs(secs, fps, f_from, f_to, n):
+    """[f_from, f_to) in up to n contiguous frame ranges, cut at section starts where one is near (a job starting
+    mid-section renders its first frame with slightly less converged EEVEE shadows). Short renders stay one job:
+    each job pays Blender's start-up and its sections' scene loading."""
+    total = f_to - f_from
+    n = max(1, min(n, total // 480))   # at least ~20s of frames per job
+    if n == 1:
+        return [(f_from, f_to)]
+    starts = sorted({round(s["start"] * fps) for s in secs} & set(range(f_from + 1, f_to)))
+    cuts, chunk = [], total / n
+    for k in range(1, n):
+        want = f_from + round(k * chunk)
+        near = [c for c in starts if abs(c - want) <= 0.2 * chunk]
+        cut = min(near, key=lambda c: abs(c - want)) if near else want
+        if cut > (cuts[-1] if cuts else f_from) and cut < f_to:
+            cuts.append(cut)
+    edges = [f_from] + cuts + [f_to]
+    return list(zip(edges, edges[1:]))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--spec", default="shots/vj.json")
@@ -78,6 +98,9 @@ def main():
     ap.add_argument("--end", type=float)
     ap.add_argument("--preview", action="store_true")
     ap.add_argument("--audio", default="audio/song.wav", help="muxed into --preview renders")
+    ap.add_argument("--jobs", type=int, default=int(os.environ.get("VJ_JOBS") or 3),
+                    help="Blender processes rendering parts of the range at once (the GPU is idle while one "
+                         "process updates the scene in Python; 3 jobs measured 1.37x faster at 1080p)")
     ap.add_argument("--blender")
     ap.add_argument("--stills", help="directory for test stills (see above)")
     ap.add_argument("--thumb", help="model file: render a thumbnail of it alone to --out (a .jpg)")
@@ -119,54 +142,74 @@ def main():
     frames.mkdir(exist_ok=True)
     have = sorted(frames.glob("f_*.jpg"))
     if have:   # resume: the newest frame may be half written
-        newest = max(have, key=lambda p: p.stat().st_mtime)
-        newest.unlink()
-        print(f"vj: resuming, {len(have) - 1} frames already rendered", flush=True)
+        for newest in sorted(have, key=lambda p: p.stat().st_mtime)[-max(1, args.jobs):]:
+            newest.unlink()
+        print(f"vj: resuming, {len(have) - max(1, args.jobs)} frames already rendered", flush=True)
     # Blender skips frames whose file exists (use_overwrite off), so only the missing ones are rendered
-    cmd = [exe, "-b", "--factory-startup", "-P", str(HERE / "blender_vj.py"), "--",
-           "--spec", str(Path(args.spec).resolve()), "--curves", str(Path(args.curves).resolve()),
-           "--frames", str(frames.resolve()), "--width", str(W), "--height", str(H), "--samples", str(samples),
-           "--start", f"{t_from:.4f}", "--end", f"{t_to:.4f}", "--no-overwrite"]
-    print(f"vj: Blender {exe}\nvj: {W}x{H}, {samples} samples, {t_from:.1f}-{t_to:.1f}s ({f_to - f_from} frames)",
-          flush=True)
+    jobs = split_jobs(secs, fps, f_from, f_to, 1 if args.preview else args.jobs)
+    print(f"vj: Blender {exe}\nvj: {W}x{H}, {samples} samples, {t_from:.1f}-{t_to:.1f}s ({f_to - f_from} frames)"
+          + (f", {len(jobs)} parallel jobs" if len(jobs) > 1 else ""), flush=True)
     t0 = time.time()
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                            errors="replace")
+    procs = []
+    for k, (ja, jb) in enumerate(jobs):
+        cmd = [exe, "-b", "--factory-startup", "-P", str(HERE / "blender_vj.py"), "--",
+               "--spec", str(Path(args.spec).resolve()), "--curves", str(Path(args.curves).resolve()),
+               "--frames", str(frames.resolve()), "--width", str(W), "--height", str(H), "--samples", str(samples),
+               "--start", f"{ja / fps:.6f}", "--end", f"{jb / fps:.6f}", "--no-overwrite"]
+        procs.append(subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                      encoding="utf-8", errors="replace"))
     stop_file = os.environ.get("MV_STOP_FILE")
-    stopped = []
+    stopped, bad, tails = [], [], [[] for _ in procs]
+    lock = threading.Lock()
+
+    def kill_all():
+        for q in procs:
+            if q.poll() is None:
+                q.kill()
 
     def watch():
-        while proc.poll() is None:
+        while any(q.poll() is None for q in procs):
             if stop_file and Path(stop_file).exists():
                 stopped.append(1)
-                proc.kill()
+                kill_all()
                 return
             time.sleep(1)
 
+    def read(k, proc):
+        tag = f"[{k + 1}] " if len(procs) > 1 else ""
+        for line in proc.stdout:
+            line = line.rstrip()
+            with lock:
+                tails[k] = (tails[k] + [line])[-30:]
+                if HANDLER_ERR in line and not bad:
+                    bad.append(line)
+                    kill_all()   # every later frame would be wrong too
+                elif bad and len(bad) < 25:
+                    bad.append(line)
+                if line.startswith("vj:") or "Error" in line or "Traceback" in line:
+                    print(tag + line, flush=True)
+
     threading.Thread(target=watch, daemon=True).start()
-    tail, bad = [], []
-    for line in proc.stdout:
-        line = line.rstrip()
-        tail = (tail + [line])[-30:]
-        if HANDLER_ERR in line and not bad:
-            bad.append(line)
-            proc.kill()   # every later frame would be wrong too
-        elif bad and len(bad) < 25:
-            bad.append(line)
-        if line.startswith("vj:") or "Error" in line or "Traceback" in line:
-            print(line, flush=True)
-    rc = proc.wait()
+    readers = [threading.Thread(target=read, args=(k, q), daemon=True) for k, q in enumerate(procs)]
+    for r in readers:
+        r.start()
+    rcs = [q.wait() for q in procs]
+    for r in readers:
+        r.join()
     if bad:
-        bad_frames = sorted(frames.glob("f_*.jpg"), key=lambda q: q.stat().st_mtime)[-3:]
+        bad_frames = sorted(frames.glob("f_*.jpg"), key=lambda q: q.stat().st_mtime)[-3 * len(procs):]
         for q in bad_frames:   # rendered after (or while) the update failed
             q.unlink(missing_ok=True)
         raise SystemExit("vj: the frame update failed in Blender:\n" + "\n".join(bad))
     if stopped:
         print(f"vj: stopped; {len(list(frames.glob('f_*.jpg')))} frames kept for resuming", flush=True)
         sys.exit(3)
-    if rc != 0:
-        print("\n".join(tail), flush=True)
-        raise SystemExit(f"Blender exited with {rc}")
+    for k, rc in enumerate(rcs):
+        if rc != 0:
+            print("\n".join(tails[k]), flush=True)
+            raise SystemExit(f"Blender exited with {rc}")
+    if len(procs) > 1:
+        print(f"vj: {f_to - f_from} frames in {time.time() - t0:.0f}s with {len(procs)} jobs", flush=True)
     missing = [f for f in range(f_from, f_to) if not (frames / f"f_{f:05d}.jpg").exists()]
     if missing:
         raise SystemExit(f"vj: {len(missing)} frames missing after the render (first {missing[0]})")

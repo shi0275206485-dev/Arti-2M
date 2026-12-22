@@ -45,14 +45,18 @@ def split_tokens(text):
 
 
 def language(lines):
+    """By majority: one stray Chinese word in English lyrics (Take it slow: 揭露) made Whisper decode the
+    whole English song as Chinese, hallucinating the first two minutes."""
     text = " ".join(l["text"] for l in lines)
+    cjk = len(re.findall(r"[぀-ヿ가-힯㐀-鿿]", text))
+    latin = len(re.findall(r"[A-Za-z]+", text))
+    if cjk <= latin:
+        return "en"
     if re.search(r"[぀-ヿ]", text):
         return "ja"
     if re.search(r"[가-힯]", text):
         return "ko"
-    if re.search(r"[㐀-鿿]", text):
-        return "zh"
-    return "en"
+    return "zh"
 
 
 def transcribe(vocals, model, cache, lang="en"):

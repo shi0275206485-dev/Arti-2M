@@ -75,6 +75,7 @@ function rangeBar() {
       <option value="custom" ${custom ? "selected" : ""}>${t("自定义小节")}</option></select>
     <span id="bcustom" class="${custom ? "" : "hidden"}">${t("从")} <select id="bfrom">${barOpt(a)}</select> ${t("到")} <select id="bto">${barOpt(b)}</select></span>
     <span class="muted">${t("画幅")}</span><select id="baspect">${["16:9", "9:16", "1:1"].map((x) => `<option ${o.aspect === x ? "selected" : ""}>${x}</option>`).join("")}</select>
+    <span class="muted">${t("镜头节奏")}</span><select id="bpacing"><option value="beat" ${o.pacing !== "script" ? "selected" : ""}>${t("按节拍快切")}</option><option value="script" ${o.pacing === "script" ? "selected" : ""}>${t("按剧本长镜头")}</option></select>
     <button id="bropts" class="hidden">${t("应用并重新设计分镜")}</button>
     <span class="muted">${d.range ? t("当前：小节 {0}–{1}", a, b) : t("当前：整首")} · ${esc(o.vmode)}</span></div>`;
 }
@@ -167,12 +168,12 @@ function bindBoard() {
   const mp = $("#bmergep"); if (mp) mp.onclick = () => boardEdit((rows) => { const p = rows[board.sel - 1]; rows.splice(board.sel - 1, 2, { ...p, last_bar: r.last_bar }); board.sel -= 1; });
   $("#bundo").onclick = () => initBoard(true);
   const showApply = () => { $("#bcustom").classList.toggle("hidden", $("#brange").value !== "custom"); $("#bropts").classList.remove("hidden"); };
-  ["#brange", "#bfrom", "#bto", "#baspect"].forEach((id) => { const el = $(id); if (el) el.onchange = showApply; });
+  ["#brange", "#bfrom", "#bto", "#baspect", "#bpacing"].forEach((id) => { const el = $(id); if (el) el.onchange = showApply; });
   $("#bropts").onclick = async () => {
     const rv = $("#brange").value;
     const range = rv === "custom" ? { bars: [+$("#bfrom").value, +$("#bto").value] } : rv;
     if (!confirm(t("改范围/画幅会重新设计分镜，之后的首帧和视频都要重新生成（旧文件保留）。继续？"))) return;
-    try { await api(`/api/projects/${cur}/opts`, { range, aspect: $("#baspect").value }); }
+    try { await api(`/api/projects/${cur}/opts`, { range, aspect: $("#baspect").value, pacing: $("#bpacing").value }); }
     catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
     await api(`/api/projects/${cur}/action`, { task: "regen_design" });
     board = null; lastPanelKey = ""; refresh();

@@ -140,6 +140,40 @@ def voice_curve(vocals, n, fps):
     return envelope(np.clip((r - lo) / max(hi - lo, 1e-6), 0, 1), 0.85, 0.45)
 
 
+def harmony_curves(path, n, fps):
+    """From analysis/harmony.json (scripts/harmony.py): tension 0..1 (rises over half a bar on dominant / borrowed
+    chords and into a chorus, lets go fast on the home chord), glow (a major lift / chorus downbeat, dies over a
+    bar), chordhit (1 at each chord change, decays in 0.35 s). {} without the file."""
+    if not path.exists():
+        return {}
+    import harmony
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    if not doc.get("chords"):
+        return {}
+    mc = harmony.motion_curve(doc, step=1 / fps)
+    tension, glow = np.zeros(n), np.zeros(n)
+    for t, ts, _, _, g in mc:
+        f = int(round(t * fps))
+        if 0 <= f < n:
+            tension[f], glow[f] = ts, g
+    last = len(mc) - 1
+    if last + 1 < n and mc:   # past the last chord: hold the last values
+        tension[last + 1:], glow[last + 1:] = mc[-1][1], 0
+    changes = [c["start"] for c in doc["chords"][1:] if c["name"]]
+    # chordno: which chord this is (counts every change - a new light look per chord); chorddeg: the chord's root
+    # in semitones above the key's tonic + 12 for minor chords, -1 in no chord (the same chord, the same colour)
+    kroot = harmony.parse_chord(doc.get("key", "C").split()[0])[0] or 0
+    chordno, chorddeg = np.zeros(n), np.full(n, -1.0)
+    for i, c in enumerate(doc["chords"]):
+        a, b = int(round(c["start"] * fps)), int(round(c["end"] * fps)) if i + 1 < len(doc["chords"]) else n
+        chordno[a:b] = i
+        root, q = harmony.parse_chord(c["name"]) if c["name"] else (None, None)
+        if root is not None:
+            chorddeg[a:b] = (root - kroot) % 12 + (12 if q == "min" else 0)
+    return {"tension": tension, "glow": glow, "chordhit": impulses(changes, n, fps, 0.35),
+            "chordno": chordno, "chorddeg": chorddeg}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--beats", default="analysis/beats.json")
@@ -206,6 +240,7 @@ def main():
             build[lo_:a] = np.linspace(0, 1, a - lo_, endpoint=False) ** 2 if a > lo_ else 0
             d = max(1, int(round(0.5 * fps)))
             drop[a:a + d] = np.maximum(drop[a:a + d], 1 - np.arange(min(d, n - a)) / d)
+    harm = harmony_curves(Path(args.beats).with_name("harmony.json"), n, fps)
     r3 = lambda x: [round(float(v), 3) for v in x]
     out = {"fps": fps, "frames": n, "duration": dur, "kick_source": src,
            "kick": r3(impulses(kicks, n, fps, 0.3)), "beat": r3(impulses(beats["beats"], n, fps, 0.2)),
@@ -216,6 +251,7 @@ def main():
            "sections": [{"name": s["name"], "start": s["start"], "end": s["end"],
                          "energy": s.get("mean_energy", 0.5), "loud": is_loud[k]}
                         for k, s in enumerate(beats["sections"])]}
+    out.update({k: r3(v) for k, v in harm.items()})
     Path(args.out).write_text(json.dumps(out), encoding="utf-8")
     print(f"vj curves: {n} frames @ {fps} fps, {len(kicks)} kicks ({src}), {len(snares)} snares, "
           f"{len(out['sections'])} sections ({sum(is_loud)} loud) -> {args.out}")

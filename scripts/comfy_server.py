@@ -23,6 +23,7 @@ import requests
 INSTALL = Path(r"D:\Comfy-Desktop\ComfyUI-Installs\ComfyUI\ComfyUI")
 PYTHON = INSTALL / ".venv" / "Scripts" / "python.exe"
 MODEL_PATHS = Path(os.environ["APPDATA"]) / "Comfy Desktop" / "instance-model-paths" / "inst-1794813914203.yaml"
+EXTRA_PATHS = Path(__file__).resolve().parents[1] / "config" / "extra_model_paths_g.yaml"   # G:\models (LTX 2.5)
 SHARED = Path(r"D:\Comfy-Desktop\ComfyUI-Shared")
 ROOT = Path(__file__).resolve().parents[1]
 STATE = ROOT / ".comfy_server.json"
@@ -43,6 +44,7 @@ def start(args):
     port = args.host.split(":")[1]
     cmd = [str(PYTHON), "main.py", "--listen", "127.0.0.1", "--port", port,
            "--extra-model-paths-config", str(MODEL_PATHS),
+           *(["--extra-model-paths-config", str(EXTRA_PATHS)] if EXTRA_PATHS.exists() else []),
            "--input-directory", str(SHARED / "input"),
            "--output-directory", str(SHARED / "output")]
     if args.cache_none:

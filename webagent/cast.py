@@ -60,6 +60,56 @@ FRAMING = {   # by category: people show head and shoulders, everything else the
     "other": "Character reference image of {look}. Front view, the whole character centered and fully visible",
 }
 DEFAULT_RENDER = {"cartoon": "anime"}
+# a character drawn from the user's own picture (cast/<id>/source.png): "orig" keeps that picture's art style,
+# the other renders restyle it; the picture itself (squared) is offered as candidate 0
+ORIG = "orig"
+ORIG_RENDER = "the same art style and rendering as image 1"
+KEEP = {   # what must not change when the picture is redrawn as a reference portrait
+    "person": "same face, facial features, skin tone, hairstyle, hair colour, outfit and accessories",
+    "other": "same species, body shape, proportions, colours, markings, outfit and accessories",
+}
+EDIT_FRAMING = {
+    "human": "Front-facing, head and shoulders, looking straight at the camera, neutral expression",
+    "cartoon": "Front-facing, head and upper body, looking straight at the camera, friendly neutral expression",
+    "object": "Front view of the whole character, centered and fully visible",
+}
+
+
+def edit_prompt(category, render, noun, look, color):
+    """Qwen edit1 prompt: the character in the user's picture (image 1) redrawn as a clean reference portrait."""
+    person = category in ("human", "cartoon")
+    frame = EDIT_FRAMING.get(category) or f"Front view of the whole {noun or 'character'}, centered and fully " \
+                                            f"visible, looking at the camera"
+    style = ORIG_RENDER if render == ORIG else RENDERS.get(render, RENDERS["photo"])
+    return (f"Character reference portrait of the same {noun or 'character'} as in image 1: {look.strip().rstrip('.')}. {frame}. Keep "
+            f"the character identical to image 1: {KEEP['person' if person else 'other']}. Only this one "
+            f"character, nothing else from image 1's background. Even soft studio lighting with a subtle "
+            f"{color or 'neutral'} rim light, plain dark grey background, {style}, sharp focus, no text, no watermark.")
+
+
+def source_path(cid):
+    return _dir(cid) / "source.png"
+
+
+def save_source(cid, raw):
+    """The uploaded picture -> source.png (RGB, at most 2048 px, metadata dropped) and candidate 0 (the picture
+    padded to a square on the portraits' dark grey, 1024 px)."""
+    from PIL import Image, ImageOps
+    im = ImageOps.exif_transpose(Image.open(raw))
+    if im.mode in ("RGBA", "LA", "P"):
+        im = im.convert("RGBA")
+        bg = Image.new("RGBA", im.size, (58, 58, 58, 255))
+        im = Image.alpha_composite(bg, im)
+    im = im.convert("RGB")
+    im.thumbnail((2048, 2048))
+    d = _dir(cid)
+    d.mkdir(parents=True, exist_ok=True)
+    im.save(d / "source.png")
+    side = max(im.size)
+    sq = Image.new("RGB", (side, side), (58, 58, 58))
+    sq.paste(im, ((side - im.width) // 2, (side - im.height) // 2))
+    cand_path(cid, 0).parent.mkdir(parents=True, exist_ok=True)
+    sq.resize((1024, 1024), Image.LANCZOS).save(cand_path(cid, 0))
 
 
 def sheet_prompt(category, render):
@@ -218,14 +268,26 @@ class Draft:
             f.write(f"[{time.strftime('%H:%M:%S')}] {msg}\n")
 
 
-def create_draft(desc, category, render=None, name=""):
+def create_draft(desc, category, render=None, name="", image=None):
+    """image: an uploaded picture (file object) to design the character from."""
     if category not in CATEGORIES:
         raise ValueError(f"category must be one of {', '.join(CATEGORIES)}")
-    render = render if render in RENDERS else DEFAULT_RENDER.get(category, "photo")
+    if image is not None and render in (None, "", ORIG):
+        render = ORIG
+    else:
+        render = render if render in RENDERS else DEFAULT_RENDER.get(category, "photo")
     c = {"id": f"char_{time.strftime('%Y%m%d_%H%M%S')}", "created": time.time(), "status": "queued", "msg": "",
          "desc": desc.strip(), "category": category, "render": render, "name": name.strip(), "noun": "",
          "look": "", "signature_color": "", "video_desc": "", "from": {"standalone": True}, "used_in": [],
          "gens": 0}
+    if image is not None:
+        try:
+            save_source(c["id"], image)
+        except Exception as e:
+            shutil.rmtree(_dir(c["id"]), ignore_errors=True)
+            raise ValueError(f"cannot read the picture: {e}")
+        c["source"] = True
+        c["orig_cand"] = 0
     _write(c)
     return c
 
@@ -237,7 +299,7 @@ def edit_draft(cid, **kw):
     for k in ("name", "look", "signature_color", "video_desc", "desc"):
         if isinstance(kw.get(k), str):
             c[k] = kw[k].strip()
-    if kw.get("render") in RENDERS:
+    if kw.get("render") in RENDERS or (kw.get("render") == ORIG and c.get("source")):
         c["render"] = kw["render"]
     if kw.get("category") in CATEGORIES:
         c["category"] = kw["category"]

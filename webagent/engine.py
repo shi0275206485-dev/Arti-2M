@@ -21,7 +21,7 @@ from pathlib import Path
 
 import psutil
 
-from . import brain, cast, design, llm_local, models, studio, vj
+from . import brain, cast, design, llm_local, models, montage, remake, studio, vj
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPTS = ROOT / "scripts"
@@ -36,31 +36,110 @@ LABELS = {"concept": "Concept & lyrics", "music": "Song", "analysis": "Beat / se
           "videos": "Video clips + QC", "assemble": "Final cut"}
 VJ_LABELS = {**LABELS, "refs": "Members (none in VJ mode)", "design": "VJ plan", "frames": "Preview (skipped)",
              "videos": "Blender render"}
-MAX_QC_RETRIES = 2
+MAX_QC_RETRIES = 1        # one automatic redo; a shot that still fails is left for the user (a new seed rarely helps)
+# Measured, not asked: over 1877 finished clips the vision model called moving clips "a static image" and passed a
+# white-out. Median brightness 0-255 (the only clips over 200 were white-outs) and mean change between 2 fps frames
+# (the calmest real clip had 0.66).
+QC_WHITE, QC_BLACK, QC_STILL = 200, 4, 0.3
 QC_GIVE_UP = 3            # consecutive QC errors after which the round stops (the model is unavailable)
 # Free RAM (GB) wanted before a ComfyUI session starts (machine has 32GB; LTX leaves ~4GB free while rendering,
 # MiniMax H3 needs ~20GB: a library entry may set "min_free_ram_gb"). Below this the job pauses (needs user)
 # instead of running into Claude Code / Windows killing processes when memory runs out.
 RAM_FRAMES_GB = 10
-SIDE_JOBS = ("song:", "cast:", "model:")   # queue targets that are not MV projects
+SIDE_JOBS = ("song:", "cast:", "model:", "remake:")   # queue targets that are not MV projects
 RAM_VIDEOS_GB = 16
 RAM_LOW_GB = 2.5     # logged once per run when free RAM falls below this while a script runs
 # Creation options (project st["opts"]): video mode, style preset, aspect ratio, part of the song.
-VMODES = ("stage", "story", "visualizer", "lyric", "vj")   # lyric = stage visuals + karaoke captions on;
+VMODES = ("stage", "story", "visualizer", "lyric", "vj", "montage")   # lyric = stage visuals + karaoke captions on;
+# montage = character montage (webagent/montage.py): many characters cut on the beat with slanted panels;
 # vj = abstract audio-reactive visuals rendered by Blender EEVEE (webagent/vj.py, scripts/blender_vj.py): no ComfyUI
 # frame (Qwen) / video (LTX) / output sizes per aspect ratio; 16:9 = the scripts' own defaults (no arguments)
 ASPECTS = {"16:9": None,
            "9:16": {"frame": (768, 1344), "video": (704, 1280), "out": (720, 1280)},
            "1:1": {"frame": (1024, 1024), "video": (960, 960), "out": (1080, 1080)}}
 RANGES = ("full", "chorus", "first45")
-DEFAULT_OPTS = {"vmode": "stage", "style": None, "aspect": "16:9", "range": "full"}
+DEFAULT_OPTS = {"vmode": "stage", "style": None, "aspect": "16:9", "range": "full", "endframe": "long",
+                "pacing": "beat"}
+# Shot pacing (opts["pacing"]): beat = 1-2 bar shots cut to the music (the original design); script = long takes
+# cut by the story, LONG_MIN_S..LONG_MAX_S each. Long takes rely on end frames (END_MIN_S below). The cap is set
+# by VRAM, not by quality: a clip is generated slot + 0.3 s handle + 1 s end tail long, and past ~16 s generated
+# the full-resolution second pass no longer fits (its first step alone took 5-7 min; 16 s slots = 17.3 s -> ~600 s
+# per clip, 15 s -> ~270 s, 16 s -> ~350 s), so 14 s slots (15.3 s generated).
+PACINGS = ("beat", "script")
+LONG_MIN_S, LONG_MAX_S = 7.0, 14.0
+# End frames (2026-12): shots at least this long (with members and an end_state) get an end frame that LTX-2.5 is
+# anchored to. Long shots drift (15 s: medium shot pushed into a big close-up, necks bent); an end frame edited from
+# the first frame (same camera, new pose) holds the framing. opts["endframe"]: long (default) / all / off.
+END_MIN_S = 7.0
+END_SEEDS = 3   # end-frame seeds tried per round until the framing matches the first frame
+# end pose that did not change from the first frame (the storyboard often repeats the action): a fixed, clearly
+# visible change is added. The local model's own suggestions were too weak ("leaning their heads together").
+END_CHANGE = {1: "now looking down with eyes closed and a soft smile",
+              2: "now resting their heads together, eyes closed, smiling softly"}
+# the same for helmeted / masked people and shots with weapons or props (Over the Ridge: a smile on a full-face helmet)
+END_CHANGE_ACTION = {1: "now standing still with the head turned to one side and the arms lowered",
+                     2: "now standing a step apart, both turned toward each other, arms lowered"}
+
+
+FACE_MODEL = Path("E:/models/face_detection/face_detection_yunet_2023mar.onnx")   # OpenCV zoo YuNet, 230 KB
+
+
+def faces(path):
+    """Face boxes as (cx, cy, h) in image fractions, left to right; None without OpenCV / the YuNet model.
+    YuNet, not the Haar cascade: Haar misses tilted / eyes-closed faces, which are exactly the end poses we ask for."""
+    try:
+        import cv2
+    except ImportError:
+        return None
+    im = cv2.imread(str(path))
+    if im is None or not FACE_MODEL.exists():
+        return None
+    H, W = im.shape[:2]
+    det = cv2.FaceDetectorYN.create(str(FACE_MODEL), "", (W, H), 0.6)
+    _, r = det.detect(im)
+    r = [] if r is None else sorted(r.tolist(), key=lambda x: x[0])
+    return [((x + w / 2) / W, (y + h / 2) / H, h / H) for x, y, w, h, *_ in r]
+
+
+def same_framing(first, end):
+    """'' when the end frame keeps the first frame's framing, else the problem. The edit model redraws a bigger pose
+    change as a wider shot (s050: waist-up -> knees); the local vision model did not notice. Compares the faces' mean
+    size (camera distance) and mean position; one face moving alone is the pose change itself (heads together)."""
+    a, b = faces(first), faces(end)
+    if not a or b is None:
+        return ""   # no OpenCV / model, or no detectable face (e.g. a creature): nothing to compare
+    if len(b) != len(a):
+        return f"{len(a)} faces in the first frame, {len(b)} in the end frame"
+    mean = lambda fs, i: sum(f[i] for f in fs) / len(fs)
+    ratio = mean(b, 2) / mean(a, 2)
+    if not 0.88 <= ratio <= 1.15:
+        return f"faces {round(100 * (ratio - 1)):+d}% in size (the shot got {'closer' if ratio > 1 else 'wider'})"
+    if abs(mean(b, 0) - mean(a, 0)) > 0.08 or abs(mean(b, 1) - mean(a, 1)) > 0.06:
+        return "the people moved in the frame (camera or position changed)"
+    return ""   # no OpenCV / no detectable face (e.g. a creature): nothing to compare
+    if len(b) != len(a):
+        return f"{len(a)} faces in the first frame, {len(b)} in the end frame"
+    for (x0, y0, h0), (x1, y1, h1) in zip(a, b):
+        if abs(h1 / h0 - 1) > 0.15:
+            return f"a face is {round(100 * (h1 / h0 - 1))}% {'larger' if h1 > h0 else 'smaller'} (camera moved)"
+        if abs(x1 - x0) > 0.06 or abs(y1 - y0) > 0.06:
+            return "a face moved in the frame (camera or position changed)"
+    return ""
 STYLES_FILE = ROOT / "data" / "mv_styles.json"
 # post-production (st["post"]): captions, music-driven effects, colour grade, upscale; per-shot offset/transition
 # live in st["overrides"][sid] next to the prompt overrides
 DEFAULT_POST = {"captions": {"on": False, "style": "classic"}, "fx": {"pulse": 0.0, "punch": 0.0, "where": "all"},
-                "grade": "none", "upscale": False, "mirror": "off"}
+                "grade": "none", "harmony": "off", "harmony_motion": "off", "upscale": False, "mirror": "off", "split": "off", "slant": "off",
+                "title": {"on": False, "text": "", "lines": [], "when": "always"}}
+HARMONY = {"off": 0.0, "light": 0.55, "strong": 1.0}   # chord colour / camera breath (scripts/harmony.py): strength
+SLANTS = ("off", "loud", "all")   # slanted panel transitions at the cuts: off / choruses and loud sections / every cut
+SPLITS = ("off", "loud", "all", "pick")   # split screen 1 -> 4 -> 9 -> 4 -> 1 per 4 bars: off / loud sections /
+# everywhere / the sections ticked on the page (post["split_secs"], section indexes)
 MIRRORS = ("off", "lr", "quad", "auto")   # mirror / kaleidoscope in the cut; auto: lr in verses, quad in choruses
 UPSCALE = {"16:9": "1920x1080", "9:16": "1080x1920", "1:1": None}   # 1:1 is already 1080x1080
+UPSCALE_2K = {"16:9": "2560x1440", "9:16": "1440x2560", "1:1": "1440x1440"}   # AI (RealESRGAN) per clip, then cut at 2K
+UPSCALES = ("off", "1080", "2k", "2k_hq")   # 2k_hq: SeedVR2 per clip (~6.5 min/clip, far more detail than RealESRGAN)
+RAM_SEEDVR2_GB = 8
 SHOT_EDIT_KEYS = ("offset", "trans")
 
 
@@ -81,8 +160,41 @@ def positive_fix(fix):
     return ", ".join(x for x in parts if x and not re.match(r"(no|not|without|never|avoid)\b", x, re.I))
 
 
+def measure_clip(clip):
+    """Major defects that can be measured: [(kind, text, prompt fix)]. Empty when ffmpeg cannot read the clip."""
+    w, h = 160, 90
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(clip), "-an", "-vf", f"fps=2,scale={w}:{h},format=gray",
+                          "-f", "rawvideo", "-"], capture_output=True).stdout
+    n = len(raw) // (w * h)
+    if n < 2:
+        return []
+    import numpy as np
+    a = np.frombuffer(raw[:n * w * h], np.uint8).reshape(n, -1).astype(np.int16)
+    light, move = float(np.median(a.mean(1))), float(np.abs(np.diff(a, axis=0)).mean())
+    out = []
+    if light >= QC_WHITE:
+        out.append(("white", f"画面大部分时间过曝发白（亮度 {light:.0f}/255）",
+                    "soft dim light, deep rich colours, the scene stays clearly visible"))
+    elif light <= QC_BLACK:
+        out.append(("black", f"画面几乎全黑（亮度 {light:.0f}/255）", "the scene is clearly lit"))
+    if move < QC_STILL:
+        out.append(("still", f"画面完全静止（变化 {move:.2f}）", "clear continuous motion"))
+    return out
+
+
 class Cancelled(Exception):
     pass
+
+
+def ace_release(log=None):
+    """Stop the ACE Music service if a song job left it running (a cancelled job kills only the client script)."""
+    if not (ROOT / "config" / "ace_music.json").exists():
+        return
+    r = subprocess.run([PY, SCRIPTS / "ace_music.py", "status"], capture_output=True, text=True)
+    if r.stdout.strip() == "running":
+        if log:
+            log("stopping the ACE Music service to free the GPU")
+        subprocess.run([PY, SCRIPTS / "ace_music.py", "stop"], capture_output=True, text=True)
 
 
 class NeedsUser(Exception):
@@ -161,6 +273,9 @@ def create_project(title, brief, mode, music_source="yue2", song_id=None, cast_i
           "post": json.loads(json.dumps(DEFAULT_POST))}
     if st["opts"]["vmode"] == "lyric":
         st["post"]["captions"]["on"] = True
+    if st["opts"]["vmode"] == "montage":   # the look of the reference edits: slanted panels at every cut
+        st["post"]["slant"] = "all"
+        st["post"]["grade"] = "silver"
     if st["opts"]["vmode"] == "vj":   # Blender VJ: image style presets do not apply (picture comes from the plan)
         st["opts"]["style"] = None
     style = next((x for x in mv_styles() if x["id"] == st["opts"].get("style")), None)
@@ -176,16 +291,95 @@ def create_project(title, brief, mode, music_source="yue2", song_id=None, cast_i
     return p
 
 
-def list_projects():
-    out = []
-    for d in sorted(PROJECTS.glob("*/project.json"), reverse=True):
+def latest_cut(pdir):
+    """The newest finished cut (output/*.mp4), or None."""
+    cuts = [f for f in Path(pdir).glob("output/*.mp4") if f.stat().st_size > 0]
+    return max(cuts, key=lambda f: f.stat().st_mtime) if cuts else None
+
+
+def _dark(img):
+    from PIL import Image, ImageStat
+    with Image.open(img) as im:
+        return sum(ImageStat.Stat(im.convert("L")).mean) < 14
+
+
+def banner_source(pdir, video=True):
+    """What the library card shows: the newest cut, else the first chosen first frame. (path, mtime) or None."""
+    cut = latest_cut(pdir) if video else None
+    if cut:
+        return cut, cut.stat().st_mtime
+    try:
+        idx = json.loads((Path(pdir) / "shots/frames/index.json").read_text(encoding="utf-8"))
+        for sid in sorted(idx):
+            f = Path(pdir) / (idx[sid].get("chosen") or "")
+            if idx[sid].get("chosen") and f.is_file():
+                return f, f.stat().st_mtime
+    except Exception:
+        pass
+    return None
+
+
+def banner(pdir):
+    """output/banner.jpg (640 wide), made again when its source is newer. From a cut: the most typical frame
+    (ffmpeg thumbnail) in the 3 s after the first chorus / loud section starts, or a third of the way in."""
+    src = banner_source(pdir)
+    if not src:
+        return None
+    f, t = src
+    out = Path(pdir) / "output/banner.jpg"
+    if out.is_file() and out.stat().st_mtime >= t:
+        return out
+    out.parent.mkdir(parents=True, exist_ok=True)
+    if f.suffix.lower() == ".mp4":
+        dur = 0.0
         try:
-            st = json.loads(d.read_text(encoding="utf-8"))
-            out.append({"id": st["id"], "title": st["title"], "mode": st["mode"],
-                        "vmode": (st.get("opts") or {}).get("vmode", "stage"),
-                        "stages": {k: v["status"] for k, v in st["stages"].items()}})
+            dur = float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of",
+                                        "default=nw=1:nk=1", str(f)], capture_output=True, text=True).stdout)
+        except ValueError:
+            pass
+        at = dur / 3
+        try:
+            secs = json.loads((Path(pdir) / "analysis/beats.json").read_text(encoding="utf-8"))["sections"]
+            loud = [x for x in secs if "chorus" in x["name"].lower() and "pre" not in x["name"].lower()] \
+                or [x for x in secs if x.get("mean_energy", 0) >= 0.6]
+            if loud and loud[0]["start"] + 2 < dur:   # song time; a cut that starts later (chorus range) uses 1/3
+                at = loud[0]["start"] + 1.0
         except Exception:
             pass
+        r = None
+        for a in (at, dur / 2, dur * 2 / 3, dur / 4):   # skip a dark frame (an intro, a black gap in a light show)
+            a = max(0.0, min(a, dur - 3.5)) if dur > 4 else 0.0
+            r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", f"{a:.2f}", "-i", str(f), "-t", "3",
+                                "-vf", "thumbnail=72,scale=640:-2", "-frames:v", "1", "-q:v", "4", str(out)],
+                               capture_output=True)
+            if r.returncode == 0 and out.is_file() and not _dark(out):
+                return out
+        still = next((x for x in [banner_source(pdir, video=False)] if x), None)
+        if still:
+            r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(still[0]), "-vf", "scale=640:-2",
+                                "-q:v", "4", str(out)], capture_output=True)
+    else:
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(f), "-vf", "scale=640:-2", "-q:v", "4",
+                            str(out)], capture_output=True)
+    return out if r.returncode == 0 and out.is_file() else None
+
+
+def list_projects():
+    """Newest first: the time of the newest cut, or when the project was created if it has none yet."""
+    out = []
+    for d in PROJECTS.glob("*/project.json"):
+        try:
+            st = json.loads(d.read_text(encoding="utf-8"))
+            src = banner_source(d.parent)
+            cut = latest_cut(d.parent)
+            out.append({"id": st["id"], "title": st["title"], "mode": st["mode"],
+                        "vmode": (st.get("opts") or {}).get("vmode", "stage"),
+                        "stages": {k: v["status"] for k, v in st["stages"].items()},
+                        "t": cut.stat().st_mtime if cut else st.get("created") or d.stat().st_mtime,
+                        "banner": int(src[1]) if src else None})
+        except Exception:
+            pass
+    out.sort(key=lambda x: x["t"], reverse=True)
     return out
 
 
@@ -198,15 +392,21 @@ class Engine:
         self.cancel_flag = False
         self.soft_stop = False       # "stop after this shot": the scripts see STOP_FILE, the engine stops after them
         # the local LLM (Unsloth Studio) and ComfyUI / YuE2 share the 16GB GPU: loading one evicts the other
-        llm_local.BEFORE_LOAD = lambda: subprocess.run([PY, SCRIPTS / "comfy_server.py", "stop"],
-                                                       capture_output=True, text=True)
+        llm_local.BEFORE_LOAD = lambda: (subprocess.run([PY, SCRIPTS / "comfy_server.py", "stop"],
+                                                        capture_output=True, text=True), ace_release())
+        llm_local.idle_watch()       # unload the local model after 10 idle minutes (cfg idle_unload_min)
         self._reset_interrupted()
         threading.Thread(target=self._loop, daemon=True).start()
 
     @staticmethod
     def _reset_interrupted():
         """A stage still marked running when the server starts was cut off by the restart (its process died with
-        the old server): show it as interrupted so the page offers to run / resume it, instead of spinning forever."""
+        the old server): show it as interrupted so the page offers to run / resume it, instead of spinning forever.
+        Not while a server is up: a bare `import webagent.server` (a code check) marked a live render interrupted."""
+        import socket
+        with socket.socket() as s:
+            if s.connect_ex(("127.0.0.1", 8700)) == 0:
+                return
         for f in PROJECTS.glob("*/project.json"):
             try:
                 p = Project(f.parent.name)
@@ -270,6 +470,9 @@ class Engine:
             if pid.startswith("model:"):
                 self._model_job(pid[6:], task, kw)
                 continue
+            if pid.startswith("remake:"):
+                self._remake_job(pid[7:], task, kw)
+                continue
             p = Project(pid)
             llm_local.LOG = p.log   # local-LLM load/unload messages go to this job's log
             try:
@@ -320,17 +523,31 @@ class Engine:
     def cast_gen(self, d, new_look=False):
         """A character on its own: the model writes the look (unless the user wrote it), then 4 portraits."""
         c = d.set(status="running", msg="")
+        src = cast.source_path(d.id) if c.get("source") else None
+        if src and not src.exists():
+            src = None
         if new_look or not c.get("look"):
             try:
-                r = brain.character(c["desc"], c["category"], c["render"], c.get("name", ""))
+                r = brain.character(c["desc"], c["category"], c["render"], c.get("name", ""), image=src)
                 c = d.set(**{k: r[k] for k in ("name", "noun", "look", "signature_color", "video_desc")})
                 d.log(f"character: {c['name']} - {c['look']}")
             except Exception as e:   # no model available: the user's own words are the look
-                if not c["desc"]:
+                if not c["desc"] and not src:
                     raise
+                if not c["desc"]:   # only a picture: the edit keeps what it shows
+                    c = d.set(desc=f"the {c['category']} character in the picture")
                 d.log(f"character: LLM unavailable ({str(e)[:150]}); using your description as the look")
                 c = d.set(look=c["desc"], name=c.get("name") or "Char", signature_color=c.get("signature_color") or "soft",
                           video_desc=c.get("video_desc") or f"the {c['category']} character")
+        if src:   # from the user's picture: Qwen edit redraws it as portraits; candidate 0 is the picture itself
+            (d.dir / "edit_prompt.txt").write_text(cast.edit_prompt(
+                c["category"], c["render"], c.get("noun"), c["look"], c.get("signature_color")), encoding="utf-8")
+            self._comfy_side_job(d, [SCRIPTS / "gen_char_from_image.py", "--image", "source.png", "--prompt-file",
+                                     "edit_prompt.txt", "--n", "3", "--start", "1", "--seed-base", 10 + 7 * c["gens"],
+                                     "--workflow", ROOT / "workflows/qwen21_edit_api.json"])
+            d.set(status="pick", gens=c["gens"] + 1)
+            d.log("portraits ready: pick one (the first is your own picture)")
+            return
         (d.dir / "members.json").write_text(json.dumps({
             "members": {"char": {"look": c["look"], "signature_color": c.get("signature_color") or "neutral"}},
             "reference_sheet_prompt": cast.sheet_prompt(c["category"], c["render"])}, indent=1, ensure_ascii=False),
@@ -339,6 +556,114 @@ class Engine:
                                  "--workflow", ROOT / "workflows/qwen21_t2i_api.json", "--seed-base", 10 + 7 * c["gens"]])
         d.set(status="pick", gens=c["gens"] + 1)
         d.log("portraits ready: pick one")
+
+    # -------- video remakes (remakes/<id>/, see webagent/remake.py and scripts/v2v.py)
+    def _remake_job(self, rid, task, kw):
+        try:
+            j = remake.Job(rid)
+            if not j.load():
+                return   # deleted while queued
+        except ValueError:
+            return
+        llm_local.LOG = j.log
+        try:
+            getattr(self, "remake_" + task)(j, **kw)
+        except Cancelled:
+            j.log(f"{task}: cancelled")
+            j.set(status="error", msg="cancelled")
+        except Exception as e:
+            j.log(f"{task}: ERROR {e}\n{traceback.format_exc()}")
+            j.set(status="error", msg=str(e)[:500])
+        finally:
+            self.current = None
+            self.proc = None
+
+    def remake_member(self, r):
+        if r["mode"] != "replace":
+            return None
+        m = cast.get(r.get("cast_id") or "") if r.get("cast_id") else None
+        if not m or not cast.ref_path(m["id"]).exists():
+            raise RuntimeError("pick a character from the cast library first")
+        return m
+
+    def remake_prep(self, j, keys=True):
+        """Size the upload (prep/), then the keyframes to pick from (LTX), or straight to 'ready' (SCAIL)."""
+        r = j.set(status="running", msg="", stage="prep")
+        member = self.remake_member(r)
+        self.sh(j, [SCRIPTS / "v2v.py", "prep", "--src", r["source"], "--mode",
+                    "replace" if r["engine"] == "scail" else "style", "--start", r["start"], "--end", r["end"]])
+        if r["engine"] == "scail":
+            shutil.copy(cast.ref_path(member["id"]), j.dir / "ref.png")
+            j.set(status="ready", stage="", key=None)
+            j.log("ready: press render")
+            return
+        if keys:
+            self.remake_keys(j)
+
+    def remake_keys(self, j, more=False):
+        """3 keyframes: the first source frame redrawn by Qwen edit (style, or the person swapped in)."""
+        r = j.set(status="running", msg="", stage="keys")
+        member = self.remake_member(r)
+        (j.dir / "key_prompt.txt").write_text(remake.key_prompt(r, member), encoding="utf-8")
+        args = [SCRIPTS / "v2v.py", "key", "--prompt-file", "key_prompt.txt", "--n", 3,
+                "--start", len(r["keys"]) if more else 0, "--seed-base", 10 + 7 * r.get("key_gens", 0)]
+        if member:
+            shutil.copy(cast.ref_path(member["id"]), j.dir / "ref.png")
+            args += ["--ref", "ref.png"]
+        if not more:
+            for f in (j.dir / "keys").glob("key*.png"):
+                f.unlink()
+        self.need_ram(j, RAM_FRAMES_GB, "keyframes")
+        self._comfy_side_job(j, args)
+        j.set(status="pick", stage="", key=None, key_gens=r.get("key_gens", 0) + 1)
+        j.log("keyframes ready: pick one")
+
+    def remake_render(self, j):
+        r = j.set(status="running", msg="", stage="render")
+        member = self.remake_member(r)
+        meta = r.get("meta") or {}
+        frames = [j.dir / "prep/first.png"]
+        if meta.get("frames"):   # middle and last frame for the description
+            n = meta["frames"]
+            for k, at in (("third", n // 3), ("two_thirds", 2 * n // 3), ("last", n - 1)):
+                f = j.dir / f"prep/{k}.png"
+                if not f.exists():
+                    subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", j.dir / "prep/src.mp4", "-vf",
+                                    f"select=eq(n\\,{at})", "-frames:v", "1", f], capture_output=True)
+                if f.exists():
+                    frames.append(f)
+        if not r.get("prompt"):   # the user may have written / edited it
+            who = (r.get("target") or "the main person") if member else ""
+            try:
+                desc = brain.remake_describe(frames, who)
+            except Exception as e:
+                j.log(f"description: model unavailable ({str(e)[:150]}); using the style words only")
+                desc = ""
+            r = j.set(prompt=remake.video_prompt(r, desc, member))
+        j.log(f"prompt: {r['prompt']}")
+        (j.dir / "prompt.txt").write_text(r["prompt"], encoding="utf-8")
+        seed = 42 + 7 * r.get("render_gens", 0)
+        if r["engine"] == "scail":
+            args = [SCRIPTS / "v2v.py", "replace", "--ref", "ref.png", "--prompt-file", "prompt.txt",
+                    "--target", r.get("target") or "person", "--seed", seed,
+                    "--ref-target", "human" if (member.get("category") or "human") in ("human", "cartoon")
+                    else (member.get("noun") or "character")]
+        else:
+            if r.get("key") is None:
+                raise RuntimeError("pick a keyframe first")
+            args = [SCRIPTS / "v2v.py", "style", "--key", f"keys/key{r['key']}.png", "--prompt-file", "prompt.txt",
+                    "--seed", seed]
+        self.need_ram(j, RAM_VIDEOS_GB, "video remake")
+        before = {p.name for p in (j.dir / "out").glob("*.mp4")} if (j.dir / "out").exists() else set()
+        t0 = time.time()
+        self._comfy_side_job(j, args)
+        new = [p for p in (j.dir / "out").glob("*.mp4") if p.name not in before] or \
+            sorted((j.dir / "out").glob("*.mp4"), key=lambda p: p.stat().st_mtime)[-1:]
+        outs = [o for o in r.get("outputs", []) if o["file"] != f"out/{new[0].name}"]
+        outs.append({"file": f"out/{new[0].name}", "t": time.time(), "engine": r["engine"], "key": r.get("key"),
+                     "prompt": r["prompt"], "secs": round(time.time() - t0)})
+        j.set(status="done", stage="", outputs=outs, render_gens=r.get("render_gens", 0) + 1)
+        j.log(f"done: out/{new[0].name} ({round(time.time() - t0)}s)")
 
     # -------- 3D models from a description (models/gen_*/, see webagent/models.py)
     def _model_job(self, mid, task, kw):
@@ -466,7 +791,8 @@ class Engine:
 
     def _complete(self, p, stage):
         st = p.load()
-        if st["mode"] == "review" and stage in CHECKPOINTS and not (stage in ("refs", "frames") and self.is_vj(p)):
+        if st["mode"] == "review" and stage in CHECKPOINTS and not (stage in ("refs", "frames") and self.is_vj(p)) \
+                and not (stage == "refs" and self.is_montage(p)):   # montage: no members, nothing to pick
             p.set_stage(stage, "waiting", "waiting for your review")
             p.log(f"{stage}: ready for review")
         else:
@@ -513,6 +839,7 @@ class Engine:
 
     def comfy(self, p, action):
         llm_local.release(p.log)   # "start" (ComfyUI) and "stop" (before YuE2) both need the GPU free
+        ace_release(p.log)
         args = [SCRIPTS / "comfy_server.py", action] + (["--cache-none"] if action == "start" else [])
         self.sh(p, args, check=(action == "start"))
 
@@ -586,7 +913,9 @@ class Engine:
         st = p.load()
         if not st["concept"] and self.is_vj(p):
             self.vj_concept(p)
-        if not st["concept"] and not self.is_vj(p):
+        if not st["concept"] and self.is_montage(p):
+            self.montage_concept(p)
+        if not st["concept"] and not self.is_vj(p) and not self.is_montage(p):
             song = self.library_song(p)
             p.log(f"asking {brain.who('concept')} for a concept" + (f" for the song '{song['title']}'..." if song else "..."))
             members = [cast.member(cid) for cid in st.get("cast") or []]
@@ -809,6 +1138,8 @@ class Engine:
     def stage_design(self, p):
         if self.is_vj(p):
             return self.vj_design(p)
+        if self.is_montage(p):
+            return self.montage_design(p)
         st = p.load()
         c = st["concept"]
         beats = p.jload("analysis/beats.json")
@@ -818,10 +1149,16 @@ class Engine:
         if rng:
             bi = {b["index"]: b for b in beats["bars"]}
             p.log(f"design: making bars {rng[0]}-{rng[1]} only ({bi[rng[0]]['start']:.1f}-{bi[rng[1]]['end']:.1f}s)")
+        harm = design.load_harmony(p.dir) if self.ensure_harmony(p) else None
+        self.ensure_imagery(p)
+        img = design.load_imagery(p.dir, beats)
         text = design.bars_text(beats, rng, p.dir)
         song = self.library_song(p)
         ctx = self.design_context(p)
-        feedback, rows, soft_retried = None, None, False
+        pace = ctx["pacing"]
+        if pace:
+            p.log(f"design: long takes of {pace['lo']}-{pace['hi']} bars ({pace['lo_s']:.0f}-{pace['hi_s']:.0f} s)")
+        feedback, rows, soft_retried, before_redo = None, None, False, None
         for attempt in range(3):
             p.log(f"asking {brain.who('design')} for the shot design (attempt {attempt + 1})...")
             t0 = time.time()
@@ -829,29 +1166,73 @@ class Engine:
             rows, errors = design.validate(raw, beats, list(info), rng, list(locs) if len(locs) > 1 else None)
             # the brief asks for 1-2 bar shots; a retry once came back as 15 shots of up to 14 bars (26 s, far
             # past what LTX renders). Only here, not in validate: the board editor may merge shots on purpose.
-            errors += [f"row {r['first_bar']}-{r['last_bar']}: {r['last_bar'] - r['first_bar'] + 1} bars is too "
-                       f"long, split it into shots of 1-2 bars" for r in rows
-                       if r["last_bar"] - r["first_bar"] + 1 > design.MAX_MODEL_BARS]
+            # Long takes: rows over pace["hi"] bars (~16 s) are fixed in code (design.fit_lengths), not by asking
+            # again - told to split one row, the local model cut the whole song into 1-3 bar shots.
+            # Beat pacing: rows over MAX_MODEL_BARS are fixed the same way (a whole redesign for one 5-6 bar row
+            # failed twice in a row and lost a good design)
+            hi = pace["hi"] if pace else design.MAX_MODEL_BARS
+            if not errors and any(r["last_bar"] - r["first_bar"] + 1 > hi for r in rows):
+                rows, notes = design.fit_lengths(rows, hi)
+                for note in notes:
+                    p.log(f"design: shot longer than {hi} bars: {note}")
+                rows, errors = design.validate(rows, beats, list(info), rng, list(locs) if len(locs) > 1 else None)
             p.log(f"design: {len(raw)} rows in {time.time() - t0:.0f}s")
             if not errors:
                 # soft check (generic / repeated actions, stage props unused): one redesign, then accept
                 soft = design.variety(rows, list(info), c.get("stage_plate") or "", c.get("subjects") or [])
+                cov, misses = design.imagery_coverage(rows, img)
+                if cov < 0.7:   # the lyric pictures (IMAGE / MOTIF bars) mostly not shown
+                    soft.append(f"only {cov:.0%} of the lyric-picture bars show their picture: " + "; ".join(misses[:8]))
+                elif img:
+                    p.log(f"design: lyric pictures shown on {cov:.0%} of their bars")
+                soft += design.motif_check(rows, img, harm, beats)   # motif inserts vs. the rhyme / singers
+                if pace:   # long takes cut into beat-length shots again (local models fall back to 1-2 bars)
+                    short = [r["first_bar"] for r in rows if r["last_bar"] - r["first_bar"] + 1 < pace["lo"]]
+                    if len(short) > max(1, len(rows) // 3):
+                        soft.append(f"{len(short)} of {len(rows)} rows are shorter than {pace['lo']} bars (rows "
+                                    f"starting at bars {', '.join(map(str, short[:12]))}): this is a long-take video, "
+                                    f"merge them into scene beats of {pace['lo']}-{pace['hi']} bars")
+                if before_redo and not pace and self.redo_worse(rows, before_redo[0]):
+                    # the redo once came back as 153 one-bar rows, each action copied over 3-4 bars (twice the
+                    # shots, worse repeats): keep the first design
+                    p.log(f"design: the redo is worse ({len(rows)} rows, mostly 1 bar) - keeping the first design "
+                          f"({len(before_redo[0])} rows)")
+                    rows, soft = before_redo
                 if not soft or soft_retried or attempt == 2:
                     for s in soft:
                         p.log(f"design (accepted anyway): {s}")
                     break
-                soft_retried = True
-                feedback = "\n".join(soft)
-                p.log(f"design too repetitive, asking again: {feedback}")
+                soft_retried, before_redo = True, (rows, soft)
+                feedback = "\n".join(soft) + ("" if pace else
+                    "\nKeep the cuts and shot lengths of your design (1-2 bars, up to 4 in calm parts): change "
+                    "what the shots show, don't split shots into 1-bar copies.")
+                p.log(f"design needs another pass, asking again: {feedback}")
                 continue
+            if before_redo:   # the redo broke a rule the first design kept: keep the first design
+                p.log(f"design: the redo has errors ({'; '.join(errors[:3])}) - keeping the first design")
+                rows = before_redo[0]
+                for s_ in before_redo[1]:
+                    p.log(f"design (accepted anyway): {s_}")
+                break
             feedback = "\n".join(errors[:30])
             p.log(f"design problems: {feedback}")
         else:
             raise RuntimeError(f"{brain.who('design')} could not produce a design that covers every bar exactly once")
+        if harm:   # cuts on chord changes, a cut at every rhyme (the model is told; local models drift)
+            notes = design.harmonic_cuts(rows, beats, harm, pace["lo"] if pace else 1, pace["hi"] if pace else 4)
+            for note in notes:
+                p.log(f"design (harmony): {note}")
+            if notes:
+                rows, _ = design.validate(rows, beats, list(info), rng, list(locs) if len(locs) > 1 else None)
         if song and song.get("instrumental"):   # no vocals: never drive a mouth (audio-only "vocal" bars can be noise)
             for r in rows:
                 r["lipsync"] = None
-        for note in design.fix_cuts(rows):   # neighbouring shots must differ visibly (else they meet as a jump cut)
+        elif pace:
+            for note in design.long_take_fixes(rows, beats, info):
+                p.log(f"design: {note}")
+        for note in design.rhyme(rows, harm, beats):   # returns of a progression are filmed like its first time
+            p.log(f"design (harmony): {note}")
+        for note in design.fix_cuts(rows, bool(pace)):   # neighbouring shots must differ visibly (else they meet as a jump cut)
             p.log(f"design: {note}")
         design.state_chain(rows)   # where each shot has to pick its members up (used by the frame QC)
         (p.dir / "shots/design_rows.json").write_text(json.dumps(rows, indent=1, ensure_ascii=False), encoding="utf-8")
@@ -877,6 +1258,148 @@ class Engine:
         for key, made in want.items():
             (p.dir / f"shots/plates/{key}.prompt.txt").write_text(made, encoding="utf-8")
 
+    # -------- character montage (MV type "montage", webagent/montage.py)
+    def is_montage(self, p):
+        return self.opts(p)["vmode"] == "montage"
+
+    def montage_concept(self, p):
+        """Like the VJ concept: a library song as it is; the look is the montage's (or the chosen style preset's)
+        frame style. No members: the characters are written in the design stage."""
+        st, song = p.load(), self.library_song(p)
+        if song:
+            c = {"title": song.get("title") or st["title"], "style": song.get("style") or "",
+                 "lyrics": song.get("lyrics") or ""}
+        else:
+            p.log(f"asking {brain.who('concept')} for title, style and lyrics (character montage)...")
+            c = brain.concept(st["brief"], None, [], "visualizer", None)
+        style = next((x for x in mv_styles() if x["id"] == self.opts(p).get("style")), None)
+        c.update(members=[], stage_plate="", lights=[], locations=[], subjects=[], montage=True,
+                 frame_style=(style or {}).get("frame_style") or montage.FRAME_STYLE,
+                 video_style=(style or {}).get("video_style") or montage.VIDEO_STYLE)
+        p.update(lambda s: s.__setitem__("concept", c))
+        p.log(f"concept: character montage of '{c['title']}'; the characters are cast in the design step")
+
+    def montage_design(self, p):
+        """The characters (kept if the page already has them, else written by the model, cast library ones
+        first) -> shots/shots.json (one shot per character) + shots/montage.json (the cut)."""
+        st = p.load()
+        chars = montage.clean_chars((st.get("montage") or {}).get("characters"))
+        if not chars:
+            o = self.opts(p)
+            n = int(o.get("montage_n") or montage.DEFAULT_N)
+            for cid in st.get("cast") or []:
+                c = cast.get(cid)
+                if c and cast.ref_path(cid).exists():
+                    chars.append({"name": c.get("name") or cid, "prompt": c.get("look") or c.get("name") or "",
+                                  "motion": "hair and light drift gently, a slow breath, the eyes look into the lens",
+                                  "cast": cid})
+            want = max(0, n - len(chars))
+            if want:
+                c = st["concept"] or {}
+                p.log(f"asking {brain.who('concept')} for {want} montage characters...")
+                try:
+                    new = brain.montage_cast(st.get("brief") or "", {"title": c.get("title"), "style": c.get("style")},
+                                             want, [x["prompt"] for x in chars], c.get("frame_style") or "")
+                except Exception as e:
+                    p.log(f"  the model could not write the characters ({str(e)[:200]}); using the default cast")
+                    new = []
+                chars += (new or montage.DEFAULT_CAST)[:want]
+            chars = montage.clean_chars(chars)
+        self.montage_write(p, chars)
+
+    def montage_timeline(self, p, shots=None):
+        """shots/montage.json from the bar grid and the page's per-section cut settings (st["montage"]["cut"];
+        a pin names a character by its content key, mapped here to its current shot id)."""
+        beats = p.jload("analysis/beats.json")
+        shots = shots or self.shots(p)
+        ids = [s["id"] for s in shots]
+        by_key = {s.get("key"): s["id"] for s in shots if s.get("key")}
+        cut = {}
+        for k, v in ((p.load().get("montage") or {}).get("cut") or {}).items():
+            v = dict(v)
+            if v.get("pin"):
+                v["pin"] = by_key.get(v["pin"])
+            cut[k] = v
+        ta = self.time_args(p)
+        cut = montage.timeline(beats, self.bar_range(p, beats), ids,
+                               float(ta[1]) if ta else 0.0, float(ta[3]) if ta else beats["duration"], cut)
+        p.jsave("shots/montage.json", cut)
+        return cut
+
+    def montage_write(self, p, chars):
+        """Write the characters as shots. An unchanged character (same picture prompt / accent / cast member) keeps
+        its first frame, clip, QC and prompt fixes even if its position (id) changed; old indexes are backed up."""
+        old = {s.get("key"): s["id"] for s in self.shots(p) if s.get("key")}
+        shots = [montage.shot_for(i, c) for i, c in enumerate(chars)]
+        for s, c in zip(shots, chars):
+            if c.get("cast"):
+                shutil.copyfile(cast.ref_path(c["cast"]), p.dir / s["frame"]["refs"][0])
+        cut = self.montage_timeline(p, shots)
+        first = {}
+        for e in cut:
+            first.setdefault(e["id"], e["start"])
+        for s in shots:   # the clip is made with the music of the character's first appearance (instrumental)
+            s["start"] = first.get(s["id"], 0.0)
+            s["end"] = round(s["start"] + s["seconds"], 3)
+        moved = {s["id"]: old.get(s["key"]) for s in shots}
+        ts = time.strftime("%Y%m%d_%H%M%S")
+        for rel in ("shots/frames/index.json", "clips/index.json"):
+            idx = p.jload(rel, {})
+            new = {sid: idx[o] for sid, o in moved.items() if o and o in idx}
+            if idx and new != idx:
+                p.jsave(rel.replace("index.json", f"index_old_{ts}.json"), idx)
+            if idx or new:
+                p.jsave(rel, new)
+
+        def f(st):
+            st["montage"] = {**(st.get("montage") or {}), "characters": chars}   # keeps the cut settings
+            for kind in ("frames", "clips"):
+                st["qc"][kind] = {sid: st["qc"][kind][o] for sid, o in moved.items() if o and o in st["qc"][kind]}
+            st["overrides"] = {sid: st["overrides"][o] for sid, o in moved.items() if o and o in st["overrides"]}
+        p.update(f)
+        p.jsave("shots/shots.json", shots)
+        self.apply_overrides(p)
+        kept = sum(1 for o in moved.values() if o)
+        p.log(f"montage: {len(shots)} characters ({kept} kept from before), {len(cut)} cuts")
+
+    def task_montage_save(self, p, characters):
+        """The page's edited character list: rewrite the shots and send frames / videos / cut back to pending."""
+        chars = montage.clean_chars(characters)
+        if not chars:
+            raise RuntimeError("the montage needs at least one character")
+        self.montage_write(p, chars)
+        idx_f, idx_c = p.jload("shots/frames/index.json", {}), p.jload("clips/index.json", {})
+        ids = [s["id"] for s in self.shots(p)]
+
+        def f(st):
+            if any(i not in idx_f for i in ids):
+                st["stages"]["frames"] = {"status": "pending", "msg": ""}
+            if any(i not in idx_c for i in ids):
+                st["stages"]["videos"] = {"status": "pending", "msg": ""}
+            st["stages"]["assemble"] = {"status": "pending", "msg": ""}
+        p.update(f)
+
+    def task_montage_recut(self, p, reframe=False):
+        """After the page changed the song range (and maybe the aspect ratio): a new cut over the new bars. The
+        characters keep their pictures and clips, unless the aspect ratio changed (then they are made again; the
+        old indexes are kept as index_old_<time>.json)."""
+        chars = montage.clean_chars((p.load().get("montage") or {}).get("characters"))
+        if not chars:
+            return self._rerun_from(p, "design")
+        if reframe:
+            ts = time.strftime("%Y%m%d_%H%M%S")
+            for rel in ("shots/frames/index.json", "clips/index.json"):
+                f0 = p.dir / rel
+                if f0.exists():
+                    f0.rename(f0.with_name(f"index_old_{ts}.json"))
+            p.update(lambda st: st.__setitem__("qc", {"frames": {}, "clips": {}}))
+        self.montage_write(p, chars)
+
+        def f(st):
+            for s in (("frames", "videos", "assemble") if reframe else ("assemble",)):
+                st["stages"][s] = {"status": "pending", "msg": ""}
+        p.update(f)
+
     # -------- VJ mode (Blender)
     def is_vj(self, p):
         return self.opts(p)["vmode"] == "vj"
@@ -898,10 +1421,26 @@ class Engine:
     def vj_design(self, p, feedback=None):
         """Audio curves for Blender + the model's plan over the bar grid -> shots/vj_plan.json + shots/vj.json."""
         beats = p.jload("analysis/beats.json")
+        self.ensure_harmony(p)   # tension / chord curves for Blender (vj_curves.harmony_curves)
         self.sh(p, [SCRIPTS / "vj_curves.py"])
         rng = self.bar_range(p, beats)
         ctx = self.vj_context(p)
         hero = self.vj_hero(p)
+        if self.vj_kind(p) == vj.PORTRAIT and not feedback:   # glowing lead pictures: no model plan needed
+            leads = vj.clean_leads(p.jload("shots/vj_plan.json") or {}) or self.vj_new_leads(p)
+            plan = vj.portrait_plan(beats, rng, leads=leads,
+                                    palette=sum(map(ord, p.dir.name)) % len(vj.PORTRAIT_PALETTES))
+            return self.vj_write(p, plan, beats)
+        if self.vj_kind(p) == vj.LIGHTSHOW and not feedback:   # one room, lit by the music: no model plan needed
+            old = (p.jload("shots/vj_plan.json") or {}).get("backdrop") or {}
+            prompt = old.get("prompt") or self.vj_backdrop_prompt(p)
+            plan = vj.lightshow_plan(beats, rng, prompt, palette=sum(map(ord, p.dir.name)) % len(vj.SHOW_PALETTES))
+            if old.get("prompt") == prompt:   # same room: keep its picture and the variants' descriptions
+                if old.get("dir"):
+                    plan["backdrop"]["dir"] = old["dir"]
+                for k, v in (plan["backdrop"].get("variants") or {}).items():
+                    v.update({"prompt": x} if (x := ((old.get("variants") or {}).get(k) or {}).get("prompt")) else {})
+            return self.vj_write(p, plan, beats)
         try:
             if hero:   # the lead model is the subject of every row
                 m = models.get(hero)
@@ -913,7 +1452,14 @@ class Engine:
                 plan["rows"] = [dict(r, template=vj.HERO) for r in plan.get("rows") or []]
             else:
                 p.log(f"asking {brain.who('design')} for the VJ plan...")
-                plan = brain.vj_design(vj.bars_text(beats, rng), ctx, vj.TEMPLATES, vj.CAMERAS, feedback)
+                if feedback and self.vj_kind(p) == vj.PORTRAIT:
+                    feedback += (" This VJ is a pulse portrait of one lead: keep the template 'portrait' for every "
+                                 "row; change palettes / intensity / speed / camera as asked.")
+                if feedback and self.vj_kind(p) == vj.LIGHTSHOW:
+                    feedback += (" This VJ is a light show in one room: keep the template 'lightshow' for every row "
+                                 "unless the user asks for other visuals; change palettes / intensity as asked.")
+                tpls = dict(vj.TEMPLATES, portrait=vj.PORTRAIT_DESC) if self.vj_kind(p) == vj.PORTRAIT else vj.TEMPLATES
+                plan = brain.vj_design(vj.bars_text(beats, rng), ctx, tpls, vj.CAMERAS, feedback)
         except Exception as e:
             if feedback:
                 raise
@@ -921,7 +1467,307 @@ class Engine:
             plan = vj.default_plan(beats, rng, hero)
         if hero:
             plan["hero"] = hero
+        old = p.jload("shots/vj_plan.json") or {}   # a rewrite keeps the light show's room and kind
+        for k in ("backdrop", "kind", "portraits"):
+            if old.get(k) and not plan.get(k):
+                plan[k] = old[k]
+        rooms = vj.bar_rooms(beats)   # light show rows from the model: each part in its own room
+        for r in plan.get("rows") or []:
+            if isinstance(r, dict) and r.get("template") == vj.LIGHTSHOW and "room" not in r:
+                r["room"] = rooms.get(r.get("first_bar"), "")
         self.vj_write(p, plan, beats)
+
+    def vj_kind(self, p):
+        """'lightshow' (one pseudo-3D room lit by the music), 'portrait' (the pulse portrait) or None (templates /
+        custom scenes / lead model)."""
+        plan = p.jload("shots/vj_plan.json") or {}
+        return plan.get("kind") or self.opts(p).get("vjkind")
+
+    def vj_new_leads(self, p):
+        """The pulse portrait's leads when the VJ is planned the first time: one per cast member picked at creation
+        (opts vjcasts; older projects vjcast), filled up to opts vjleads with leads drawn from the visual idea."""
+        o = self.opts(p)
+        casts = [c for c in (o.get("vjcasts") or ([o["vjcast"]] if o.get("vjcast") else []))][:vj.MAX_LEADS]
+        n = max(len(casts), min(vj.MAX_LEADS, int(o.get("vjleads") or 1)))
+        leads = []
+        for i in range(n):
+            x = self.vj_portrait_spec(p, cast_id=casts[i] if i < len(casts) else None,
+                                      others=[y["prompt"] for y in leads])
+            leads.append(dict(x, key=vj.LEAD_KEYS[i]))
+        return leads
+
+    def vj_portrait_spec(self, p, idea=None, cast_id=None, seed=7, others=()):
+        """{prompt, cast, seed} of one pulse-portrait lead: the model writes the picture prompt from the user's idea
+        (the project brief by default) and the cast member's look, if one is chosen; others = the other leads'
+        prompts (a new lead differs from them in the same visual style)."""
+        brief = idea if idea is not None else (p.load().get("brief") or "").strip()
+        c = cast.get(cast_id) if cast_id else None
+        if c and not cast.ref_path(cast_id).exists():
+            c = None
+        who = f"{c.get('name')}: {c.get('look')}" if c else None
+        prompt = ""
+        try:
+            p.log(f"asking {brain.who('concept')} for a pulse portrait lead...")
+            prompt = brain.vj_portrait_prompt(brief, self.vj_context(p), who, list(others)).strip()
+        except Exception as e:
+            p.log(f"  the lead prompt failed ({str(e)[:200]})")
+        if not prompt:
+            prompt = (f"{who}, drawn as glowing neon holographic line art, vivid blue violet pink gradient" if who
+                      else (f"{brief}, " if brief else "") + vj.DEFAULT_PORTRAIT)[:800]
+        p.log(f"  lead: {prompt}")
+        out = {"prompt": prompt[:800], "seed": seed}
+        if c:
+            out["cast"] = cast_id
+        return out
+
+    def vj_portrait(self, p, plan):
+        """Every pulse-portrait lead's picture + depth mesh (scripts/vj_portrait.py), shots/vj_portraits/<key>/,
+        reused per prompt / cast member / seed / aspect. A failed lead drops out of its parts (a part left without
+        leads falls back to particles)."""
+        leads = plan.get("portraits") or []
+        if not leads or not any(r["template"] == vj.PORTRAIT for r in plan["rows"]):
+            return
+        aspect = self.opts(p)["aspect"]
+        w, h = {"9:16": (928, 1664), "1:1": (1328, 1328)}.get(aspect, (1664, 928))
+        todo = []
+        for pt in leads:
+            if pt.get("cast") and not cast.ref_path(pt["cast"]).exists():
+                p.log(f"pulse portrait: cast member {pt['cast']} has no portrait any more; drawing from the prompt")
+                pt.pop("cast")
+            pt["dir"] = vj.portrait_dir(pt["prompt"], aspect, pt.get("cast"), pt.get("seed", 7))
+            if not vj.portrait_ready(p.dir / pt["dir"]):
+                pt.pop("facing", None)   # a new picture: judged again
+                todo.append(pt)
+        if todo:
+            self.vj_portrait_draw(p, todo, w, h)
+        self.vj_portrait_facing(p, leads)
+
+    def vj_portrait_facing(self, p, leads):
+        """Which way each lead's picture looks (the model looks once; kept in the picture's meta.json): the
+        render mirrors leads so two face each other."""
+        for pt in leads:
+            if not pt.get("dir"):
+                continue
+            mp = p.dir / pt["dir"] / "meta.json"
+            meta = p.jload(f"{pt['dir']}/meta.json") or {}
+            if "facing" not in meta:
+                try:
+                    meta["facing"] = brain.portrait_facing(p.dir / pt["dir"] / "image.png")
+                    p.log(f"  lead {pt.get('key', '?').upper()} faces {meta['facing']}")
+                except Exception as e:
+                    p.log(f"  lead {pt.get('key', '?').upper()}: could not tell which way it faces ({str(e)[:120]})")
+                    continue
+                mp.write_text(json.dumps(meta, indent=1, ensure_ascii=False), encoding="utf-8")
+            if meta.get("facing") in ("left", "right", "front"):
+                pt["facing"] = meta["facing"]
+
+    def vj_portrait_draw(self, p, todo, w, h):
+        p.log(f"pulse portrait: drawing {len(todo)} lead(s) and their depth (about 2 minutes each)...")
+        self.ensure_comfy(p)
+        try:
+            for pt in todo:
+                cmd = [SCRIPTS / "vj_portrait.py", "--prompt", pt["prompt"], "--dir", pt["dir"], "--width", w,
+                       "--height", h, "--seed", pt.get("seed", 7)]
+                if pt.get("cast"):
+                    cmd += ["--ref", str(cast.ref_path(pt["cast"]))]
+                try:
+                    self.sh(p, cmd)
+                except (Cancelled, NeedsUser):
+                    raise
+                except Exception as e:
+                    p.log(f"pulse portrait: lead {pt['key']} failed ({str(e)[:200]}); it is left out of its parts")
+                    pt.pop("dir", None)
+        finally:
+            self.comfy(p, "stop")
+
+    def task_vj_portrait(self, p, key=None, prompt=None, idea=None, cast_id=None, reseed=False, remove=False):
+        """Change one pulse-portrait lead (key), or add one (no key): the prompt as written, the model's from the
+        user's words (and / or a cast member), or the same prompt with another seed. remove: take it out."""
+        plan = p.jload("shots/vj_plan.json")
+        if not plan:
+            raise NeedsUser("no VJ plan yet")
+        leads = vj.clean_leads(plan)
+        old = next((x for x in leads if x["key"] == key), None) if key else None
+        if key and not old:
+            raise NeedsUser(f"no lead {key}")
+        if remove:
+            if len(leads) < 2:
+                raise NeedsUser("the last lead cannot be removed")
+            leads.remove(old)
+            p.log(f"pulse portrait: lead {key} removed")
+        else:
+            if not old and len(leads) >= vj.MAX_LEADS:
+                raise NeedsUser(f"at most {vj.MAX_LEADS} leads")
+            old = old or {}
+            cid = old.get("cast") if cast_id is None else (cast_id or None)
+            seed = old.get("seed", 7) + 1 if reseed else old.get("seed", 7)
+            others = [x["prompt"] for x in leads if x is not old]
+            if idea:                     # the model writes it from the user's words
+                pt = self.vj_portrait_spec(p, idea, cid, seed, others)
+            elif prompt:                 # as written
+                pt = {"prompt": prompt.strip()[:800], "seed": seed}
+            elif not old or cid != old.get("cast"):   # a new lead / another cast member: from the project's idea
+                pt = self.vj_portrait_spec(p, None, cid, seed, others)
+            else:                        # the same prompt again (another seed)
+                pt = {"prompt": old["prompt"], "seed": seed}
+            if cid:
+                pt["cast"] = cid
+            else:
+                pt.pop("cast", None)
+            if old:
+                pt["key"] = key
+                leads[leads.index(old)] = pt
+            else:
+                pt["key"] = next(k for k in vj.LEAD_KEYS if k not in {x["key"] for x in leads})
+                leads.append(pt)
+                p.log(f"pulse portrait: lead {pt['key']} added; it joins the loud parts")
+                for r in plan.get("rows") or []:
+                    if r.get("template") == vj.PORTRAIT and r.get("intensity", 0) >= 0.8:
+                        r["leads"] = list(dict.fromkeys((r.get("leads") or [leads[0]["key"]]) + [pt["key"]]))
+                        r.setdefault("switch", 2)
+        plan["portraits"] = leads
+        plan.pop("portrait", None)
+        if not any(r.get("template") == vj.PORTRAIT for r in plan.get("rows") or []):
+            for r in plan.get("rows") or []:
+                r["template"] = vj.PORTRAIT
+        plan["kind"] = vj.PORTRAIT
+        self.vj_write(p, plan)
+        self._vj_invalidate(p)
+
+    def vj_backdrop_prompt(self, p):
+        brief = (p.load().get("brief") or "").strip()
+        try:
+            p.log(f"asking {brain.who('concept')} for the light show's room...")
+            prompt = brain.vj_backdrop_prompt(brief, self.vj_context(p)).strip()
+            if prompt:
+                p.log(f"  room: {prompt}")
+                return prompt
+        except Exception as e:
+            p.log(f"  the room prompt failed ({str(e)[:200]}); using the default warehouse hall")
+        return vj.DEFAULT_BACKDROP
+
+    def vj_backdrop(self, p, plan):
+        """The light show's rooms: the base room (t2i picture + MoGe depth mesh) and, for each kind of part the rows
+        use (row "room": verse / chorus / ...), the same room in other materials (image-to-image from the base
+        picture, its own mesh). Folders shots/vj_backdrops/<key>/, reused per description and aspect."""
+        bd = plan.get("backdrop")
+        rows = [r for r in plan["rows"] if r["template"] == vj.LIGHTSHOW]
+        if not bd or not rows:
+            return
+        aspect = self.opts(p)["aspect"]
+        w, h = {"9:16": (928, 1664), "1:1": (1328, 1328)}.get(aspect, (1664, 928))
+        d = vj.backdrop_dir(bd["prompt"], aspect)
+        bd["dir"] = d
+        used = list(dict.fromkeys(r.get("room") for r in rows if r.get("room")))[:vj.MAX_ROOMS]
+        vs = {k: (bd.get("variants") or {}).get(k) or {} for k in used}
+        if vs:
+            bd["variants"] = vs
+        else:
+            bd.pop("variants", None)
+        missing = [k for k in used if not vs[k].get("prompt")]
+        if missing:   # the descriptions first: a local model needs the GPU, ComfyUI comes after
+            got = {}
+            try:
+                p.log(f"asking {brain.who('concept')} how the room changes for: {', '.join(missing)}...")
+                got = brain.vj_room_variants(bd["prompt"], missing, self.vj_context(p))
+            except Exception as e:
+                p.log(f"  the model failed ({str(e)[:200]}); using preset materials")
+            for k in missing:
+                vs[k]["prompt"] = (got.get(k) or vj.default_variant(k, bd["prompt"]))[:800]
+                p.log(f"  {k}: {vs[k]['prompt']}")
+        props = vj.clean_props(bd.get("props"))
+        ready = lambda x: vj.backdrop_ready(x) and all(vj.prop_ready(x, pr["text"]) for pr in props)
+        todo = [(None, d)] if not ready(p.dir / d) else []
+        for k in used:
+            vs[k]["dir"] = vj.variant_dir(d, vs[k]["prompt"])
+            if not ready(p.dir / vs[k]["dir"]):
+                todo.append((k, vs[k]["dir"]))
+        if not todo:
+            return
+        p.log(f"light show: {len(todo)} room(s) to draw / bring up to date (about 1 minute each)...")
+        self.ensure_comfy(p)
+        try:
+            for k, vd in todo:
+                what = "the base room" if k is None else f"the room for the {k}"
+                p.log(f"light show: {what}" + (" (bringing it up to date, same picture)"
+                                                if (p.dir / vd / "image.png").exists() else ""))
+                cmd = [SCRIPTS / "vj_backdrop.py", "--prompt", bd["prompt"] if k is None else vs[k]["prompt"],
+                       "--dir", vd, "--width", w, "--height", h]
+                if k is not None:
+                    if "dir" not in bd:
+                        vs[k].pop("dir", None)
+                        continue
+                    cmd += ["--base", str(p.dir / d / "image.png")]
+                for pr in props:   # the moving object: cut out (SAM3), the room behind it filled in
+                    cmd += ["--prop", pr["text"]]
+                    p.log(f"light show: '{pr['text']}' moves ({pr['motion']}) - cutting it out of {what}")
+                try:
+                    self.sh(p, cmd)
+                except (Cancelled, NeedsUser):
+                    raise
+                except Exception as e:
+                    if k is None:
+                        p.log(f"light show: the room failed ({str(e)[:200]}); those parts fall back to lasers")
+                        bd.pop("dir", None)
+                    else:
+                        p.log(f"light show: the {k} room failed ({str(e)[:200]}); that part stays in the base room")
+                        vs[k].pop("dir", None)
+        finally:
+            self.comfy(p, "stop")
+
+    def task_vj_backdrop(self, p, prompt=None, idea=None, room=None):
+        """A new room for the light show (the user's prompt, or the model's from the user's words); with room, only
+        that part's variant of the room changes."""
+        plan = p.jload("shots/vj_plan.json")
+        if not plan:
+            raise NeedsUser("no VJ plan yet")
+        bd = plan.get("backdrop") or {}
+        if room:
+            if not bd.get("prompt"):
+                raise NeedsUser("no light show room yet")
+            if idea:
+                try:
+                    p.log(f"asking {brain.who('concept')} for the {room} room: {idea[:100]}")
+                    got = brain.vj_room_variants(bd["prompt"], [room], self.vj_context(p), idea).get(room)
+                    if not got:
+                        p.log("  the model gave no description for this part; using the prompt in the box")
+                    prompt = got or prompt
+                except Exception as e:
+                    if not prompt:
+                        raise
+                    p.log(f"  the model failed ({str(e)[:200]}); using the prompt as written")
+            if not prompt:
+                raise NeedsUser("write how the room looks in this part")
+            bd.setdefault("variants", {})[room] = {"prompt": prompt.strip()[:800]}
+            p.log(f"  {room}: {prompt}")
+            plan["backdrop"] = bd
+        else:
+            if idea:
+                try:
+                    p.log(f"asking {brain.who('concept')} for the room: {idea[:100]}")
+                    prompt = brain.vj_backdrop_prompt(idea, self.vj_context(p)).strip() or prompt
+                    p.log(f"  room: {prompt}")
+                except Exception as e:
+                    if not prompt:
+                        raise
+                    p.log(f"  the model failed ({str(e)[:200]}); using the prompt as written")
+            # a new base room: the variants described the old one, so they are written again for the new one
+            plan["backdrop"] = {"prompt": prompt}
+        self.vj_write(p, plan)
+        self._vj_invalidate(p)
+
+    def task_vj_props(self, p, props=None):
+        """The moving object of the light show's rooms (e.g. the bell swings): cut it out of every room, then the
+        render shows it moving."""
+        plan = p.jload("shots/vj_plan.json")
+        if not plan or not (plan.get("backdrop") or {}).get("prompt"):
+            raise NeedsUser("no light show room yet")
+        plan["backdrop"]["props"] = vj.clean_props(props)
+        if not plan["backdrop"]["props"]:
+            plan["backdrop"].pop("props")
+            p.log("light show: nothing in the room moves now")
+        self.vj_write(p, plan)
+        self._vj_invalidate(p)
 
     def vj_hero(self, p):
         """The lead model: the one in the saved plan (changed on the plan page), else the one picked at creation."""
@@ -940,6 +1786,8 @@ class Engine:
         for n in notes:
             p.log(f"  vj plan: {n}")
         self.vj_scenes(p, plan, beats, redo, feedback)
+        self.vj_backdrop(p, plan)
+        self.vj_portrait(p, plan)
         (p.dir / "shots").mkdir(exist_ok=True)
         (p.dir / "shots/vj_plan.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False), encoding="utf-8")
         (p.dir / "shots/vj.json").write_text(json.dumps(vj.spec(plan, beats), indent=1), encoding="utf-8")
@@ -1023,7 +1871,7 @@ class Engine:
         """Pictures for image layers (t2i, one per prompt and aspect, reused when they exist)."""
         aspect = self.opts(p)["aspect"]
         w, h = {"9:16": (768, 1344), "1:1": (1024, 1024)}.get(aspect, (1344, 768))
-        todo = []
+        todo, anims = [], []
         for sc in scenes:
             for L in sc["layers"]:
                 if L["element"] != "image":
@@ -1034,7 +1882,9 @@ class Engine:
                 else:
                     L.pop("image", None)
                     todo.append((L, rel))
-        if not todo:
+                anims.append(L)
+        anims = [L for L in anims if L.get("style") == "animate" and L.get("motion_prompt")]
+        if not todo and all(self._vj_anim_ready(p, L, aspect) for L in anims):
             return
         self.ensure_comfy(p)
         for L, rel in todo:
@@ -1046,7 +1896,40 @@ class Engine:
                 raise
             except Exception as e:
                 p.log(f"vj image: failed ({str(e)[:200]}); the layer falls back to points")
+        vw, vh = {"9:16": (720, 1280), "1:1": (960, 960)}.get(aspect, (1280, 720))
+        for L in anims:   # the picture brought to life: LTX clips of it, looped in Blender
+            if not L.get("image") or self._vj_anim_ready(p, L, aspect):
+                continue
+            done = []
+            for seed, rel in zip(vj.ANIM_SEEDS, self._vj_anim_dirs(L, aspect)):
+                if not (p.dir / rel / "meta.json").exists():
+                    try:
+                        self.sh(p, [SCRIPTS / "vj_animate.py", "--image", L["image"], "--prompt", L["motion_prompt"],
+                                    "--out", rel, "--seed", seed, "--width", vw, "--height", vh])
+                    except (Cancelled, NeedsUser):
+                        raise
+                    except Exception as e:
+                        p.log(f"vj animate: failed ({str(e)[:200]})")
+                        continue
+                done.append(rel)
+            if done:
+                L["videos"] = done
+            else:
+                L.pop("videos", None)
+                p.log("vj animate: no clip; the picture is shown still")
         self.comfy(p, "stop")
+
+    @staticmethod
+    def _vj_anim_dirs(L, aspect):
+        key = hashlib.sha1(f"{L.get('image')}|{L.get('motion_prompt')}|{aspect}".encode()).hexdigest()[:12]
+        return [f"shots/vj_videos/{key}_{k}" for k in range(len(vj.ANIM_SEEDS))]
+
+    def _vj_anim_ready(self, p, L, aspect):
+        dirs = [d for d in self._vj_anim_dirs(L, aspect) if (p.dir / d / "meta.json").exists()]
+        if len(dirs) == len(vj.ANIM_SEEDS):
+            L["videos"] = dirs
+            return True
+        return False
 
     def vj_stills(self, p, plan, beats, cache, ideas):
         """3 test frames per scene, at the first row that uses it: assembled, on the strongest kick, near the end."""
@@ -1088,6 +1971,15 @@ class Engine:
 
     def vj_render(self, p, preview):
         """Blender render of shots/vj.json: a low-res preview with the song, or the full-size picture."""
+        plan = p.jload("shots/vj_plan.json") or {}
+        bd = plan.get("backdrop") or {}
+        dirs = [x.get("dir") for x in [bd, *(bd.get("variants") or {}).values()] if x.get("dir")]
+        if not preview and any((p.dir / x / "image.png").exists() and not vj.backdrop_ready(p.dir / x) for x in dirs):
+            # older rooms: same pictures, sharper texture and mesh (same folders); a failure changes the spec
+            self.vj_backdrop(p, plan)
+            beats = p.jload("analysis/beats.json")
+            (p.dir / "shots/vj_plan.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False), encoding="utf-8")
+            (p.dir / "shots/vj.json").write_text(json.dumps(vj.spec(plan, beats), indent=1), encoding="utf-8")
         self.comfy(p, "stop")   # free the GPU (and the local LLM) for Blender
         w, h = vj.VJ_SIZES[self.opts(p)["aspect"]]
         out = f"clips/vj/{'preview' if preview else 'vj'}_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
@@ -1116,6 +2008,10 @@ class Engine:
         self._vj_invalidate(p)
 
     def task_vj_save(self, p, plan):
+        old = p.jload("shots/vj_plan.json") or {}
+        for k in ("kind", "backdrop", "portraits", "portrait"):   # the page's plan may leave these out: keep the scene / leads
+            if k in old and k not in plan:
+                plan[k] = old[k]
         self.vj_write(p, plan)
         self._vj_invalidate(p)
 
@@ -1157,23 +2053,242 @@ class Engine:
             self.sh(p, [SCRIPTS / "beat_fx.py", "--pulse", fx.get("pulse") or 0, "--punch", fx.get("punch") or 0,
                         "--where", fx.get("where") or "all"])
             args += ["--fx", "analysis/fx.json"]
-        up = UPSCALE.get(o["aspect"]) if post.get("upscale") and o["vmode"] != "vj" else None   # VJ: rendered full size
-        if up:
+        up = self.upscale_size(p)
+        if up and self.upscale_mode(p) == "1080":   # 2k: the clips are AI-upscaled and the cut is made at 2K
             args += ["--upscale", up]
         if post.get("grade") and post["grade"] != "none":
             args += ["--grade", post["grade"]]
+        hc, hm = HARMONY.get(post.get("harmony"), 0), HARMONY.get(post.get("harmony_motion"), 0)
+        if hc > 0 or hm > 0:
+            args += self.harmony_args(p, hc, hm, log)
         if post.get("mirror") in MIRRORS[1:]:
             args += ["--mirror", self.mirror_spec(p, post["mirror"])]
+        if post.get("split") in SPLITS[1:] and (post["split"] != "pick" or post.get("split_secs")):
+            args += ["--split", self.split_spec(p, post["split"], post.get("split_secs"), post.get("split_times", 0),
+                                                post.get("split_n"))]
+        sl = self.slant_spec(p, post.get("slant") if post.get("slant") in SLANTS else "off", edits)
+        if sl:
+            args += ["--slant", sl]
+        ttl = post.get("title") or {}
+        if ttl.get("on"):   # poster overlay: wide-spaced title on top, up to 3 small lines (scripts/title_card.py)
+            w, h = self.out_size(p, up)
+            text = (ttl.get("text") or "").strip() or ((p.load().get("concept") or {}).get("title") or "")
+            ta = self.time_args(p)
+            dur = float(ta[3]) - float(ta[1]) if ta else p.jload("analysis/beats.json")["duration"]
+            cmd = [SCRIPTS / "title_card.py", "--title", text, "--width", w, "--height", h, "--dur", round(dur, 3),
+                   "--when", ttl.get("when") or "always", "--out", "output/title.ass"]
+            for ln in (ttl.get("lines") or [])[:3]:
+                if ln.strip():
+                    cmd += ["--line", ln.strip()]
+            if post["captions"].get("on"):
+                cmd.append("--top-lines")
+            self.sh(p, cmd)
+            args += ["--overlay", "output/title.ass"]
         if post["captions"].get("on"):
             if (p.dir / "lyrics.txt").exists() and (p.dir / "lyrics.txt").read_text(encoding="utf-8").strip():
-                w, h = (int(x) for x in up.split("x")) if up else vj.VJ_SIZES[o["aspect"]] if o["vmode"] == "vj" \
-                    else (ASPECTS[o["aspect"]] or {"out": (1280, 720)})["out"]
+                w, h = self.out_size(p, up)
                 self.sh(p, [SCRIPTS / "captions.py", "--style", post["captions"].get("style", "classic"),
                             "--width", w, "--height", h, "--out", "output/captions.ass"] + self.time_args(p))
                 args += ["--captions", "output/captions.ass"]
             elif log:
                 p.log("captions: the song has no lyrics, skipped")
         return args
+
+    @staticmethod
+    def redo_worse(rows, first):
+        """A beat-paced redesign that fell apart: far more rows than the first try, or nearly all 1-bar rows."""
+        ones = sum(r["first_bar"] == r["last_bar"] for r in rows) / max(1, len(rows))
+        return len(rows) > 1.4 * len(first) or (ones > 0.85 and len(rows) > len(first))
+
+    def ensure_imagery(self, p):
+        """analysis/imagery.json: the lyric lines whose words become pictures (brain.lyric_images), made once per
+        lyrics text (sha). Lines the model changed are dropped, a word not in its line is cleared. Never fails."""
+        song = self.library_song(p)
+        f, lyr_f = p.dir / "analysis/imagery.json", p.dir / "lyrics.txt"
+        lyrics = lyr_f.read_text(encoding="utf-8") if lyr_f.exists() else ""
+        if (song and song.get("instrumental")) or not lyrics.strip():
+            f.unlink(missing_ok=True)
+            return False
+        sha = hashlib.sha256(lyrics.encode("utf-8")).hexdigest()[:16]
+        if f.exists() and p.jload("analysis/imagery.json").get("lyrics_sha") == sha:
+            return True
+        c = p.load().get("concept") or {}
+        try:
+            r = brain.lyric_images(lyrics, c.get("title"), c.get("style"), p.load().get("brief") or "")
+        except Exception as e:
+            p.log(f"lyric pictures skipped: {e}")
+            return False
+        have = design.norm_line(lyrics)
+        def ok(it):
+            if not it or not design.norm_line(it.get("line")) or design.norm_line(it["line"]) not in have:
+                return None
+            if design.norm_line(it.get("word")) not in design.norm_line(it["line"]):
+                it["word"] = ""
+            return {k: (it.get(k) or "").strip() for k in ("line", "word", "image")}
+        motif = ok(r.get("motif"))
+        imgs = [x for x in (ok(it) for it in r.get("images") or []) if x
+                and not (motif and design.norm_line(x["line"]) == design.norm_line(motif["line"]))][:8]
+        doc = {"lyrics_sha": sha, "images": imgs, "motif": motif}
+        f.write_text(json.dumps(doc, indent=1, ensure_ascii=False), encoding="utf-8")
+        p.log(f"lyric pictures: {len(imgs)} lines" + (f", motif '{doc['motif']['image']}'" if doc["motif"] else "")
+              + " (" + "; ".join(f"{x['word'] or x['line'][:20]} -> {x['image']}" for x in imgs[:4]) + ")")
+        return True
+
+    def ensure_harmony(self, p):
+        """analysis/harmony.json (chords from the score, else estimated from the Demucs stems, ~20 s), made again
+        when the beat grid or the script is newer. False when it can't be made (logged; never fails a stage)."""
+        out, beats = p.dir / "analysis/harmony.json", p.dir / "analysis/beats.json"
+        if not beats.exists():
+            return False
+        src = SCRIPTS / "harmony.py"
+        if not out.exists() or out.stat().st_mtime < max(beats.stat().st_mtime, src.stat().st_mtime):
+            try:
+                self.sh(p, [src])
+            except Exception as e:
+                p.log(f"harmony analysis skipped: {e}")
+                return False
+        return True
+
+    def harmony_args(self, p, strength, motion, log=True):
+        """assemble.py arguments for the chord colour / camera breath (harmony.json made first if needed)."""
+        if not self.ensure_harmony(p):
+            return []
+        if log:
+            doc = p.jload("analysis/harmony.json")
+            p.log(f"harmony colour: key {doc.get('key')}, {len(doc.get('events', []))} events ({doc.get('source')})")
+        return ["--harmony", "analysis/harmony.json", "--harmony-strength", strength, "--harmony-motion", motion]
+
+    def upscale_mode(self, p):
+        """off / 1080 (plain lanczos of the cut) / 2k (RealESRGAN clips, cut at 2K) / 2k_hq (SeedVR2 clips, cut at 2K).
+        Old projects store True = 1080."""
+        u = self.post(p).get("upscale")
+        if self.opts(p)["vmode"] == "vj":   # VJ: Blender renders at full size
+            return "off"
+        return {True: "1080", False: "off", None: "off"}.get(u, u if u in UPSCALES else "off")
+
+    def upscale_size(self, p):
+        m, a = self.upscale_mode(p), self.opts(p)["aspect"]
+        return UPSCALE_2K.get(a) if m in ("2k", "2k_hq") else UPSCALE.get(a) if m == "1080" else None
+
+    def upscale_clips(self, p, size, hq=False):
+        """AI-upscale every chosen clip the cut uses: RealESRGAN (scripts/upscale_video.py, cached as
+        clips/up/<name>_<size>.mp4) or with hq SeedVR2 through ComfyUI (scripts/upscale_seedvr2.py,
+        clips/up/<name>_<size>_sv2.mp4). Returns a clips index whose chosen files point at the upscaled copies."""
+        shots = p.jload(self.cut_file(p))
+        ta = self.time_args(p)
+        t0, t1 = (float(ta[1]), float(ta[3])) if ta else (0.0, 1e9)
+        used = {x["id"] for x in shots if x["end"] > t0 + 1e-3 and x["start"] < t1 - 1e-3}
+        idx = p.jload("clips/index.json") if (p.dir / "clips/index.json").exists() else {}
+        (p.dir / "clips/up").mkdir(parents=True, exist_ok=True)
+        todo = sorted(sid for sid in used if idx.get(sid, {}).get("chosen"))
+        out = json.loads(json.dumps(idx))
+        suffix = "_sv2" if hq else ""
+        missing = [sid for sid in todo if not (p.dir / f"clips/up/{Path(idx[sid]['chosen']).stem}_{size}{suffix}.mp4").exists()]
+        if hq and missing:
+            p.log(f"SeedVR2 upscale: {len(missing)} of {len(todo)} clips to do, about {len(missing) * 6.5 / 60:.1f} h "
+                  "(finished clips are kept, a stopped run continues where it left off)")
+            self.need_ram(p, RAM_SEEDVR2_GB, "SeedVR2 upscaling")
+            self.ensure_comfy(p)
+        try:
+            for k, sid in enumerate(todo):
+                src = idx[sid]["chosen"]
+                dst = f"clips/up/{Path(src).stem}_{size}{suffix}.mp4"
+                if not (p.dir / dst).exists():
+                    n = missing.index(sid) + 1
+                    p.log(f"{'SeedVR2' if hq else 'AI'} upscale {n}/{len(missing)}: {src} -> {size}")
+                    tmp = dst[:-4] + ".part.mp4"
+                    if hq:
+                        with self.ram_watch(p, "SeedVR2 upscaling"):
+                            self.sh(p, [SCRIPTS / "upscale_seedvr2.py", src, tmp, "--size", size])
+                    else:
+                        self.sh(p, [SCRIPTS / "upscale_video.py", src, tmp, "--size", size, "--half"])
+                    (p.dir / tmp).replace(p.dir / dst)
+                out[sid]["chosen"] = dst
+        finally:
+            if hq and missing:
+                self.comfy(p, "stop")
+        (p.dir / "clips/index_up.json").write_text(json.dumps(out, indent=1), encoding="utf-8")
+        return "clips/index_up.json"
+
+    def out_size(self, p, up=None):
+        """Size of the finished cut (after the optional upscale)."""
+        o = self.opts(p)
+        if up:
+            return tuple(int(x) for x in up.split("x"))
+        return vj.VJ_SIZES[o["aspect"]] if o["vmode"] == "vj" else (ASPECTS[o["aspect"]] or {"out": (1280, 720)})["out"]
+
+    SPLIT_PATTERN = (2, 3, 2, 1)   # grid per bar of each 4-bar phrase: 4 -> 9 -> 4 -> merged back to one
+
+    @staticmethod
+    def split_phrases(nbars):
+        """How many 1 -> 4 -> 9 -> 4 -> 1 rounds fit in a section of nbars (its last bar stays whole)."""
+        return max(0, -(-(nbars - 1) // 4))
+
+    def split_spec(self, p, mode, secs=None, times=0, per=None):
+        """analysis/split.json {keys: [[t, k]], dur}: in the chosen sections 4-bar phrases (from the section
+        start) split into 2x2 on their first downbeat, 3x3 on the next, 2x2, and merge back on the fourth;
+        the last bar of a section is always whole so the next section starts clean. How many rounds per
+        section: `times` (0 = every phrase), or per section `per` {index: n} in pick mode; fewer rounds than
+        phrases are spread evenly over the section."""
+        beats = p.jload("analysis/beats.json")
+        loud = lambda sec: (("chorus" in sec["name"].lower().replace("-", "") and "pre" not in sec["name"].lower())
+                            or sec.get("mean_energy", 0) >= 0.6)
+        keys, cur = [], 1
+        for sec in beats["sections"]:
+            on = mode == "all" or (sec["index"] in (secs or []) if mode == "pick" else loud(sec))
+            bars = [b for b in beats["bars"] if b.get("section_index") == sec["index"] and b["end"] - b["start"] > 0.2]
+            total = self.split_phrases(len(bars))
+            want = int((per or {}).get(str(sec["index"]), 0) or 0) if mode == "pick" else int(times or 0)
+            want = total if want <= 0 else min(want, total)
+            chosen = {round(i * total / want + (total / want - 1) / 2) for i in range(want)} if want else set()
+            for n, b in enumerate(bars):
+                k = self.SPLIT_PATTERN[n % 4] if on and n < len(bars) - 1 and n // 4 in chosen else 1
+                if k != cur:
+                    keys.append([round(b["start"], 3), k])
+                    cur = k
+        if cur != 1:
+            keys.append([round(beats["duration"], 3), 1])
+        dur = min(0.25, 0.5 * 60.0 / max(60.0, beats.get("tempo_bpm") or 120))   # half a beat, at most 0.25 s
+        p.jsave("analysis/split.json", {"keys": keys, "dur": round(dur, 3)})
+        return "analysis/split.json"
+
+    def slant_spec(self, p, mode, edits=None):
+        """analysis/slant.json {cuts, dur, pre}: where the next shot comes in through slanted panels
+        (scripts/slant_fx.py). MV: the shot starts in the chosen sections, plus shots whose own transition is
+        "slant"; VJ (one rendered picture): bar lines, every 2 bars in loud sections and every 4 elsewhere, counted
+        from the section start. None when there are none."""
+        beats = p.jload("analysis/beats.json")
+        loud = lambda sec: (("chorus" in sec["name"].lower().replace("-", "") and "pre" not in sec["name"].lower())
+                            or sec.get("mean_energy", 0) >= 0.6)
+        secs = beats["sections"]
+        on = lambda t: mode == "all" or (mode == "loud" and any(s["start"] - 0.05 <= t < s["end"] - 0.05 and loud(s)
+                                                                for s in secs))
+        cuts = []
+        if self.opts(p)["vmode"] == "vj":
+            for sec in secs:
+                if mode == "off" or (mode == "loud" and not loud(sec)):
+                    continue
+                bars = [b for b in beats["bars"] if b.get("section_index") == sec["index"]]
+                step = 2 if loud(sec) else 4
+                cuts += [b["start"] for n, b in enumerate(bars) if n % step == 0]
+        elif (p.dir / self.cut_file(p)).exists():
+            shots = p.jload(self.cut_file(p))
+            beat = 60.0 / max(60.0, beats.get("tempo_bpm") or 120)
+            gap = min(0.5, max(0.3, beat))
+            for n, s in enumerate(shots):
+                if s.get("hold") or (n and s["id"] == shots[n - 1]["id"]):
+                    continue   # the same character plays on: no panel
+                if s["seconds"] < 2 * gap - 0.05 or (n and shots[n - 1]["seconds"] < 2 * gap - 0.05):
+                    continue   # beat-fast cuts (montage ramp): plain hard cuts, a panel would not fit
+                if n and (("offset" not in s and (edits or {}).get(s["id"], {}).get("trans") == "slant")
+                          or on(s["start"])):
+                    cuts.append(s["start"])
+        cuts = sorted({round(t, 3) for t in cuts if t > 0.3})
+        if not cuts:
+            return None
+        beat = 60.0 / max(60.0, beats.get("tempo_bpm") or 120)
+        p.jsave("analysis/slant.json", {"cuts": cuts, "dur": round(min(0.5, max(0.3, beat)), 3), "pre": 0.3})
+        return "analysis/slant.json"
 
     def mirror_spec(self, p, mode):
         """analysis/mirror.json: [start, end, lr|quad] on the song timeline; auto = quad (kaleidoscope) in choruses
@@ -1247,7 +2362,23 @@ class Engine:
         return {"title": c.get("title"), "style": c.get("style"), "brief": st.get("brief"),
                 "stage_plate": c.get("stage_plate"), "instrumental": bool(song and song.get("instrumental")),
                 "subjects": c.get("subjects") or [],
-                "vmode": self.scene_mode(p), "locations": c.get("locations") or []}
+                "vmode": self.scene_mode(p), "locations": c.get("locations") or [],
+                "pacing": self.long_takes(p),
+                # extra bar-grid columns (design.bars_text adds them when the files exist)
+                "harmony": bool(design.load_harmony(p.dir)),
+                "imagery": (p.dir / "analysis/imagery.json").exists()}
+
+    def long_takes(self, p, beats=None):
+        """Long-take pacing for the design prompt: {lo, hi (bars), lo_s, hi_s, bar_s}, or None for beat pacing."""
+        if self.opts(p).get("pacing") != "script" or self.is_vj(p) or self.is_montage(p):
+            return None
+        beats = beats or p.jload("analysis/beats.json")
+        rng = self.bar_range(p, beats)
+        lens = sorted(b["end"] - b["start"] for b in beats["bars"] if not rng or rng[0] <= b["index"] <= rng[1])
+        bar_s = lens[len(lens) // 2] if lens else 2.0
+        hi = max(1, int(LONG_MAX_S / bar_s))
+        lo = max(1, min(hi, round(LONG_MIN_S / bar_s)))
+        return {"lo": lo, "hi": hi, "lo_s": lo * bar_s, "hi_s": hi * bar_s, "bar_s": bar_s}
 
     # -------- storyboard editor (board): edit rows, keep what is still valid
     def board_apply(self, p, rows, why):
@@ -1376,6 +2507,10 @@ class Engine:
     def shots(self, p):
         return p.jload("shots/shots.json", [])
 
+    def cut_file(self, p):
+        """The shot list the cut is made of: the montage plays its characters' clips on its own timeline."""
+        return "shots/montage.json" if self.is_montage(p) else "shots/shots.json"
+
     # -------- frames
     def stage_frames(self, p):
         if self.is_vj(p):   # no low-res preview (2026-12): the plan is reviewed, then the full render runs directly
@@ -1390,6 +2525,152 @@ class Engine:
                 self.sh(p, [SCRIPTS / "gen_frames.py", "--only", ",".join(todo[i:i + 8])] + self.size_args(p, "frame"),
                         env=self.style_env(p))
         self.qc_loop(p, "frames")
+        self.end_frames(p)
+
+    def end_wanted(self, p):
+        """shot id -> end pose text (names replaced) for the shots that get an end frame. A pose the end-frame check
+        replaced (shots/end_overrides.json {sid: {orig, text}}) is used while the storyboard's text is unchanged."""
+        mode = self.opts(p).get("endframe", "long")
+        if mode == "off" or self.is_montage(p):
+            return {}
+        rows = {r["first_bar"]: r for r in p.jload("shots/design_rows.json", [])}
+        mj = p.jload("shots/members.json", {}) if (p.dir / "shots/members.json").exists() else {}
+        info = mj.get("members", {}) if isinstance(mj, dict) else {}
+        ov = p.jload("shots/end_overrides.json", {}) if (p.dir / "shots/end_overrides.json").exists() else {}
+        out = {}
+        for s in self.shots(p):
+            r = rows.get(s["bars"][0]) or {}
+            if not s["members"] or not r.get("end_state") or (mode == "long" and s["seconds"] < END_MIN_S):
+                continue
+            text = design._short(r["end_state"], dict(r, members=s["members"]), info)
+            o = ov.get(s["id"]) or {}
+            out[s["id"]] = o["text"] if o.get("orig") == text and o.get("text") else text
+        return out
+
+    def end_capable(self, p):
+        """Can this MV's video workflows take an end frame? People shots render with the lipsync role (sung
+        or with the instrumental), so that is the one that matters (wf_bindings.end_variant)."""
+        if str(SCRIPTS) not in sys.path:
+            sys.path.insert(0, str(SCRIPTS))
+        import wf_bindings as wb
+        try:
+            _, b = wb.load_role("lipsync", p.dir)
+            return wb.end_variant("lipsync", b, p.dir) is not None
+        except Exception:
+            return False
+
+    def end_frames(self, p):
+        """Make the missing / out-of-date end frames (gen_frames.py --end) and check them: the first-frame QC
+        (people, accessories), same_framing (face boxes: the edit model sometimes comes back wider, and the local
+        vision model does not notice) and brain.end_pair_check's pose_changed (an end frame equal to the first frame
+        makes LTX drift). A pose that did not change gets END_CHANGE added for the retry (kept in
+        shots/end_overrides.json). One that still fails is dropped and its shot renders without an end frame."""
+        want = self.end_wanted(p)
+        if want and not self.end_capable(p):
+            p.log(f"end frames: this MV's video workflow has no end-frame version (only the built-in LTX-2.5 "
+                  f"has one; older MVs are fixed to LTX-2.3) - {len(want)} long shots render without end frames")
+            return
+        idx = p.jload("shots/frames/index.json", {})
+
+        def stale():
+            idx.update(p.jload("shots/frames/index.json", {}))
+            e = lambda sid: (idx.get(sid) or {}).get("end") or {}
+            return [sid for sid, text in want.items() if sid in idx and not (
+                e(sid).get("chosen") and e(sid).get("from") == idx[sid].get("chosen") and e(sid).get("text") == text
+                and (p.dir / e(sid)["chosen"]).exists())
+                and e(sid).get("rejected") != {"from": idx[sid].get("chosen"), "text": text}]
+
+        (p.dir / "shots/end_frames.json").write_text(json.dumps(want, indent=1, ensure_ascii=False), encoding="utf-8")
+        todo = stale()
+        if not todo:
+            return
+        p.log(f"end frames: {len(todo)} shots ({', '.join(todo)})")
+        self.need_ram(p, RAM_FRAMES_GB, "end frames")
+        shots = {s["id"]: s for s in self.shots(p)}
+        mj = p.jload("shots/members.json", {}) if (p.dir / "shots/members.json").exists() else {}
+        info = mj.get("members") or {}
+        looks = {n: m.get("look") for n, m in info.items() if isinstance(m, dict)}
+        for attempt in (0, 1):
+            (p.dir / "shots/end_frames.json").write_text(json.dumps(want, indent=1, ensure_ascii=False),
+                                                         encoding="utf-8")
+            # framing first (face boxes, no model): the edit model often redraws a bigger pose change as a wider
+            # shot; a new seed usually keeps it, so try up to END_SEEDS seeds before the slower model checks
+            redraw, framing = list(todo), {}
+            for k in range(END_SEEDS):
+                self.ensure_comfy(p)
+                self.sh(p, [SCRIPTS / "gen_frames.py", "--end", "--force", "--only", ",".join(redraw),
+                            "--seed-offset", str(10 * attempt + k)] + self.size_args(p, "frame"), env=self.style_env(p))
+                idx = p.jload("shots/frames/index.json", {})
+                for sid in redraw:
+                    e = (idx.get(sid) or {}).get("end") or {}
+                    framing[sid] = same_framing(p.dir / idx[sid]["chosen"], p.dir / e["chosen"]) if e.get("chosen") else ""
+                redraw = [sid for sid in redraw if framing[sid]]
+                if redraw:
+                    p.log(f"end frames: framing changed for {', '.join(redraw)} - new seed")
+                if not redraw:
+                    break
+            if not brain.ready("qc"):
+                return
+            idx = p.jload("shots/frames/index.json", {})
+            failed = []
+            for sid in todo:
+                if self.stopping():
+                    raise Cancelled()
+                e = (idx.get(sid) or {}).get("end") or {}
+                if not e.get("chosen"):
+                    continue
+                if framing.get(sid):   # still wrong after END_SEEDS seeds: no need to ask the model
+                    p.log(f"end frame QC {sid} FAIL: framing: {framing[sid]}")
+                    failed.append(sid)
+                    continue
+                s = shots[sid]
+                # the end pose replaces the first frame's pose / gaze; framing, set, people and outfits stay
+                q = dict(s, prev_state=None, frame=dict(s["frame"], prompt=(
+                    f"End pose of the shot: {want[sid]}. This pose and expression replace the ones below; framing, "
+                    f"camera, set, people, outfits and accessories are as described: {s['frame']['prompt']}")))
+                try:
+                    r = brain.qc_frame(q, p.dir / e["chosen"], self.ref_paths(p, s["members"]), looks)
+                    pair = brain.end_pair_check(p.dir / idx[sid]["chosen"], p.dir / e["chosen"], want[sid],
+                                                s["video"]["prompt"])
+                except Exception as ex:
+                    p.log(f"end frame QC {sid}: error {ex} (kept unchecked)")
+                    continue
+                issues = list(r["issues"]) if not r["ok"] else []
+                fr = framing.get(sid, "")
+                if fr:
+                    issues.append(f"framing: {fr}")
+                if not pair.get("pose_changed") and attempt == 0:
+                    issues.append(f"pose did not change (start: {pair.get('start_pose', '')[:120]})")
+                    change = END_CHANGE.get(len(s["members"])) if all(
+                        design.nature(info.get(m)) == "person" for m in s["members"]) else None
+                    if change and (design.handles_props(s.get("row") or {"action": s["frame"]["prompt"]}, info)
+                                   or any(design.FACE_HIDDEN.search((info.get(m) or {}).get("look", ""))
+                                          for m in s["members"])):
+                        change = END_CHANGE_ACTION.get(len(s["members"]))   # a helmet / a sword fight: no smiles
+                    if change and "now " not in want[sid]:
+                        ov = p.jload("shots/end_overrides.json", {}) if (p.dir / "shots/end_overrides.json").exists() else {}
+                        orig = (ov.get(sid) or {}).get("orig") or want[sid]
+                        want[sid] = f"{orig.strip().rstrip('.')}, {change}"
+                        ov[sid] = {"orig": orig, "text": want[sid]}
+                        (p.dir / "shots/end_overrides.json").write_text(json.dumps(ov, indent=1, ensure_ascii=False),
+                                                                        encoding="utf-8")
+                        issues.append(f"new end pose: {want[sid]}")
+                if issues:
+                    p.log(f"end frame QC {sid} FAIL: {'; '.join(issues)}")
+                    failed.append(sid)
+                else:
+                    p.log(f"end frame QC {sid} ok: {pair.get('end_pose', '')[:120]}")
+            if not failed:
+                return
+            todo = failed
+        idx = p.jload("shots/frames/index.json", {})
+        for sid in todo:   # still failing: no end frame for these shots (gen_videos.py renders them plainly)
+            e = (idx.get(sid) or {}).get("end")
+            if e:
+                e["chosen"] = None
+                e["rejected"] = {"from": idx[sid].get("chosen"), "text": want[sid]}   # not tried again
+        (p.dir / "shots/frames/index.json").write_text(json.dumps(idx, indent=1, ensure_ascii=False), encoding="utf-8")
+        p.log(f"end frames: {', '.join(todo)} failed the check twice - rendered without an end frame")
 
     def gen_frames(self, p, ids, offset):
         self.need_ram(p, RAM_FRAMES_GB, "first frames")
@@ -1403,6 +2684,8 @@ class Engine:
             return self.vj_render(p, preview=False)
         cidx = p.jload("clips/index.json", {})
         todo = [s for s in self.shots(p) if s["id"] not in cidx]
+        if todo:
+            self.end_frames(p)   # a first frame chosen / redone since the frames step leaves its end frame stale
         self.render_clips(p, [s["id"] for s in todo], 0)
         self.qc_loop(p, "clips")
 
@@ -1425,7 +2708,8 @@ class Engine:
                 if sh[i]["video"]["mode"] != role:
                     continue
                 g = sh[i]["gen_seconds"]
-                e = b.get("est_seconds") or (75 if g < 3 else (95 if g < 4.5 else 115))
+                # long shots: 7 s 115 s, 10 s 165 s, 15 s 250-430 s on the 5080 laptop (LTX-2.5)
+                e = b.get("est_seconds") or (75 if g < 3 else (95 if g < 4.5 else (115 if g < 7 else 25 * g)))
                 if chunk and tot + e > budget:
                     chunks.append(chunk)
                     chunk, tot = [], 0
@@ -1465,7 +2749,7 @@ class Engine:
     def sample_clip(self, clip, seconds):
         tmp = Path(tempfile.mkdtemp(prefix="mvqc_"))
         out = []
-        for label, f in (("15%", 0.15), ("50%", 0.5), ("90%", 0.9)):
+        for label, f in (("3%", 0.03), ("27%", 0.27), ("50%", 0.5), ("73%", 0.73), ("95%", 0.95)):
             dest = tmp / f"{label[:-1]}.jpg"
             subprocess.run(["ffmpeg", "-v", "error", "-y", "-ss", f"{seconds * f:.2f}", "-i", str(clip),
                             "-frames:v", "1", "-vf", "scale=640:-2", str(dest)], check=False)
@@ -1479,9 +2763,21 @@ class Engine:
         s = dict(s, prev_state=(rows.get(s["bars"][0]) or {}).get("prev_state"))
         if kind == "frames":
             f = p.jload("shots/frames/index.json")[s["id"]]["chosen"]
-            return brain.qc_frame(s, p.dir / f, refs)
+            members = p.jload("shots/members.json").get("members", {}) if (p.dir / "shots/members.json").exists() else {}
+            looks = {n: m.get("look") for n, m in members.items() if isinstance(m, dict)} if isinstance(members, dict) else {}
+            subjects = [str(x) for x in (p.load().get("concept") or {}).get("subjects") or [] if x]
+            return brain.qc_frame(s, p.dir / f, refs, looks, subjects)
         c = p.jload("clips/index.json")[s["id"]]["chosen"]
-        return brain.qc_clip(s, self.sample_clip(p.dir / c, s["seconds"]), refs)
+        frames = self.sample_clip(p.dir / c, s["seconds"])
+        try:
+            r = brain.qc_clip(s, frames, refs)
+            for k, what, fix in measure_clip(p.dir / c):
+                r = dict(r, ok=False, issues=r["issues"] + [what], kinds=r["kinds"] + [k],
+                         fix=", ".join(x for x in (r["fix"], fix) if x))
+            return r
+        finally:
+            if frames:
+                shutil.rmtree(frames[0][1].parent, ignore_errors=True)
 
     def qc_loop(self, p, kind):
         if not brain.ready("qc"):
@@ -1534,6 +2830,8 @@ class Engine:
                 if not r["ok"]:
                     p.log(f"QC {kind} {sid} FAIL: {'; '.join(r['issues'])} | fix: {r['fix']}")
                     failed.append((sid, r))
+                elif r.get("minor"):
+                    p.log(f"QC {kind} {sid} ok, notes: {'; '.join(r['minor'])}")
             if gave_up:
                 checked_now = sum(1 for sid in pending if sid in p.load()["qc"][kind])
                 p.log(f"QC {kind}: stopped after {QC_GIVE_UP} errors in a row - the QC model is not available ({gave_up}). "
@@ -1545,6 +2843,9 @@ class Engine:
                 p.log(f"QC {kind} round {attempt + 1}: {len(pending) - len(failed) - errors}/{len(pending)} passed"
                       + (f", {errors} not checked (QC error; they stay unchecked and are retried next run)" if errors else ""))
             if not failed or attempt == MAX_QC_RETRIES:
+                if failed:
+                    p.log(f"QC {kind}: still not right after {MAX_QC_RETRIES} redo, please look at: "
+                          + ", ".join(sid for sid, _ in failed))
                 break
             # add the suggested fix to the prompt and re-render with a new seed; "redo" marks the shot so a stop
             # during the re-render resumes it instead of treating the failed result as final
@@ -1571,9 +2872,16 @@ class Engine:
         if self.is_vj(p):
             return self.vj_assemble(p)
         out = f"output/mv_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
-        self.sh(p, [SCRIPTS / "assemble.py", "--shots", "shots/shots.json", "--audio", "audio/song.wav",
-                    "--out", out, "--filler", self.filler(p)] + self.size_args(p, "out") + self.time_args(p)
-                + self.post_args(p))
+        if self.is_montage(p):
+            self.montage_timeline(p)
+        size = self.size_args(p, "out")
+        if self.upscale_mode(p) in ("2k", "2k_hq"):
+            up = self.upscale_size(p)
+            w, h = up.split("x")
+            size = ["--width", w, "--height", h,
+                    "--clips-index", self.upscale_clips(p, up, hq=self.upscale_mode(p) == "2k_hq")]
+        self.sh(p, [SCRIPTS / "assemble.py", "--shots", self.cut_file(p), "--audio", "audio/song.wav",
+                    "--out", out, "--filler", self.filler(p)] + size + self.time_args(p) + self.post_args(p))
         p.update(lambda s: s.__setitem__("final", out))
         p.log(f"final cut: {out}")
 
@@ -1632,7 +2940,7 @@ class Engine:
         st = s.load()
         s.set(status="drafting", msg="")
         s.log(f"asking {brain.who('song')} to write the song...")
-        r = brain.song_draft(st["brief"], "Suno" if st["engine"] == "suno" else "YuE2", st.get("instrumental"),
+        r = brain.song_draft(st["brief"], {"suno": "Suno", "ace": "ACE Music"}.get(st["engine"], "YuE2"), st.get("instrumental"),
                              st.get("genre"), st.get("settings"))
         s.set(title=r["title"], style=r["style"], lyrics="" if r["instrumental"] else r["lyrics"],
               instrumental=r["instrumental"], settings=studio.clean_settings(r["settings"]), style_custom=False,
@@ -1666,9 +2974,29 @@ class Engine:
             s.set(status="needs", needs={"reason": "pick"}, msg="pick")
             s.log("Suno made 2 takes: listen to both on suno.com, then pick one on the song page")
             return
-        self.comfy(s, "stop")   # YuE2 needs the whole GPU
+        self.comfy(s, "stop")   # YuE2 / ACE Music need the whole GPU
         slug = re.sub(r"[^A-Za-z0-9]+", "_", st["title"]).strip("_")[:20].strip("_") or "song"
         t0 = time.time() - 2
+        if st["engine"] == "ace":   # ACE Music V1 Flash: its own local service, started and stopped per song
+            bpm = (st.get("settings") or {}).get("bpm")
+            lines = []
+            ace = studio.clean_ace(st.get("ace"))
+            self.sh(s, [SCRIPTS / "ace_music.py", "--root", ".", "--id", slug, "--style", st["style"],
+                        "--seed", st["seed"]] + (["--bpm", bpm] if bpm else []) + studio.ace_flags(ace)
+                    + (["--instrumental"] if inst else ["--lyrics-file", "lyrics.txt"]), capture=lines)
+            song = s.dir / "audio/song.wav"
+            if not song.exists() or song.stat().st_mtime < t0:
+                raise RuntimeError("ACE Music produced no new audio (see the log)")
+            run = self._tagged(lines, "ACE_RUN") or {}
+            takes = run.get("takes") or []
+            if ace["takes"] > 1:   # next generation starts after the seeds this one used
+                s.set(seed=st["seed"] + ace["takes"] - 1)
+            s.set(ace_takes=takes if len(takes) > 1 else None)
+            if len(takes) > 1:
+                s.log(f"{len(takes)} takes (seeds {', '.join(str(t['seed']) for t in takes)}): take 1 is current; "
+                      "listen to the others on the song page")
+            return self._song_ready(s, {"source": "ace", "seed": (takes[0]["seed"] if takes else st["seed"]),
+                                        "run": run.get("run_dir")})
         rc = self.sh(s, [SCRIPTS / "gen_music.py", "--root", ".", "--id", slug, "--style", st["style"],
                          "--seed", st["seed"]] + (["--instrumental"] if inst else ["--lyrics-file", "lyrics.txt"])
                      + studio.yue_flags(st.get("yue"), inst),
@@ -1679,6 +3007,19 @@ class Engine:
         if rc == 1:
             s.log("WARNING: YuE2 truncated the song; consider a new seed or shorter lyrics")
         self._song_ready(s, {"source": "yue2", "seed": st["seed"], "truncated": rc == 1})
+
+    def song_ace_take(self, s, run_dir):
+        """Make another take of the last ACE generation the current song (no GPU: copies its audio and score)."""
+        takes = s.load().get("ace_takes") or []
+        t = next((x for x in takes if x["run_dir"] == run_dir), None)
+        if not t:
+            raise ValueError("not a take of the last generation")
+        r = subprocess.run([PY, SCRIPTS / "ace_music.py", "promote", "--root", ".", "--run", f"music/{run_dir}"],
+                           cwd=s.dir, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if r.returncode != 0:
+            raise ValueError((r.stderr or r.stdout).strip()[-300:] or "promote failed")
+        s.log(f"take with seed {t['seed']} is now the current song")
+        self._song_ready(s, {"source": "ace", "seed": t["seed"], "run": run_dir})
 
     def _song_needs(self, s, lines):
         needs = self._tagged(lines, "SUNO_NEEDS") or {"reason": "unknown"}
@@ -1741,6 +3082,77 @@ class Engine:
             raise RuntimeError("Suno download failed (see the log)")
         self._song_ready(s, {"source": "suno", "clip_id": clip_id})
 
+    REMIX_DEFAULT_STYLE = ("club remix, punchy four-on-the-floor drums, deep sub bass, warm synth chords, "
+                           "bright plucks, energetic, modern production")
+
+    def song_remix(self, s, new_seed=False):
+        """Sample remix (scripts/remix.py): vocal samples cut from the uploaded recording over a new YuE2 backing
+        at the recording's tempo and key. The samples are cut once per source; a new seed only redoes the backing
+        and the mix."""
+        st = s.load()
+        rx = st.get("remix") or {}
+        if not rx.get("source"):
+            raise NeedsUser("upload the recording to remix first")
+        if new_seed:
+            st = s.set(seed=st["seed"] + 1)
+        s.set(status="generating", msg="", needs=None)
+        suno = rx.get("via") == "suno"
+        if not suno:
+            self.comfy(s, "stop")   # Demucs and YuE2 want the GPU
+        if not suno and (rx.get("prepped") != rx["source"] or not (s.dir / "remix/samples.json").exists()):
+            s.log("remix: separating the recording and picking vocal samples (about 1 minute)...")
+            lines = []
+            self.sh(s, [SCRIPTS / "remix.py", "prep", "--source", rx["source"]], capture=lines)
+            info = self._tagged(lines, "REMIX_INFO") or {}
+            rx = s.update(lambda x: x["remix"].update(info=info, prepped=rx["source"]))["remix"]
+        info = rx.get("info") or {}
+        if not st["style"].strip():
+            try:
+                s.log(f"asking {brain.who('song')} for the backing's style...")
+                r = brain.remix_style(st.get("brief") or "", st.get("genre"),
+                                      dict(info, name=Path(rx["source"]).stem), suno=suno)
+                style = r["style"].strip() or self.REMIX_DEFAULT_STYLE
+                if r.get("title") and not st.get("title_custom"):
+                    s.set(title=r["title"].strip()[:80])
+            except Exception as e:
+                s.log(f"  the model failed ({str(e)[:160]}); a default club style")
+                style = (st.get("genre") or {}).get("style") or self.REMIX_DEFAULT_STYLE
+            st = s.set(style=style)
+            s.log(f"  backing style: {style}")
+        if suno:   # Suno cover: the upload in the new style, its transcribed lyrics sung to keep the vocals
+            lines = []
+            rc = self.sh(s, [SCRIPTS / "suno_music.py", "--root", ".", "cover", rx["source"], "--style", st["style"],
+                             "--title", st["title"] or "Remix"], check=False, capture=lines)
+            run = self._tagged(lines, "SUNO_RUN")
+            if run:
+                s.set(suno=run)
+            if rc == 3:
+                return self._song_needs(s, lines)
+            if rc != 0:
+                why = next((l.strip() for l in reversed(lines) if "Suno could not" in l or "Suno's" in l), "")
+                if "copyright" in why.lower():
+                    raise RuntimeError("Suno refused the upload: it matched copyrighted music (Suno blocks covers of "
+                                       "commercial recordings). Use audio you made or own, or the local sample remix.")
+                raise RuntimeError(f"the Suno cover failed: {why}" if why else "the Suno cover failed (see the log)")
+            s.set(status="needs", needs={"reason": "pick"}, msg="pick")
+            s.log("Suno made the cover takes: listen on suno.com, then pick one on the song page")
+            return
+        tags = [t for t in (f"{info['bpm']:.0f} BPM" if info.get("bpm") else "", info.get("key") or "", "instrumental")
+                if t and t.lower() not in st["style"].lower()]
+        full = ", ".join([st["style"].strip().rstrip(",")] + tags)
+        s.log(f"remix: the backing with YuE2 (about 2 minutes): {full}")
+        t0 = time.time() - 2
+        self.sh(s, [SCRIPTS / "gen_music.py", "--root", ".", "--id", "remix_backing", "--style", full,
+                    "--seed", st["seed"], "--instrumental"] + studio.yue_flags(st.get("yue"), True), check=False)
+        song = s.dir / "audio/song.wav"
+        if not song.exists() or song.stat().st_mtime < t0:
+            raise RuntimeError("YuE2 produced no backing (see the log)")
+        self.sh(s, [SCRIPTS / "remix.py", "mix", "--backing", "audio/song.wav"])
+        rep = s.dir / "remix/remix.json"
+        if rep.exists():
+            s.update(lambda x: x["remix"].update(report=json.loads(rep.read_text(encoding="utf-8"))))
+        self._song_ready(s, {"source": "remix", "seed": st["seed"]})
+
     def song_import(self, s, path, clip_id=None):
         self.sh(s, [SCRIPTS / "suno_music.py", "--root", ".", "import", path])
         # clip_id: a Suno take the user downloaded on suno.com themselves (no download credit needed)
@@ -1763,6 +3175,8 @@ class Engine:
         self._rerun_from(p, "refs")
 
     def task_regen_design(self, p):
+        if self.is_montage(p):   # a new cast from the model
+            p.update(lambda st: st.pop("montage", None))
         self._rerun_from(p, "design")
 
     def _rerun_from(self, p, stage):

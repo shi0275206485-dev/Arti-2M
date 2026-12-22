@@ -63,10 +63,11 @@ def who(task):
     return "the local model" if llm_local.uses_local(task) else "Claude"
 
 
-def _call(system, content, schema, effort="high", max_tokens=32000, task=None):
+def _call(system, content, schema, effort="high", max_tokens=32000, task=None, thinking=None, seed=None):
     if task and llm_local.uses_local(task):   # settings page: this task runs on the local model (Unsloth Studio)
         try:
-            return llm_local.chat_json(system, content, schema, max_tokens=min(max_tokens, 24000))
+            return llm_local.chat_json(system, content, schema, max_tokens=min(max_tokens, 24000),
+                                       thinking=thinking, seed=seed)
         except llm_local.Unavailable as e:   # Studio down / not loadable: use Claude if a key is set
             if not status()["ok"]:
                 raise
@@ -318,6 +319,38 @@ def song_draft(brief, engine="YuE2", instrumental=False, genre=None, settings=No
     return r
 
 
+# ---------------------------------------------------------------- sample remix
+REMIX_SCHEMA = _obj({"title": S, "style": S})
+
+
+def remix_style(brief, genre, src, suno=False):
+    """The new backing track of a sample remix: YuE2 style tags (English) from the user's words / category and
+    the uploaded recording's tempo and key, plus a title. The backing is instrumental; the vocals are samples.
+    suno: the style of a Suno cover instead (the whole song, its vocals included)."""
+    if suno:
+        system = """You write the style for a Suno cover of the user's uploaded recording: Suno re-performs the
+whole song (melody and lyrics kept) in the new style. Write:
+- style: Suno style tags in English, comma-separated (genre, vocal style, instruments, mood, energy), 6-14 tags.
+  The user's words may be in Chinese: translate the intent.
+- title: a short title in the user's language, e.g. "<original idea> (Jazz Version)"."""
+        text = (f"Uploaded recording: {src.get('name') or 'a song'}.\n"
+                f"What the user wants: {brief or '(nothing: pick a fresh contrasting style)'}\n"
+                + (f"Category: {genre.get('name')} (typical tags: {genre.get('style') or '-'})\n" if genre else ""))
+        return _call(system, [{"type": "text", "text": text}], REMIX_SCHEMA, effort="low", max_tokens=3000,
+                     task="song")
+    text = (f"Uploaded recording: {src.get('name') or 'a song'}"
+            + (f", {src.get('bpm')} BPM, {src.get('key')}" if src.get("bpm") else "") + ".\n"
+            f"What the user wants the remix to sound like: {brief or '(nothing: pick a fitting club remix style)'}\n"
+            + (f"Category: {genre.get('name')} (typical tags: {genre.get('style') or '-'})\n" if genre else ""))
+    system = """You produce sample-based remixes. The vocal samples come from the uploaded recording; a music model
+makes a NEW instrumental backing track for them. Write:
+- style: the backing's style tags for the music model, in English, comma-separated (genre, drums, bass, synths or
+  instruments, mood, energy), 8-16 tags. Instrumental only: no vocals, no singer, no lyrics words. Do not write a
+  tempo or key (they are added from the recording). The user's words may be in Chinese: translate the intent.
+- title: a short remix title in the user's language, e.g. "<original idea> (House Remix)"."""
+    return _call(system, [{"type": "text", "text": text}], REMIX_SCHEMA, effort="low", max_tokens=3000, task="song")
+
+
 # ---------------------------------------------------------------- song cover art
 COVER_SCHEMA = _obj({"prompt": S, "idea": S})
 COVER_SYSTEM = """You are an album-cover art director. From a song's title, style and lyrics, design ONE striking
@@ -338,6 +371,35 @@ def cover_prompt(title, style, lyrics="", instrumental=False, genre=None, brief=
             + (f"Brief: {brief}\n" if brief else "")
             + ("Instrumental (no lyrics).\n" if instrumental or not lyrics.strip() else f"Lyrics:\n{lyrics[:4000]}\n"))
     return _call(COVER_SYSTEM, [{"type": "text", "text": text}], COVER_SCHEMA, effort="low", max_tokens=8000, task="cover")
+
+
+# ---------------------------------------------------------------- lyric imagery (words -> pictures in the shots)
+IMAGERY_SCHEMA = _obj({"images": {"type": "array", "items": _obj({
+    "line": S, "word": S, "image": S})}, "motif": _obj({"line": S, "word": S, "image": S})})
+IMAGERY_SYSTEM = """You pick the moments where an MV's picture should SHOW what the lyrics say, so the video
+"hears" the words instead of only the beat.
+- images: 4-8 lyric lines whose words can become a picture. line = the lyric line copied EXACTLY as written;
+  word = the word or short phrase in that line that carries the picture, exactly as written in the line;
+  image = one concrete, filmable picture in English (max 14 words) of what the camera sees at that moment.
+- Prefer concrete words (rain, light, fire, a door, snow, a name whispered). An abstract word becomes a concrete
+  picture that a viewer would connect to it (e.g. "lonely" -> "one chair lit in an empty hall"; "free" -> "a
+  window flung open, curtains blown into the night"). These examples only show the idea: write pictures from THIS
+  song's own words, never copy them.
+- Pick every line that has a picture in it: usually 6-8.
+- Pictures must be possible with the MV's people on its set: no written text or letters, no screens showing
+  words or faces, no hands as the subject (no hands touching, no fingers), no phones, no new characters.
+- Spread the picks over the song (verses, pre-chorus, bridge), not only the chorus. Never two picks on the same
+  line; skip filler lines ("oh", "yeah", "(Instrumental)").
+- motif: the ONE picture of the hook (the chorus's title line), the image the video returns to every chorus -
+  simple and strong enough to recognise at once (same fields)."""
+
+
+def lyric_images(lyrics, title="", style="", brief=""):
+    """{"images": [{line, word, image}], "motif": {line, word, image}} (engine.ensure_imagery checks the lines)."""
+    text = (f"Song: {title or '(untitled)'} | {style}\n" + (f"MV idea: {brief}\n" if brief else "")
+            + f"Lyrics:\n{lyrics[:4000]}")
+    return _call(IMAGERY_SYSTEM, [{"type": "text", "text": text}], IMAGERY_SCHEMA, effort="medium",
+                 max_tokens=16000, task="concept")   # 8000 was spent thinking by the local model (cut off)
 
 
 # ---------------------------------------------------------------- publishing (YouTube title/description/tags)
@@ -457,7 +519,10 @@ Rules (each learned from a failed render; follow them strictly):
 - motion: what moves during the shot, one sentence, using names.
 - end_state: the pose and position the members are in at the END of the shot, a short clause with names (e.g.
   "Rosa still on the left, arm around Dex's shoulder, both facing the camera"). It must follow from action +
-  the small motion (usually it is the first-frame pose with a tiny change). "" for empty inserts.
+  the small motion (usually it is the first-frame pose with a tiny change). Name what is DIFFERENT from the start
+  of the shot (head, gaze, eyes, expression, arms), e.g. "Rosa now resting her head on Dex's shoulder, eyes
+  closed, smiling" - never just repeat the action: long shots get an end frame drawn from this text, and an end
+  pose equal to the first frame makes the video drift. "" for empty inserts.
 - STATE CONTINUITY: the next row that shows the same member(s) starts where their previous row's end_state left
   them: same side of the stage, same pose family, same outfit and accessories (nothing appears or vanishes,
   e.g. a jacket taken off stays off). A pose may only reset at a section change, and then by a plausible
@@ -504,6 +569,66 @@ VMODE_DESIGN = {
 }
 
 
+# opts.pacing "script": a few long takes cut by the story instead of 1-2 bar shots (LTX-2.5 renders up to ~16 s
+# per clip; shots of 7+ s get an end frame drawn from end_state, which is what holds a long take together)
+LONG_TAKE_DESIGN = """
+- LONG-TAKE MODE (replaces the shot-length rules above, "1 or 2 bars" and "choruses cut faster"): the video is
+  cut by the STORY, not by the beat. Every row is one scene beat lasting {lo}-{hi} bars ({lo_s:.0f}-{hi_s:.0f} s;
+  one bar = {bar_s:.1f} s). Cut on phrase boundaries (2, 4 or 8 bars from a section start) and preferably at
+  section changes; a section shorter than {lo} bars is one row on its own. Never write a row longer than {hi} bars.
+- Each row is a small scene with a beginning and an end: action = the first-frame pose; motion = 2-3 steps in
+  order ("Rosa sings the line looking at the camera, then turns her head to Dex, then both smile and lean their
+  heads together"); end_state = the clearly DIFFERENT final pose (head, gaze, eyes, expression, arms) - an end
+  frame is drawn from it and the clip must land on it. Keep both poses and the change between them small enough
+  for one continuous take: no walking out of frame, no new props, no change of place.
+- The action may only use what the framing shows: in a medium close-up there is no tree, car or stage edge to
+  lean on or sit on (the video model pulls the camera back to find it, mid-take). Props belong in medium shots,
+  and the prop must already be in that shot's first frame.
+- People shots are medium or medium close-up (a long take drifts closer on its own; close-ups end as a cropped
+  head). The camera is a static tripod for the whole take.
+- lipsync: a long take over sung bars is a lip-sync shot of the member who sings most of it (duo shots with one
+  lipsync member for lines they share); bars without vocals inside it are fine, the mouth closes there.
+- With fewer cuts each shot must count: alternate solo / duo / inserts, and change size or angle at every cut
+  (the EVERY CUT rule still applies). Choruses carry energy through the light key and bigger expressions, not
+  through shorter shots."""
+
+
+# the bar grid has a harmony column when analysis/harmony.json exists (scripts/harmony.py, design.bars_text)
+HARMONY_DESIGN = """
+- HARMONY (the last column of the bar grid): the chord(s) of each bar. "= " means the chord of the bar before
+  holds on; "tension" marks harmonic tension (dominant or borrowed chords), "home" the home chord (resolution).
+  * Cut where the chord changes; avoid cutting on a "= " bar (a held chord is one harmonic moment). The
+    shot-length rules still win: a chord held longer than a shot may last is cut on a bar line anyway - never
+    stretch a shot past its maximum length to avoid a "= " bar.
+  * "RHYME A1", "RHYME A2"...: a chord progression that comes back. Start a shot on every RHYME bar. All
+    returns of the same letter are a VISUAL RHYME: the same shot size, angle, light and composition as the
+    first time (A1), so the viewer recognises the moment when the music comes back to it. Make A1 a strong,
+    memorable image. The action must DEVELOP each time - never copy the wording: the same pose a step further
+    in the story (A1 one member alone reaching the spot, A2 the partner now beside her in that pose, A3 their
+    heads touching, the last one eyes closed and smiling). Same frame, new chapter. Every return keeps the kind
+    and members of A1: if A1 is a duo shot, A2 and A3 are duo shots of the same two - never an empty insert.
+  * ACT THE HARMONY (tension and release): over "tension" bars the shot tightens - a member alone, a closer size,
+    gaze down or away from the partner, the two apart, a held breath, eyes closed. On the "home" bar that
+    follows, it releases - the framing opens, eyes come up to the light or the camera, the members turn to each
+    other or come together, a smile breaks. The biggest harmonic turn of the song (the first RHYME, or a bright
+    chord after a dark run) is the story's turning point: give it the most important moment of the MV."""
+
+
+# the bar grid has a lyric-picture column when analysis/imagery.json exists (brain.lyric_images)
+IMAGERY_DESIGN = """
+- LYRIC PICTURES (the "lyric picture" column): on an "IMAGE: ..." bar the words being sung become the picture.
+  The shot covering that bar must SHOW it - in the action (first frame) of a people shot, or as an empty insert
+  of exactly that picture. Put it in the first frame: the video model can't make things appear later. Name the
+  picture's key words in the action.
+  "MOTIF: ..." is the hook's picture: show it on every MOTIF bar, the same picture each time (it may grow, like a
+  rhyme), so the chorus is recognised by its image. It is a picture IN the shot, not a shot type:
+  * At most ONE empty insert of the motif per chorus (its first MOTIF bar). On the other MOTIF bars put it inside
+    the people shot - behind, around or on the members (their shadows on the wall behind them, the object in
+    their hands, the light falling on them) - so the chorus keeps its singers.
+  * When a MOTIF bar is in or right before a RHYME shot, the motif goes INSIDE that rhyme shot (the rhyme's
+    members, size and angle stay as in A1); never turn a rhyme into a motif insert."""
+
+
 def _design_brief(members, lights, ctx):
     locs = ctx.get("locations") or []
     loc_text = ("\nLocations (row field location):\n" + "\n".join(f"- {l['key']}: {l['description']}" for l in locs)
@@ -541,6 +666,12 @@ def _design_call(system, content, ctx=None):
     ctx = ctx or {}
     vmode = ctx.get("vmode", "stage")
     system += VMODE_DESIGN.get(vmode, "")
+    if ctx.get("pacing"):
+        system += LONG_TAKE_DESIGN.format(**ctx["pacing"])
+    if ctx.get("harmony"):
+        system += HARMONY_DESIGN
+    if ctx.get("imagery"):
+        system += IMAGERY_DESIGN
     props = dict(DESIGN_SCHEMA["properties"])
     if vmode == "story" and ctx.get("locations"):
         row = DESIGN_SCHEMA["properties"]["rows"]["items"]
@@ -553,6 +684,10 @@ def _design_call(system, content, ctx=None):
         props = {"plan": S, **props}
     return _call(system, [{"type": "text", "text": content}], _obj(props),
                  effort="high", max_tokens=64000, task="design")["rows"]
+
+
+GRID_COLS = lambda ctx: ("index, section, vocal, energy, lyric" + (", harmony" if (ctx or {}).get("harmony") else "")
+                         + (", lyric picture" if (ctx or {}).get("imagery") else ""))
 
 
 ROW_FIELDS = ("first_bar", "last_bar", "kind", "members", "lipsync", "size", "angle", "gaze", "light", "action",
@@ -573,7 +708,7 @@ def revise_design(rows, request, bars_text, members, lights, context=None):
     """Chat edit of a storyboard: returns the full revised rows (the caller restores locked rows and validates)."""
     cur = [{k: r.get(k) for k in ROW_FIELDS if k in r} | ({"locked": True} if r.get("locked") else {}) for r in rows]
     content = (_design_brief(members, lights, context or {})
-               + f"\n\nBar grid (index, section, vocal, energy, lyric):\n{bars_text}"
+               + f"\n\nBar grid ({GRID_COLS(context)}):\n{bars_text}"
                + f"\n\nCurrent storyboard:\n{json.dumps(cur, ensure_ascii=False)}"
                + f"\n\nThe user's request: {request}")
     return _design_call(REVISE_SYSTEM, content, context)
@@ -583,7 +718,7 @@ def design(bars_text, members, lights, feedback=None, context=None):
     """members: {name: info} (or a list of names); lights: {key: description} (or a list of keys);
     context: {title, style, brief, stage_plate, instrumental} from the concept, so actions fit the stage."""
     content = (_design_brief(members, lights, context or {})
-               + f"\n\nBar grid (index, section, vocal, energy, lyric):\n{bars_text}")
+               + f"\n\nBar grid ({GRID_COLS(context)}):\n{bars_text}")
     if feedback:
         content += f"\n\nYour previous design had problems, fix them:\n{feedback}"
     return _design_call(DESIGN_SYSTEM, content, context)
@@ -664,8 +799,12 @@ Cameras: {cameras}
 Rules:
 - rows cover every bar of the grid exactly once, in order (first_bar..last_bar inclusive, no gaps, no overlaps).
   Every row has template "hero".
+- "stage" is the home scene: the lead alone in the dark, a light show - stage lights change look in the dark and
+  the framing (wide / close / low / high / profile) cuts in short blackouts between shots, on the bar grid. Use it
+  for most of the song (intro, verses, bridge, outro: at least half the bars) and come back to it; the other envs
+  are add-ons for choruses and drops.
 - Change env at section boundaries; a long section (16+ bars) may be split once at a 4- or 8-bar boundary. Rows
-  are at least 4 bars long, except a short section. No two neighbouring rows with the same env.
+  are at least 4 bars long, except a short section. No two neighbouring rows with the same env, except stage.
 - An arc for the lead across the song: it appears quietly in the intro (calm env, dark_metal or original, float,
   low intensity), shows itself in the verses (original / glossy, spin), is transformed in the choruses and drops
   (chrome or neon_rim; warp / lasers / spectrum; intensity 0.8-1.0, speed 1.2-1.6), the final chorus is the
@@ -681,7 +820,7 @@ Rules:
 VJ_HERO_SCHEMA = _obj({"idea": S, "background": S, "rows": {"type": "array", "items": _obj({
     "first_bar": {"type": "integer"}, "last_bar": {"type": "integer"},
     "template": {"type": "string", "enum": ["hero"]},
-    "env": {"type": "string", "enum": ["nebula", "halo", "rings", "sun", "cubes", "spectrum", "warp", "lasers",
+    "env": {"type": "string", "enum": ["stage", "nebula", "halo", "rings", "sun", "cubes", "spectrum", "warp", "lasers",
                                        "crown", "trail"]},
     "material": {"type": "string", "enum": ["original", "chrome", "dark_metal", "glossy", "neon_rim", "glow"]},
     "hero_motion": {"type": "string", "enum": ["spin", "float", "breathe", "still", "tumble"]},
@@ -720,7 +859,15 @@ Write a scene that shows the idea as clearly as these blocks allow:
   layer: image_prompt describes ONLY that subject, glowing / luminous / neon, centered, on a pure black background,
   no text (e.g. "a translucent glowing jellyfish with long trailing tentacles, bioluminescent cyan and magenta,
   centered, pure black background"). At most one image layer; use camera front with it. Other layers:
-  image_prompt "".
+  image_prompt "". Its style says how the picture is shown:
+  - "animate" (default for anything that acts or lives: a dragon breathing fire, wings beating, a dancer, waves,
+    smoke, a burning city): the picture is animated by a video model and looped, whole and sharp; motion_prompt =
+    one sentence of continuous motion of what is already in the picture (e.g. "the jellyfish pulses slowly upward,
+    its tentacles ripple and trail"). Write the action into image_prompt too (the fire must already be there).
+  - "plate": the still picture, whole and sharp (a still subject: a moon, a logo-like emblem, a city skyline).
+  - "mosaic": the picture as thousands of tiles that assemble and burst on kicks (a deliberately digital,
+    disintegrating look; the subject is no longer sharp). Only when the idea asks for particles / pixels.
+  Other layers: style "" and motion_prompt "".
 - A subject that matches a model in the library -> a "model" layer (better than an image: real 3D light,
   reflections and shadows; set model = its id). A single big model: camera front or orbit; a ring of copies
   around a centre piece looks like festival VJ footage. Never invent model ids.
@@ -734,8 +881,8 @@ Write a scene that shows the idea as clearly as these blocks allow:
 
 VJ_LAYER = _obj({"element": S, "layout": S, "shape": S, "count": {"type": "integer"}, "size": {"type": "number"},
                  "spread": {"type": "number"}, "motion": S, "motion_speed": {"type": "number"}, "color": S,
-                 "glow": {"type": "number"}, "image_prompt": S, "model": S, "material": S,
-                 "react": {"type": "array", "items": _obj({"curve": S, "target": S, "amount": {"type": "number"}})}})
+                 "glow": {"type": "number"}, "image_prompt": S, "style": S, "motion_prompt": S, "model": S,
+                 "material": S, "react": {"type": "array", "items": _obj({"curve": S, "target": S, "amount": {"type": "number"}})}})
 VJ_SCENE_SCHEMA = _obj({"desc": S, "camera": S, "layers": {"type": "array", "items": VJ_LAYER}})
 
 
@@ -784,8 +931,8 @@ CHAR_KINDS = {
 }
 
 
-def character(desc, category, render, name=""):
-    """Design one reusable character for the cast library from the user's description."""
+def character(desc, category, render, name="", image=None):
+    """Design one reusable character for the cast library from the user's description and/or their picture."""
     human = category in ("human", "cartoon")
     schema = _obj({"name": S, "noun": ({"type": "string", "enum": ["woman", "man"]} if human else S),
                    "look": S, "signature_color": S, "video_desc": S})
@@ -800,9 +947,18 @@ so the look must be very distinctive and stable.
 - signature_color: one or two colour words.
 - video_desc: a short identifying phrase starting with "the", e.g. "the small orange fox with a blue scarf".
 Write the user's idea faithfully; fill in what they left open so the character is memorable."""
+    if image:
+        system += """
+The user gave a picture of the character. The portrait will be redrawn from that picture, so `look` must describe
+exactly the character you SEE in it (the main figure only, not the background or other people): keep its real
+colours, hair, outfit and details; do not invent features that are not there. The user's description (if any) adds
+or overrides details. If the picture shows a real, recognisable person, still describe only the visible look."""
     text = (f"Kind of character: {CHAR_KINDS.get(category, CHAR_KINDS['other'])}.\nRendering style of the "
-            f"portrait: {render}.\n" + (f"Name: {name}\n" if name else "") + f"Description from the user:\n{desc}")
-    r = _call(system, [{"type": "text", "text": text}], schema, effort="low", max_tokens=4000, task="concept")
+            f"portrait: {'the same as the picture' if render == 'orig' else render}.\n" +
+            (f"Name: {name}\n" if name else "") + f"Description from the user:\n{desc or '(none: use the picture)'}")
+    content = ([{"type": "text", "text": "The user's picture of the character:"}, _image_block(image, 768)]
+               if image else []) + [{"type": "text", "text": text}]
+    r = _call(system, content, schema, effort="low", max_tokens=4000, task="concept")
     if name:
         r["name"] = name
     r["name"] = re.sub(r"[^\w-]", "", r["name"].replace(" ", ""))[:24] or "Char"
@@ -828,6 +984,111 @@ draws it, then an image-to-3D model reconstructs it from that single picture.
     return r
 
 
+def vj_backdrop_prompt(idea, ctx):
+    """Picture prompt for the light show's room: an empty venue, photographed evenly lit (the lights come later)."""
+    schema = _obj({"prompt": S})
+    system = """You describe the room for a VJ light show. An image model draws it once, a depth model turns the
+picture into 3D, and in the video the room is black until hidden stage lights hit parts of it: walls, pillars,
+windows, a centrepiece, the floor. Write one dense English sentence describing ONLY the empty space:
+- an interior (hall, warehouse, club, church, tunnel, hangar, temple, greenhouse...) seen from the audience straight
+  at the back wall, with a clear floor, back wall, side walls and ceiling structure;
+- strong architecture the lights can pick out: rows of pillars or arches, tall windows or grid panels, ribs,
+  trusses, steps, a stage platform, one striking centrepiece on the back wall (emblem, sculpture, circle, screen
+  frame);
+- materials and colours of the surfaces (light-coloured surfaces catch coloured light best).
+No people, no crowd, no lights switched on, no beams, no fog, no text or letters. Follow the user's idea and the
+song's mood; without an idea, invent a striking venue that suits the song."""
+    text = (f"Song: {ctx.get('title') or ''} ({ctx.get('style') or ''}). "
+            f"User's idea for the visuals: {idea or '(none)'}")
+    return _call(system, [{"type": "text", "text": text}], schema, effort="low", max_tokens=4000,
+                 task="concept")["prompt"]
+
+
+def vj_portrait_prompt(idea, ctx, character=None, others=()):
+    """Picture prompt for the pulse portrait's lead: one glowing neon figure on pure black (made 3D by a depth
+    model, keyed out of the black, then pulsed with the music)."""
+    schema = _obj({"prompt": S})
+    system = """You describe the lead of a VJ "pulse portrait" (like an audio-reactive desktop wallpaper). An image
+model draws it once on pure black, a depth model turns it into pseudo-3D, the black is cut away and the figure
+floats, breathes and flashes with the music. Write one dense English sentence describing ONLY the figure:
+- one subject (a person, character, creature, mask, robot, animal...) as a bust or upper body, in a striking pose or
+  side profile / three-quarter view; a clear silhouette with readable layers at different depths (face, hair, helmet,
+  headphones, collar, shoulders) - that is what gives the 3D parallax;
+- how it is drawn: glowing neon / holographic line art / light strands / luminous particles / chrome with neon rim
+  light; vivid saturated colours as a gradient of 2-3 hues that suit the song;
+- no background, no scenery, no floor, no text or letters, no other people.
+If a character is given, describe THAT character (its look stays: face, hair, outfit, species) in the glowing style.
+Follow the user's idea and the song's mood; without an idea, invent a striking figure that suits the song.
+If other leads of the same video are listed, the VJ cuts between them: make this one a clearly DIFFERENT subject
+(another figure, pose or view) in the SAME drawing style and a related colour scheme, so they belong together."""
+    text = (f"Song: {ctx.get('title') or ''} ({ctx.get('style') or ''}). "
+            f"Character: {character or '(none)'}. User's idea for the visuals: {idea or '(none)'}")
+    if others:
+        text += "\nOther leads already in this video:\n" + "\n".join(f"- {o}" for o in others)
+    return _call(system, [{"type": "text", "text": text}], schema, effort="low", max_tokens=4000,
+                 task="concept")["prompt"]
+
+
+def montage_cast(idea, ctx, n, cast=(), look=""):
+    """Characters of a character montage (many different figures cut on the beat): [{name, prompt, motion, accent}].
+    cast = descriptions of cast-library characters that are already in it (the new ones must differ from them)."""
+    schema = _obj({"characters": {"type": "array", "items": _obj({"name": S, "prompt": S, "motion": S, "accent": S})}})
+    system = f"""You cast a "character montage" music video: every bar or two a DIFFERENT striking character fills the
+screen in a centred, symmetrical hero shot (front view, head and upper body), cut on the beat. An image model draws
+each one, a video model gives it a few seconds of subtle motion. Write exactly {n} characters.
+- prompt: one dense English sentence describing ONLY the figure and what is right around it: who/what it is
+  (angel statue, cyborg, masked dancer, chimera, knight, oracle, astronaut, beast...), materials, textures, wings /
+  halo / armour / crystals / cables / feathers, its pose; very detailed. All characters share ONE visual language
+  (given below) but every one is a clearly different subject with its own silhouette. A creature or statue is fine.
+- motion: one short English phrase of SUBTLE motion that the still can do in place: wings flutter, hair and cloth
+  drift, a light beam sweeps across, crystals float, the head lifts slowly, eyes open. Never walking, turning away,
+  dancing or big gestures. Positive words only (never "no X").
+- accent: the one accent colour of this character (red, gold, electric blue, pink...), varied across the cast.
+- name: two or three words.
+- No text, letters, logos, microphones or instruments. Follow the user's idea; without one, invent a cast that suits
+  the song."""
+    text = (f"Song: {ctx.get('title') or ''} ({ctx.get('style') or ''}).\nUser's idea: {idea or '(none)'}\n"
+            f"Visual language: {look or 'monochrome silver chrome and white marble with one accent colour each'}")
+    if cast:
+        text += "\nAlready in the montage (from the user's character library), make the others different:\n" + \
+                "\n".join(f"- {c}" for c in cast)
+    out = _call(system, [{"type": "text", "text": text}], schema, effort="low", max_tokens=8000, task="concept")
+    return out.get("characters") or []
+
+
+def vj_room_variants(base_prompt, rooms, ctx, idea=""):
+    """The light show's room transformed for each kind of part of the song: {room key: full picture prompt}. The
+    picture is redrawn from the base room's picture (image-to-image), so only the materials / surfaces may change."""
+    schema = _obj({"rooms": {"type": "array", "items": _obj({"room": S, "prompt": S})}})
+    system = """A VJ light show plays in one pseudo-3D room; for each part of the song the room transforms. The image
+model redraws the base room's picture from your description, keeping its layout, so every variant must be THE SAME
+ROOM: the same architecture, the same structures in the same places with the same shapes and sizes, the same
+viewpoint. Change only materials, colours, surface patterns and finishes (stone, tiles, wood, metal panels, glass,
+plaster ribs, moss...). For each requested part write one dense English sentence describing the whole room (floor,
+back wall, centrepiece, pillars / side walls, ceiling structure) in its new materials, naming each structure exactly
+as the base description does.
+- The parts build a journey: verse / pre-chorus calmer and more textured, chorus / drop the most striking, bridge
+  something unexpected (overgrown, ruined, crystalline...). Each part clearly different from the others.
+- Matte surfaces (no mirror or wet floors, no gloss) unless the user's wish asks for mirrors / glass / metal
+  shine: then follow the wish. Light and mid tones, so the coloured stage lights show.
+- Still empty and unlit: no people, no lights switched on, no beams, no fog, no screens, no text or letters."""
+    text = (f"Song: {ctx.get('title') or ''} ({ctx.get('style') or ''}).\nBase room: {base_prompt}\n"
+            f"Parts that need a variant: {', '.join(rooms)}\n"
+            + (f"THE USER'S WISH (it may be in Chinese; it overrides the journey suggestions above): {idea}\n"
+               "Every requested part MUST visibly show this wish in its materials and surfaces, written out in "
+               "English (e.g. vines -> thick green vines and ivy covering the walls and pillars). Do not fall back "
+               "to plain metal or concrete.\n" if idea else ""))
+    out = _call(system, [{"type": "text", "text": text}], schema, effort="low", max_tokens=6000, task="concept")
+    got = [(re.sub(r"[^a-z]", "", str(r.get("room") or "").lower()), (r.get("prompt") or "").strip())
+           for r in out.get("rooms") or []]
+    got = [(k, v) for k, v in got if v]
+    norm = {re.sub(r"[^a-z]", "", k): k for k in rooms}
+    res = {norm[k]: v for k, v in got if k in norm}
+    if not res and len(rooms) == 1 and got:   # one part asked for: its key may come back as "Verse", "pre-chorus"...
+        res = {rooms[0]: got[0][1]}
+    return res
+
+
 PT = _obj({"x": {"type": "number"}, "y": {"type": "number"}})
 RIG_SCHEMA = _obj({"has_eyes": {"type": "boolean"}, "left_eye": PT, "right_eye": PT,
                    "has_mouth": {"type": "boolean"}, "mouth": PT})
@@ -847,6 +1108,38 @@ def model_rig(image, desc=""):
                  max_tokens=4000, task="qc")
 
 
+FACING_SCHEMA = _obj({"facing": {"type": "string", "enum": ["left", "right", "front"]}})
+
+
+def portrait_facing(image):
+    """Which way the figure in a pulse-portrait picture looks: left / right (toward that side of the picture) or
+    front. The VJ mirrors leads so two face each other."""
+    content = [_image_block(image, 512), {"type": "text", "text": (
+        "Which way is the main figure in this picture looking or facing? 'left' = its face / nose / gaze points "
+        "toward the LEFT edge of the picture (as you see it), 'right' = toward the right edge, 'front' = it looks "
+        "at the viewer (roughly straight on).")}]
+    return _call("You judge the pose of figures in pictures.", content, FACING_SCHEMA, effort="low",
+                 max_tokens=4000, task="qc").get("facing")
+
+
+REMAKE_SCHEMA = _obj({"desc": S})
+
+
+def remake_describe(frames, who=""):
+    """What happens in an uploaded video (a few frames in order), for the prompt that redraws it. `who`: the person
+    being replaced, to be called "the character" (their new look is added by the caller)."""
+    content = [_image_block(f, 640) for f in frames] + [{"type": "text", "text": (
+        "These are frames from one video, evenly spaced in time, in order (the first is the start, the last is the end). Describe it for a video model that will "
+        "redraw it: in 2-4 plain English sentences say who is in it and where they are in the frame, what they do "
+        "from start to end, the setting, and how the camera moves (static, pan, push in, handheld...). Describe "
+        "only what is visible; no art-style words (the style is given separately), no colours of the lighting "
+        "grade, no text, no names." +
+        (f" The person \"{who}\" will be replaced by another character: call them \"the character\" and do not "
+         "describe their face, hair or clothes." if who else ""))}]
+    return _call("You describe videos precisely and briefly.", content, REMAKE_SCHEMA, effort="low",
+                 max_tokens=4000, task="qc").get("desc", "")
+
+
 def pick_reference(look, paths):
     content = []
     for i, p in enumerate(paths):
@@ -859,24 +1152,43 @@ def pick_reference(look, paths):
 
 
 # ---------------------------------------------------------------- QC
-QC_SCHEMA = _obj({"ok": {"type": "boolean"}, "issues": {"type": "array", "items": S}, "fix": S})
+# 2026-12, user: "it misses the big problems and keeps redoing small ones". Now:
+#  - the main object is looked at blindly (no prompt, no thinking, 3 votes): a mast standing in the open sea with no
+#    boat passed every time the model was told "mast of the sailboat" first. Asking "what is wrong here?" made it find
+#    a fault in every good picture; asking what is there and for a 0-10 score separated them (5/5 bad ones found,
+#    about 4 false alarms in 95 frames of 20 projects);
+#  - people are checked against the references as before;
+#  - only major problems fail a shot. Framing, camera moves and differences from the prompt are notes.
+QC_KINDS = {
+    "body": "deformed or extra hands / fingers / limbs / heads, a melted or distorted face",
+    "extra_person": "a person who has no reason to be there (a crowd in the audience is fine)",
+    "wrong_person": "a member is missing, or has clearly different hair or outfit than the reference portrait, or a "
+                    "non-human member turned into a person",
+    "accessory": "something worn on the head or face in the reference portrait is missing or changed",
+    "text": "large gibberish letters that catch the eye",
+    "morph": "(video) something turns into something else, or pops up or vanishes in the middle of the picture",
+}
+QC_VERDICT_SCHEMA = _obj({
+    "major": {"type": "array", "items": _obj({"kind": {"type": "string", "enum": list(QC_KINDS)}, "what": S})},
+    "minor": {"type": "array", "items": S}, "fix": S})
 
-QC_RULES = """Fail (ok=false) only for clear defects a viewer would notice:
-- deformed or extra hands/fingers/limbs, melted or distorted faces, faces too small/blurred to read in a shot
-  meant to show a face
-- wrong person: a member does not match their reference portrait (hair colour/cut, outfit), or a member is missing,
-  or an extra unexplained person appears (crowd in the audience is fine)
-- members not standing ON the stage when the shot is supposed to be on stage
-- visible text/letters, faces or people shown on screens/LED walls, microphones
-- non-human members (animals, creatures, objects): judge them by shape, colours, markings and accessories
-  instead of face/hair/outfit; fail if one turns into a person or grows human hands
-- (video) the camera drifts so far that the shot loses its subject, a member walks out of frame, the image
-  blows out to white/black for most of the shot, sudden morphing
-Minor stylistic imperfections are fine. fix: a short phrase to ADD to the prompt that would avoid the defect
-(e.g. "static tripod shot, both stay in place"), or "" when ok. Write the fix in POSITIVE words (what should be
-seen): never "no people" / "without X" - the video model ignores negations and they put the thing in. For an
-unwanted person in a shot without members, describe the scene as it should be (e.g. "only the moonlit street and
-the trumpet, still camera")."""
+QC_RULES = ("""Sort the defects into major and minor.
+major = a viewer would stop and say "that is wrong". ONLY these kinds:
+""" + "\n".join(f"- {k}: {v}" for k, v in QC_KINDS.items()) + """
+minor = everything else worth a note: framing or shot size different from the prompt, the camera moving or zooming,
+motion or lighting that is not exactly as described, a missing detail, small blemishes. These never go into major.
+Do not judge brightness, blown-out or still pictures: that is measured separately.
+Something leaving the frame because it moves past the camera is normal. When unsure, it is minor. Empty lists when
+nothing is wrong.
+fix: a short phrase to ADD to the prompt that would avoid the major defect, or "". Write it in POSITIVE words (what
+should be seen): never "no people" / "without X" - the video model ignores negations and puts the thing in.""")
+
+
+def _figure(shot):
+    if not shot.get("figure"):
+        return ""
+    return (" This is a character-montage shot: the figure described below IS the intended subject (not an extra "
+            "person). Judge it against the description; it should be centred and facing the camera.")
 
 
 def _continuity(shot):
@@ -888,16 +1200,157 @@ def _continuity(shot):
             "camera angle or a small change of pose is fine.")
 
 
-def qc_frame(shot, frame_path, ref_paths):
+def _glance(content, schema, n=1):
+    """n quick answers without thinking (about 1 s each on the local model; one from Claude, which needs no vote)."""
+    n = n if llm_local.uses_local("qc") else 1
+    return [_call("You describe images precisely and literally.", content, schema, effort="low", max_tokens=2000,
+                  task="qc", thinking=False, seed=k + 1) for k in range(n)]
+
+
+OBJECT_SCHEMA = _obj({"what": S, "below": S, "part_of": S,
+                      "bigger_thing_visible": {"type": "string",
+                                               "enum": ["yes", "cut off by the frame edge", "no", "whole"]},
+                      "strangeness": {"type": "integer"}})
+OBJECT_Q = (
+    "Describe the most prominent object in this picture. what: what it is, literally. below: what is directly under "
+    "its lower end, literally (water, ground, a deck, a hull, the frame edge...). part_of: if it is only a part of "
+    "something bigger (a mast, a wheel, a tail, an arm), the bigger thing; else 'whole'. bigger_thing_visible: 'yes', "
+    "'cut off by the frame edge', 'no', or 'whole'. strangeness: 0-10, how much an ordinary viewer of a stylised music "
+    "video would think the object itself is wrong; 0 = looks right, 3 = a small flaw, 8 = obviously broken or impossible.")
+BODY_SCHEMA = _obj({"at_the_end": S, "main_body_visible": {"type": "boolean"}})
+STRANGE = 5   # median of the votes
+
+
+DESIGN_SCHEMA = _obj({"drawn": S, "subject": S, "main_body_visible": {"type": "boolean"}, "touching": S,
+                      "position": {"type": "string", "enum": [
+                          "swimming, flying or floating freely", "standing, driving or sailing normally",
+                          "lying or stranded on the ground", "growing out of or stuck in something",
+                          "held or attached normally"]}})
+DESIGN_BAD = ("lying or stranded on the ground", "growing out of or stuck in something")
+
+
+def _is_subject(what, subject):
+    """Does an uninformed description name this subject? By its main noun: 'a huge humpback whale with ...' -> whale."""
+    head = re.findall(r"[a-z]+", re.split(r"\b(?:with|covered|in|on|of|that|and)\b", subject.lower())[0])
+    return bool(head) and any(w == head[-1] or len(w) > 2 and head[-1].endswith(w)   # boat ~ sailboat
+                              for w in re.findall(r"[a-z]+", what.lower()))
+
+
+def _designed(img, votes, subjects):
+    """Second look at an object called strange: is it a subject of this MV (a glowing whale), complete and naturally
+    placed? Facts, not a new score: told "the glow is intended", the model scored every broken mast 0. It must also
+    have been recognised in the first look, without the list: offered "sailboat", it sees one in a pole of light."""
+    known = [x for x in subjects if 2 * sum(_is_subject(v["what"], x) for v in votes) > len(votes)]
+    if not known:
+        return False
+    seen = _glance([img, {"type": "text", "text": (
+        "Look at the most prominent object in this picture. drawn: literally which parts of it are drawn. subject: "
+        f"which of these it is, copied exactly, or 'none': {'; '.join(subjects)}. main_body_visible: true only if the "
+        "main body of that subject itself is drawn (a boat: its hull; an animal: its head and torso; a car: its "
+        "body); a mast, pole, tail, beam or glow alone is false. touching: what its lowest part touches, literally. "
+        "position: how it is placed.")}], DESIGN_SCHEMA, 3)
+    good = [v for v in seen if v["main_body_visible"] and v["position"] not in DESIGN_BAD
+            and any(_is_subject(v["subject"], x) for x in known)]
+    return 2 * len(good) > len(seen)
+
+
+def qc_object(frame_path, subjects=()):
+    """What is broken about the main object ("" = nothing): very strange, or a part without the thing it belongs to.
+    subjects: the MV's designed subjects (concept). They can only clear a frame called strange, so a frame that
+    passed never changes."""
+    img = _image_block(frame_path, 1024)
+    votes = _glance([img, {"type": "text", "text": OBJECT_Q}], OBJECT_SCHEMA, 3)
+    a = votes[0]
+    score = sorted(v["strangeness"] for v in votes)[len(votes) // 2]
+    if score >= STRANGE and not _designed(img, votes, subjects):
+        return f"{a['what']} looks wrong (strangeness {score}/10, {a['below']} under it)"
+    parts = [v for v in votes if v["part_of"].lower().strip(" .") not in ("", "whole", "none")
+             and v["bigger_thing_visible"] != "yes"]
+    if 2 * len(parts) <= len(votes):
+        return ""
+    a = parts[0]   # a part of something: is the thing it belongs to in the picture? (counting visible pieces failed:
+    # ropes and struts of the lone mast counted too)
+    seen = _glance([img, {"type": "text", "text": (
+        f"The picture shows {a['what']}. In real life that is fixed to the main body of {a['part_of']} (a boat: its "
+        f"hull or deck; an animal: its torso; a car: its body). Look right where {a['what']} ends. at_the_end: what is "
+        "really drawn there. main_body_visible: true only if at least a piece of that main body itself is drawn; "
+        "water, ground, ropes, struts and fittings are not the main body.")}], BODY_SCHEMA, 3)
+    if 2 * sum(not v["main_body_visible"] for v in seen) > len(seen):
+        return f"{a['what']} stands alone: {a['part_of']} it belongs to is not in the picture ({a['below']} under it)"
+    return ""
+
+
+HEADS_SCHEMA = _obj({"heads": S})
+
+
+def frame_heads(frame_path):
+    """What each person in the frame wears on head and face, looked at WITHOUT the reference portraits.
+    With the references in the same request the local vision model "sees" their hat in a frame that has none."""
+    return _glance([_image_block(frame_path, 1024), {"type": "text", "text": (
+        "Person by person from left to right: exactly what is on top of each head and on the face (hat, headband, "
+        "antlers, ears, glasses...). If nothing but hair, say 'bare hair'. Only what is visible; no guessing.")}],
+        HEADS_SCHEMA)[0].get("heads", "")
+
+
+def _verdict(r):
+    """{ok, issues (major), kinds, minor, fix}: ok / issues / fix are what the engine and the page always used."""
+    major = [m for m in r.get("major") or [] if m.get("what")]
+    return {"ok": not major, "issues": [m["what"] for m in major], "kinds": [m["kind"] for m in major],
+            "minor": [x for x in r.get("minor") or [] if x], "fix": r.get("fix") or ""}
+
+
+def qc_frame(shot, frame_path, ref_paths, looks=None, subjects=()):
+    try:   # helpers: when one fails the check goes on without it
+        heads = frame_heads(frame_path) if any(ref_paths) else ""
+    except Exception:
+        heads = ""
+    # people are judged by the verdict below; the object look would call a drawn character in a photo set strange
+    broken = "" if shot["members"] or shot.get("figure") else qc_object(frame_path, subjects)
     content = []
     for name, p in ref_paths.items():
-        content += [{"type": "text", "text": f"Reference portrait of {name}:"}, _image_block(p, 384)]
+        look = (looks or {}).get(name)
+        content += [{"type": "text", "text": f"Reference portrait of {name}" + (f" ({look})" if look else "") + ":"},
+                    _image_block(p, 384)]
     content += [{"type": "text", "text": "Generated first frame:"}, _image_block(frame_path)]
     content.append({"type": "text", "text": (
-        f"Shot {shot['id']} ({shot['shot']}, members: {', '.join(shot['members']) or 'none'}).\n"
-        f"Intended: {shot['frame']['prompt']}{_continuity(shot)}\n\n{QC_RULES}")})
-    return _call("You are the quality checker of an AI music video pipeline. Judge the still frame.",
-                 content, QC_SCHEMA, effort="low", max_tokens=8000, task="qc")
+        f"Shot {shot['id']} ({shot['shot']}, members: {', '.join(shot['members']) or 'none'}).{_figure(shot)}\n"
+        f"Intended: {shot['frame']['prompt']}{_continuity(shot)}\n\n{QC_RULES}"
+        + (f"\nAn independent look at the generated frame alone (made without the references, trust it for what is on "
+           f"heads and faces): {heads}\nCheck every head/face accessory of the reference portraits against it."
+           if heads else ""))})
+    r = _verdict(_call("You are the quality checker of an AI music video pipeline. Judge the still frame.",
+                       content, QC_VERDICT_SCHEMA, effort="low", max_tokens=8000, task="qc"))
+    if broken:
+        r.update(ok=False, issues=[broken] + r["issues"], kinds=["broken_object"] + r["kinds"],
+                 fix=r["fix"] or "the complete object is visible in its natural place")
+    return r
+
+
+END_PAIR_SCHEMA = _obj({"start_pose": S, "end_pose": S, "camera_same": {"type": "boolean"},
+                        "pose_changed": {"type": "boolean"}, "issues": {"type": "array", "items": S},
+                        "better_end": S})
+
+
+def end_pair_check(first_path, end_path, end_text, motion):
+    """An end frame must be the same shot (camera, framing, set, people) with a visibly different pose: an end
+    frame equal to the first frame makes LTX drift (s050 15 s: pulled out to a full-body wide shot and back).
+    better_end: an end pose that IS a clear change and still follows from the motion (used for the retry)."""
+    return _call("You compare two images precisely and literally.", [
+        {"type": "text", "text": "First frame of a video shot:"}, _image_block(first_path, 768),
+        {"type": "text", "text": "Intended LAST frame of the same shot:"}, _image_block(end_path, 768),
+        {"type": "text", "text": (
+            f"Intended end pose: {end_text}\nMotion during the shot: {motion}\n\n"
+            "start_pose / end_pose: describe each person's head, gaze, eyes, expression and arms in each image. "
+            "camera_same: compare where the frame cuts the bodies (chest / waist / hips / knees) and how much of the "
+            "image height the heads take; false if the second image shows more or less of the bodies, the people are "
+            "clearly smaller/larger or moved, or the set changed. pose_changed: true only if a viewer would see a "
+            "clear difference: count the changes among head position, gaze direction, eyes open/closed, mouth and "
+            "expression - fewer than two clear changes is false. "
+            "better_end: one short clause with the people's descriptions as in the end pose text, an end pose that "
+            "changes at least two of those things compared with the FIRST frame (e.g. 'now resting her head on the "
+            "other's shoulder, eyes closed, laughing' or 'turned to face each other, smiling, eyes meeting') and fits "
+            "the motion; same framing, nobody leaves the frame. Do not just reword the intended end pose.")}],
+        END_PAIR_SCHEMA, effort="low", max_tokens=6000, task="qc")
 
 
 def qc_clip(shot, sample_paths, ref_paths):
@@ -907,8 +1360,8 @@ def qc_clip(shot, sample_paths, ref_paths):
     for label, p in sample_paths:
         content += [{"type": "text", "text": f"Video frame at {label}:"}, _image_block(p, 640)]
     content.append({"type": "text", "text": (
-        f"Shot {shot['id']} ({shot['shot']}, members: {', '.join(shot['members']) or 'none'}).\n"
+        f"Shot {shot['id']} ({shot['shot']}, members: {', '.join(shot['members']) or 'none'}).{_figure(shot)}\n"
         f"Intended first frame: {shot['frame']['prompt']}\nIntended motion: {shot['video']['prompt']}\n\n"
         f"{QC_RULES}\nfix must be a MOTION prompt addition.")})
-    return _call("You are the quality checker of an AI music video pipeline. Judge the video clip from its frames.",
-                 content, QC_SCHEMA, effort="low", max_tokens=8000, task="qc")
+    return _verdict(_call("You are the quality checker of an AI music video pipeline. Judge the video clip from its frames.",
+                          content, QC_VERDICT_SCHEMA, effort="low", max_tokens=8000, task="qc"))

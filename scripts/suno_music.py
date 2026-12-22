@@ -6,6 +6,7 @@
     python scripts/suno_music.py generate --style "..." --instrumental        # no vocals, no lyrics
     python scripts/suno_music.py download <clip_id> [--confirm]   # --confirm = allow spending a download credit
     python scripts/suno_music.py import path/to/song.mp3     # any audio file, e.g. downloaded from suno.com
+    python scripts/suno_music.py cover rec.mp3 --style "..." [--title T] [--instrumental]   # upload + Suno cover
 
 All commands take --root <project dir> (default: this repo). generate makes 2 songs (one Suno call, charged to
 your Suno credits), waits for them, saves music/suno_<timestamp>/clips.json and then tries to download the first
@@ -163,6 +164,80 @@ def cmd_generate(args):
     return download(ok[0]["id"], False, run, {"request": req})
 
 
+def upload(src, title):
+    """The user's recording into their Suno library (upload session: PUT the bytes, then complete); returns the
+    finished clip (Suno transcribes its lyrics)."""
+    s = sa.call("audio-upload-create", {"title": title[:256]})
+    url = s.get("upload_url")
+    sid = s.get("upload_session_id") or s.get("session_id") or s.get("id")
+    if not url or not sid:
+        raise SystemExit(f"Suno gave no upload address: keys {sorted(s)}")
+    log(f"uploading {src.name} ({src.stat().st_size // 1024} KB) to Suno...")
+    with open(src, "rb") as fh:   # the signed address Suno gave for this one file (never stored or logged)
+        r = httpx.put(url, content=fh.read(), timeout=600)
+    r.raise_for_status()
+    c = sa.call("audio-upload-complete", {"id": sid})
+    cid = c.get("id") or s.get("clip_id")
+    if not cid:
+        raise SystemExit(f"Suno's upload reply had no clip id: keys {sorted(c)}")
+    clip = wait_complete([cid])[0]
+    if clip.get("status") != "complete":
+        raise SystemExit(f"Suno could not process the upload: {clip.get('error') or clip.get('status')}")
+    return clip
+
+
+def cmd_cover(args):
+    """A Suno cover of an uploaded recording: the new style; the vocals kept by singing the transcribed lyrics
+    (a cover without lyrics is instrumental). Makes takes like generate (charged to your Suno credits)."""
+    if args.run:
+        run = ROOT / args.run
+        req = json.loads((run / "request.json").read_text(encoding="utf-8"))
+        log(f"resuming {run.name} (same idempotency key: no new songs, no new charge)")
+    else:
+        src = Path(args.file).resolve()
+        if not src.exists():
+            raise SystemExit(f"no such file: {src}")
+        run = ROOT / "music" / f"suno_cover_{time.strftime('%Y%m%d_%H%M%S')}"
+        run.mkdir(parents=True, exist_ok=True)
+        req = {"file": str(src), "style": args.style, "title": (args.title or src.stem)[:256],
+               "instrumental": bool(args.instrumental)}
+        (run / "request.json").write_text(json.dumps(req, ensure_ascii=False, indent=2), encoding="utf-8")
+    up = run / "upload.json"
+    if up.exists():
+        src_clip = json.loads(up.read_text(encoding="utf-8"))
+    else:
+        c = upload(Path(req["file"]), req["title"])
+        src_clip = {"id": c.get("id"), "lyrics": c.get("lyrics") or (c.get("metadata") or {}).get("prompt") or "",
+                    "duration": (c.get("metadata") or {}).get("duration"), "song_url": c.get("song_url")}
+        up.write_text(json.dumps(src_clip, ensure_ascii=False, indent=1), encoding="utf-8")
+        log(f"uploaded as Suno clip {src_clip['id']} ({len(src_clip['lyrics'])} characters of lyrics heard)")
+    cov = {"id": src_clip["id"], "style": req["style"][:1000], "title": req["title"],
+           "idempotency_key": run.name}
+    if not req.get("instrumental"):
+        if not src_clip["lyrics"].strip():
+            log("Suno heard no lyrics in the recording: the cover will be instrumental")
+        else:
+            cov["lyrics"] = src_clip["lyrics"][:5000]
+    log(f"creating the cover: {req['style'][:120]}")
+    r = sa.call("audio-covers-create", cov)
+    ids = r.get("clip_ids") or ([r["id"]] if r.get("id") else [])
+    if not ids:
+        raise SystemExit(f"Suno's reply had no song ids: {json.dumps(r, ensure_ascii=False)[:400]}\n"
+                         f"(resume with: cover --run {run.relative_to(ROOT).as_posix()})")
+    clips = wait_complete(ids)
+    info = [{"id": c.get("id"), "title": c.get("title"), "status": c.get("status"), "error": c.get("error"),
+             "duration": (c.get("metadata") or {}).get("duration"), "song_url": c.get("song_url"),
+             "cover": c.get("cover_image_url")} for c in clips]
+    (run / "clips.json").write_text(json.dumps({"request": req, "source_clip": src_clip["id"], "clips": info},
+                                               ensure_ascii=False, indent=2), encoding="utf-8")
+    for c in info:
+        log(f"  {c['id']}  {c['status']}  {c['duration'] or 0:.0f}s  {c['song_url']}")
+    print("SUNO_RUN " + json.dumps({"run": run.relative_to(ROOT).as_posix(), "clips": info}, ensure_ascii=False))
+    if not any(c["status"] == "complete" for c in info):
+        raise SystemExit("Suno produced no finished cover")
+    return 0
+
+
 def download(cid, confirm, run=None, extra=None):
     run = run or ROOT / "music" / f"suno_{cid[:8]}"
     run.mkdir(parents=True, exist_ok=True)
@@ -243,13 +318,19 @@ def main():
     d = sub.add_parser("download")
     d.add_argument("id")
     d.add_argument("--confirm", action="store_true", help="allow spending one Suno download credit")
+    c = sub.add_parser("cover", help="upload a recording and make a Suno cover of it in a new style")
+    c.add_argument("file", nargs="?")
+    c.add_argument("--style")
+    c.add_argument("--title")
+    c.add_argument("--instrumental", action="store_true", help="drop the vocals (no lyrics)")
+    c.add_argument("--run", metavar="music/suno_cover_<ts>", help="resume that run (no new upload, no new charge)")
     i = sub.add_parser("import")
     i.add_argument("file")
     args = ap.parse_args()
     ROOT = Path(args.root).resolve() if args.root else Path(__file__).resolve().parents[1]
     try:
         return {"login": cmd_login, "status": cmd_status, "generate": cmd_generate, "download": cmd_download,
-                "import": cmd_import}[args.cmd](args)
+                "import": cmd_import, "cover": cmd_cover}[args.cmd](args)
     except sa.SunoError as e:
         if e.data.get("reason") == "not_signed_in":
             log(f"{e}. Sign in from the web page (Suno button) or run: python scripts/suno_music.py login")
