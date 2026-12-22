@@ -16,16 +16,19 @@ Music videos made with Arti-2M are on the **[Arti2M Music YouTube channel](https
 - [Trap T – Midnight Neon Drive](https://youtu.be/jcGq7NZagKs) (and the [Short](https://youtu.be/_QfkFWGgPUc))
 - [Panent ReLive – A Cinematic Journey of Rebirth](https://youtu.be/O_ABTkQAbyE)
 
-## What's new in v0.3
+## What's new in v0.4
 
-- **VJ mode**: audio-reactive visuals rendered in **Blender** (EEVEE) instead of a video model. Every frame follows the kick, bass, vocals and song sections.
-- **3D model library**: upload a model (.glb / .fbx / .obj / .stl / .ply), or **describe one in a sentence** and generate it (4 candidate images → you pick one → TRELLIS 2 turns it into a 3D model).
-- **Lead model**: one model from the library is the star of the whole VJ, with its own arc from intro to outro, changing materials, motion and surroundings.
-- **It performs to the music**: eyes and mouth are marked automatically on a front view (and can be corrected by hand). The model sings with the vocals, fires **eye lasers**, headbangs, sways to the beat and glitches. In verses it stays calm; it powers up in the build, flashes on the drop and hits on every beat of the chorus.
-- **Spectrum trail sculpture**: a 24-band spectrum leaves a twisting trail of blocks over an LED floor.
-- **Custom VJ scenes**: describe a picture in a sentence; the model builds it from safe building blocks and checks it with test frames.
-- **Characters**: types (person, cartoon, animal, creature, object), create a character on its own, and side / back views for profile and from-behind shots. Animals, creatures and objects can be MV members.
-- **Better MVs**: lyrics stay in sync after the song jumps or repeats, empty shots no longer grow people or the lead character, and a kaleidoscope mirror effect for 3D-footage style.
+- **ACE Music V1 Flash**: a second local song engine ([ACE Music](https://acemusic.ai)) with key, time signature, target length and up to 4 takes per run.
+- **LTX-2.5** is the default image-to-video model (lip sync stays on LTX-2.3). **Wan2.2** and MiniMax H3 can be picked per project.
+- **Long takes**: 7–14 s shots cut by the script instead of the beat, each steered to a planned end frame.
+- **The picture follows the harmony**: chord-aware storyboards, colour grading and camera breathing, plus shots built from images in the lyrics.
+- **Video remake**: upload a clip and change its art style, or replace the person in it with a character from your library. Motion and sound stay.
+- **Character montage**: a new MV type with many characters in fast beat cuts, with cut density you control per section.
+- **New VJ types**: a **light show** in a pseudo-3D room and **audio-reactive characters** (several at once, orbiting or side by side). Custom scenes can use moving pictures.
+- **Characters from a picture**: upload an image and get matching reference portraits.
+- **Post-production**: slanted-panel transitions, split screen, poster titles, 2K export (Real-ESRGAN or SeedVR2).
+- **Quality checks that matter**: only real defects trigger a redo, and only once. White-out, black and frozen clips are measured, not guessed.
+- **Publishing kits** for WeChat Channels, Douyin, Bilibili and Xiaohongshu next to YouTube.
 
 ## What it does
 
@@ -36,22 +39,22 @@ The heavy lifting runs locally too: YuE2 for music, ComfyUI for images and video
 **Music**
 - **Music maker**: describe a song, or just pick a category, and the model writes the title, style and lyrics.
 - **Click-to-choose settings** instead of long prompts: sub-genre, vocals, language, moods, instruments, tempo, length.
-- **Three song sources**: local **YuE2** (default), **Suno** (optional, through its official API), or import your own audio file.
+- **Four song sources**: local **YuE2** (default), local **ACE Music**, **Suno** (optional, through its official API), or import your own audio file.
 - **Instrumental songs**, no lyrics needed (YuE2's plan → move melody to instrument → render workflow).
 - **Cover art** generated automatically for every new song.
 - **Categories**: 59 built-in genres / regions / moods, each with a style hint written for the generators.
 
 **Music video**
-- **Video modes**: stage performance, story (2–4 locations), visualizer (no people, recurring subjects such as cars), or lyric video.
+- **Video modes**: stage performance, story (2–4 locations), visualizer (no people, recurring subjects such as cars), lyric video, or character montage.
 - **Style presets, aspect ratio** (16:9 / 9:16 / 1:1) and **range** (whole song, first chorus, first 45 s, or any bars).
 - **Beat and section analysis** from YuE2's score or from audio alone, plus Demucs stems and singer identification.
 - **Real lyric timing**: Whisper on the vocal stem finds when each line and word is actually sung.
 - **Storyboard editor**: timeline, per-shot editing, split / merge / lock, one-sentence revisions by the model, and a still-frame animatic, all before anything is rendered.
 - **Continuity rules**: fixed characters and positions, varied camera angles between cuts, and each shot picking up where the last one ended.
 - **Cast library**: save a character and reuse the same face in later MVs.
-- **Frames** with Qwen image models; **video** with LTX-2.3 image-to-video and audio-driven lip-sync, or MiniMax H3.
-- **Automatic quality checks**: a vision model reviews every frame and clip and retries failures with corrected prompts.
-- **Post-production**: karaoke captions, beat-synced pulse and punch-in, transitions, colour grades, 1080p upscale.
+- **Frames** with Qwen image models; **video** with LTX-2.5 image-to-video and LTX-2.3 audio-driven lip-sync; Wan2.2 or MiniMax H3 optional.
+- **Automatic quality checks**: a vision model reviews every frame and clip, redoes real defects once with a corrected prompt, and marks what still needs your look.
+- **Post-production**: karaoke captions, beat-synced pulse and punch-in, transitions, colour grades, 1080p and 2K export.
 - **Publish to YouTube**: generated title, description, tags, thumbnail and a vertical Shorts cut; upload through the API or by hand.
 - **Two run modes**: review at each key step, or fully automatic.
 
@@ -68,14 +71,14 @@ The heavy lifting runs locally too: YuE2 for music, ComfyUI for images and video
 ## Pipeline
 
 ```
-idea / category ──► LLM writes song ──► YuE2 / Suno / upload ──► audio/song.wav (+ score.abc)
+idea / category ──► LLM writes song ──► YuE2 / ACE / Suno / upload ──► audio/song.wav (+ score.abc)
                                                                         │
            ┌────────────────────────────────────────────────────────────┘
            ▼
   beat, section & lyric-timing analysis ─► concept & member refs ─► storyboard (editable)
            │
            ▼
-  first frames (Qwen) ─► video clips (LTX-2.3 / H3) ─► beat-synced assembly + captions ─► YouTube
+  first frames (Qwen) ─► video clips (LTX-2.5 / Wan2.2 / H3) ─► beat-synced assembly + captions ─► YouTube
            │ QC                 │ QC
            │
            └─ VJ: audio curves ─► VJ plan + lead model ─► Blender render ─► assembly
@@ -89,7 +92,7 @@ idea / category ──► LLM writes song ──► YuE2 / Suno / upload ──�
 | GPU | NVIDIA, **16 GB VRAM** tested (RTX 5080 Laptop; Blackwell needs PyTorch cu128+) |
 | RAM | 32 GB recommended (video rendering uses ~20 GB) |
 | Music | [YuE2](https://github.com/multimodal-art-projection/YuE) installed in WSL (`~/AI-Music/YuE`), run with `--low-vram --budget 8` |
-| Images / video | [ComfyUI](https://www.comfy.org/) (Desktop) with Qwen image, LTX-2.3 (and optionally MiniMax H3) models |
+| Images / video | [ComfyUI](https://www.comfy.org/) (Desktop) with Qwen image, LTX-2.5 and LTX-2.3 (and optionally Wan2.2, MiniMax H3) models |
 | Tools | Python 3.13, `ffmpeg` on PATH |
 | VJ | [Blender](https://www.blender.org/) 5.x (found automatically, or set `BLENDER_EXE`); TRELLIS 2 in ComfyUI to generate 3D models |
 | LLM | [Unsloth Studio](https://unsloth.ai/) with a local model (tested: Gemma 4 26B-A4B), **or** an Anthropic API key, or both |
@@ -163,7 +166,7 @@ The code in this repository is released under the [MIT License](LICENSE).
 
 ## Notes
 
-- **Third-party licenses**: the MIT license covers this repository's code only. Model weights (YuE2, Qwen, LTX-2.3, MiniMax, TRELLIS 2, Demucs, Whisper, Gemma …) and third-party services (Claude, Suno, YouTube) have their own licenses and terms. Check them before using generated content commercially.
+- **Third-party licenses**: the MIT license covers this repository's code only. Model weights (YuE2, ACE Music, Qwen, LTX-2.3, LTX-2.5, Wan, MiniMax, TRELLIS 2, Demucs, Whisper, Gemma …) and third-party services (Claude, Suno, YouTube) have their own licenses and terms. Check them before using generated content commercially.
 - **Song rights**: songs from Suno's free plan can't be used commercially, and uploaded audio must be yours to use. The publish panel shows a rights note for each song source.
 - **Suno**: download credits are only spent after you explicitly approve each download. Free-plan limits are respected; the app never works around them.
 - **YouTube**: uploads are private by default and marked as AI-generated content. Videos uploaded from an unverified Google Cloud project stay private until you publish them in YouTube Studio.
