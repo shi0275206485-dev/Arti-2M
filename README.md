@@ -16,6 +16,13 @@ Music videos made with Arti-2M are on the **[Arti2M Music YouTube channel](https
 - [Trap T – Midnight Neon Drive](https://youtu.be/jcGq7NZagKs) (and the [Short](https://youtu.be/_QfkFWGgPUc))
 - [Panent ReLive – A Cinematic Journey of Rebirth](https://youtu.be/O_ABTkQAbyE)
 
+## Fixed in v0.4.1
+
+- Storyboard design works again (v0.4 broke it, on the local model and on Claude).
+- Videos without members can star animals or other characters; their storyboards are no longer rejected.
+- Animals and crowds stay in the picture instead of vanishing halfway through a shot.
+- When a storyboard is rejected, the error now says why.
+
 ## What's new in v0.4
 
 - **ACE Music V1 Flash**: a second local song engine ([ACE Music](https://acemusic.ai)) with key, time signature, target length and up to 4 takes per run.

@@ -1217,7 +1217,8 @@ class Engine:
             feedback = "\n".join(errors[:30])
             p.log(f"design problems: {feedback}")
         else:
-            raise RuntimeError(f"{brain.who('design')} could not produce a design that covers every bar exactly once")
+            raise RuntimeError(f"{brain.who('design')} could not produce a valid design in 3 tries: "
+                               + "; ".join(errors[:3]) + (f" (+{len(errors) - 3} more)" if len(errors) > 3 else ""))
         if harm:   # cuts on chord changes, a cut at every rhyme (the model is told; local models drift)
             notes = design.harmonic_cuts(rows, beats, harm, pace["lo"] if pace else 1, pace["hi"] if pace else 4)
             for note in notes:
