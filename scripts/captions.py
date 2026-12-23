@@ -60,6 +60,11 @@ def key_tokens(keys, line):
     return out
 
 
+def straight(t):
+    """Curly apostrophes next to Latin letters -> ': Microsoft YaHei draws them full width ("didn’ t")."""
+    return re.sub(r"(?<=[A-Za-zÀ-ÿ])[‘’]|[‘’](?=[A-Za-zÀ-ÿ])", "'", t)
+
+
 def ts(t):
     t = max(0.0, t)
     h, rem = divmod(t, 3600)
@@ -185,7 +190,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         events.append(f"Dialogue: 0,{ts(a - args.start)},{ts(b - args.start)},Lyric,,0,0,0,,"
                       f"{{\\fad(120,120)}}{text.strip()}")
     Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    Path(args.out).write_text(head + "\n".join(events) + "\n", encoding="utf-8-sig")
+    Path(args.out).write_text(head + straight("\n".join(events)) + "\n", encoding="utf-8-sig")
     print(f"captions: {len(events)} lines, style {args.style} -> {args.out}")
 
 
