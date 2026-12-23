@@ -16,6 +16,13 @@
 - [Trap T – Midnight Neon Drive](https://youtu.be/jcGq7NZagKs)（另有 [Shorts 竖屏版](https://youtu.be/_QfkFWGgPUc)）
 - [Panent ReLive – A Cinematic Journey of Rebirth](https://youtu.be/O_ABTkQAbyE)
 
+## v0.4.1 修复
+
+- 分镜设计恢复正常（v0.4 里会失败，本地模型和 Claude 都受影响）。
+- 没有成员的 MV 可以用动物等角色当主体，分镜不再被拒收。
+- 动物和人群不会再在镜头中途消失。
+- 分镜没通过时，报错会写明真实原因。
+
 ## v0.4 新功能
 
 - **ACE Music V1 Flash**：第二个本地音乐引擎（[ACE Music](https://acemusic.ai)），可以选调性、拍号、目标长度，一次最多生成 4 首。

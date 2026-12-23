@@ -1221,8 +1221,8 @@ BODY_SCHEMA = _obj({"at_the_end": S, "main_body_visible": {"type": "boolean"}})
 STRANGE = 5   # median of the votes
 
 
-DESIGN_SCHEMA = _obj({"drawn": S, "subject": S, "main_body_visible": {"type": "boolean"}, "touching": S,
-                      "position": {"type": "string", "enum": [
+DESIGNED_SCHEMA = _obj({"drawn": S, "subject": S, "main_body_visible": {"type": "boolean"}, "touching": S,
+                        "position": {"type": "string", "enum": [
                           "swimming, flying or floating freely", "standing, driving or sailing normally",
                           "lying or stranded on the ground", "growing out of or stuck in something",
                           "held or attached normally"]}})
@@ -1248,7 +1248,7 @@ def _designed(img, votes, subjects):
         f"which of these it is, copied exactly, or 'none': {'; '.join(subjects)}. main_body_visible: true only if the "
         "main body of that subject itself is drawn (a boat: its hull; an animal: its head and torso; a car: its "
         "body); a mast, pole, tail, beam or glow alone is false. touching: what its lowest part touches, literally. "
-        "position: how it is placed.")}], DESIGN_SCHEMA, 3)
+        "position: how it is placed.")}], DESIGNED_SCHEMA, 3)
     good = [v for v in seen if v["main_body_visible"] and v["position"] not in DESIGN_BAD
             and any(_is_subject(v["subject"], x) for x in known)]
     return 2 * len(good) > len(seen)

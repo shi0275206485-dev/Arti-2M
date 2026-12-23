@@ -73,6 +73,11 @@ EXTRA = re.compile(r"\b(little girl|little boy|young girl|young boy|small child|
                    re.I)
 
 
+# living things in a shot without members (the dancing animals of Jingle Bells Club)
+CROWD = re.compile(r"\b(crowd|animals?|cats?|dogs?|rabbits?|fox(es)?|bears?|penguins?|birds?|horses?|deer|"
+                   r"reindeer|dancers?|creatures?)\b", re.I)
+
+
 def armed(r):
     return bool(GUN.search(" ".join([r.get("action") or "", r.get("motion") or ""])))
 
@@ -668,6 +673,19 @@ GRID_TAGS = re.compile(r"\s*[\[(](?:RHYME|MOTIF|IMAGE|LYRIC PICTURE)\b[^)\]]*[)\
 GRID_WORDS = re.compile(r"\s*[,;]?\s*\b(?:MOTIF|RHYME(?: [A-C]\d*)?)\b(?=\s*(?:[,;.]|$))|^\s*[A-C]\d\s*:\s*")
 
 
+def _as_empty(r):
+    """A row of a project without members (visualizer) as an empty shot. When the concept's subjects are characters
+    (a reindeer in a jacket, a cat in a party hat) the local model casts them as members, three times in a row
+    (Jingle Bells): keep them in the picture by naming them in the action instead of rejecting the design."""
+    r = dict(r)
+    text = (r.get("action") or "").lower()
+    missing = [m for m in r["members"] if m.lower() not in text]
+    if missing:
+        r["action"] = " and ".join("the " + re.sub(r"^the ", "", m.lower()) for m in missing) + ", " + (r.get("action") or "")
+    r.update(kind="empty", members=[], lipsync=None)
+    return r
+
+
 def validate(rows, beats, members, rng=None, locations=None):
     """Return (fixed_rows, errors). Small problems are fixed, structural ones reported.
     rng = (first_bar, last_bar): the rows must cover exactly these bars (default: the whole song).
@@ -685,6 +703,8 @@ def validate(rows, beats, members, rng=None, locations=None):
         if r["last_bar"] < r["first_bar"]:
             errors.append(f"row {r['first_bar']}: last_bar < first_bar")
         expect = r["last_bar"] + 1
+        if not members:
+            r = _as_empty(r)
         unknown = [m for m in r["members"] if m not in members]
         if unknown:
             errors.append(f"row {r['first_bar']}: unknown members {unknown}")
@@ -887,6 +907,8 @@ def motion_prompt(r, members_info, vmode="stage"):
                     else ", the performers stand still on the stage, no dancing")
     # LTX runs at cfg=1 and ignores negations ("no people" tends to ADD people): say it positively
     return m + (", only the scenery and the objects already in the first frame move" if vmode != "stage"
+                else ", steady bright light, everyone in the first frame stays in view, the camera stays still"
+                if CROWD.search(r.get("action") or "")   # "the stage stays empty" made LTX remove the dancing animals
                 else ", the stage stays empty, only the light and the set move")
 
 
