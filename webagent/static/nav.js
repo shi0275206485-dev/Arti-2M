@@ -38,8 +38,8 @@ function route() {
 function setTab(name) { location.hash = name === "music" ? (curSong ? "#song/" + encodeURIComponent(curSong) : "#library") : (cur ? projHash(cur) : "#mv"); }
 
 // generated cover art: a stable gradient per id (no images needed)
-// songs with cover art (songs/<id>/cover.png, `t` = when it was made) show the image instead
-const coverUrl = (id, t) => t ? `/songfiles/${encodeURIComponent(id)}/cover.png?t=${t}` : "";
+// songs with cover art (songs/<id>/cover.png, `t` = when it was made) show the image instead; cards use the small copy
+const coverUrl = (id, t, full) => t ? `/songfiles/${encodeURIComponent(id)}/${full ? "cover.png" : "cover_thumb.jpg"}?t=${t}` : "";
 function coverStyle(id, img) {
   if (img) return `background:#111 url('${img}') center/cover no-repeat`;
   let h = 0;

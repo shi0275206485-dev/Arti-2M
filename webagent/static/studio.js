@@ -345,7 +345,7 @@ function renderSong() {
   let h = `<header><h1>${esc(st.title || t("（未命名）"))}</h1><div class="hdr-right"><span class="pill">${t(SONG_STATUS[st.status] || st.status)}</span>
     <button id="s_delete" class="danger" ${working ? `disabled title="${esc(t("任务进行中，不能删除"))}"` : ""}>${t("删除")}</button></div></header>`;
   // cover art: made automatically when the first take is ready (Claude reads title/style/lyrics -> Qwen Image)
-  const cv = st.cover || {}, cimg = d.has_cover ? coverUrl(st.id, cv.t || 1) : "";
+  const cv = st.cover || {}, cimg = d.has_cover ? coverUrl(st.id, cv.t || 1, true) : "";
   const cmsg = d.cover_busy ? `<span class="badge">${t("封面生成中…")}</span>`
     : st.cover_error ? `<span class="issues small">${t("封面生成失败：{0}", esc(st.cover_error))}</span>`
     : cv.idea ? `<span class="muted small">${esc(cv.idea)}</span>` : "";
