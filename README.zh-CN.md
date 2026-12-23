@@ -16,6 +16,10 @@
 - [Trap T – Midnight Neon Drive](https://youtu.be/jcGq7NZagKs)（另有 [Shorts 竖屏版](https://youtu.be/_QfkFWGgPUc)）
 - [Panent ReLive – A Cinematic Journey of Rebirth](https://youtu.be/O_ABTkQAbyE)
 
+## v0.4.2 修复
+
+- 英文歌词字幕的撇号后面不再空出一大块（如 “didn’t”“I’ve”）。
+
 ## v0.4.1 修复
 
 - 分镜设计恢复正常（v0.4 里会失败，本地模型和 Claude 都受影响）。

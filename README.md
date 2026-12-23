@@ -16,6 +16,10 @@ Music videos made with Arti-2M are on the **[Arti2M Music YouTube channel](https
 - [Trap T – Midnight Neon Drive](https://youtu.be/jcGq7NZagKs) (and the [Short](https://youtu.be/_QfkFWGgPUc))
 - [Panent ReLive – A Cinematic Journey of Rebirth](https://youtu.be/O_ABTkQAbyE)
 
+## Fixed in v0.4.2
+
+- Burned-in lyrics no longer show a wide gap after the apostrophe ("didn’t", "I’ve").
+
 ## Fixed in v0.4.1
 
 - Storyboard design works again (v0.4 broke it, on the local model and on Claude).
