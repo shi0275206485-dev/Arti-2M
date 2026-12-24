@@ -76,8 +76,11 @@ function renderVj() {
   const ready = vjModels.filter((m) => !m.status), lead = ready.find((m) => m.id === plan.hero);
   const show = plan.kind === "lightshow" || plan.rows.some((r) => r.template === "lightshow");
   const bd = plan.backdrop || {};
-  const rl = data.vj.room_labels || {}, roomName = (k) => k ? t(rl[k] || k) : t("原始场景");
-  const usedBy = (k) => plan.rows.filter((r) => r.template === "lightshow" && (r.room || "") === k).map((r) => `${r.first_bar}–${r.last_bar}`).join(", ");
+  const rl = data.vj.room_labels || {}, ownKeys = data.vj.own_scenes || [], vars = bd.variants || {};
+  const owns = ownKeys.filter((k) => vars[k]);
+  const roomName = (k) => ownKeys.includes(k) ? t("场景 {0}", k.slice(1)) : k ? t(rl[k] || k) : t(owns.length ? "场景 1（原始）" : "原始场景");
+  const rowRooms = (r) => r.rooms && r.rooms.length ? r.rooms : [r.room || ""];
+  const usedBy = (k) => plan.rows.filter((r) => r.template === "lightshow" && rowRooms(r).includes(k)).map((r) => `${r.first_bar}–${r.last_bar}`).join(", ");
   let h = show ? `<div class="vjbackdrop">
       ${bd.dir ? `<img src="${F(bd.dir + "/image.png")}" title="${esc(t("灯光秀的场景（伪3D背景）"))}">` : `<div class="muted">${t("场景还没生成：保存方案时生成。")}</div>`}
       <div class="col" style="flex:1;min-width:280px">
@@ -88,20 +91,26 @@ function renderVj() {
           <button id="vjbdgo" ${data.vj.busy ? "disabled" : ""}>${data.vj.busy ? t("正在生成场景…（约 1.5 分钟，见下方日志）") : t("重新生成场景")}</button></div>
         ${bd.variants ? `<span class="muted small">${t("换原始场景后，各段落的变体会按新房间重新生成。")}</span>` : ""}
       </div></div>
-    ${Object.entries(bd.variants || {}).map(([k, v]) => `<div class="vjbackdrop vjvariant" data-room="${esc(k)}">
+    ${[...owns, ...Object.keys(vars).filter((k) => !owns.includes(k))].map((k) => [k, vars[k]]).map(([k, v]) => `<div class="vjbackdrop vjvariant" data-room="${esc(k)}">
       ${v.dir ? `<img src="${F(v.dir + "/image.png")}">` : `<div class="muted">${t("还没生成：保存方案时生成（约 1 分钟）。")}</div>`}
       <div class="col" style="flex:1;min-width:280px">
         <b>${esc(roomName(k))}</b> <span class="muted small">${usedBy(k) ? t("小节") + " " + esc(usedBy(k)) : t("没有段落用它")}</span>
-        <textarea data-vprompt rows="3" placeholder="${esc(t("这个段落的房间（英文：同一个房间，换材质）"))}">${esc(v.prompt || "")}</textarea>
-        <div class="row"><input data-videa placeholder="${esc(t("一句话改，例如：长满藤蔓、全是镜面瓷砖、红砖教堂风"))}" style="flex:1;min-width:220px">
-          <button data-vgo ${data.vj.busy ? "disabled" : ""}>${data.vj.busy ? t("正在生成场景…（约 1 分钟，见下方日志）") : t("重新生成这个场景")}</button></div>
+        <textarea data-vprompt rows="3" placeholder="${esc(t(owns.includes(k) ? "场景提示词（英文，描述空的室内空间）" : "这个段落的房间（英文：同一个房间，换材质）"))}">${esc(v.prompt || "")}</textarea>
+        <div class="row"><input data-videa placeholder="${esc(t(owns.includes(k) ? "一句话换场景，例如：哥特教堂、废弃地铁站、未来机库" : "一句话改，例如：长满藤蔓、全是镜面瓷砖、红砖教堂风"))}" style="flex:1;min-width:220px">
+          <button data-vgo ${data.vj.busy ? "disabled" : ""}>${data.vj.busy ? t("正在生成场景…（约 1 分钟，见下方日志）") : t("重新生成这个场景")}</button>
+          ${owns.includes(k) ? `<button data-vdel ${data.vj.busy ? "disabled" : ""}>${t("删除")}</button>` : ""}</div>
       </div></div>`).join("")}
+    ${bd.prompt && owns.length < ownKeys.length ? `<div class="vjbackdrop vjsceneadd"><div class="col" style="flex:1">
+      <b>${t("添加场景")}</b>
+      <div class="row"><input id="vjscidea" placeholder="${esc(t("另一个地方（可空：由模型按画面想法设计一个不同的场景）"))}" style="flex:1;min-width:260px">
+        <button id="vjscadd" ${data.vj.busy ? "disabled" : ""}>${data.vj.busy ? t("处理中…") : t("添加")}</button></div>
+      <span class="muted small">${t("和换材质不同，这是完全另一个地方（最多 {0} 个场景，每个约 1.5 分钟）。新场景会加入副歌等高能段的轮换；其他段落在下面方案表里勾选。", ownKeys.length + 1)}</span></div></div>` : ""}
     <div class="vjprops"><div class="row"><b>${t("让场景里的物体动起来")}</b>
       <input id="vjpropt" value="${esc((bd.props || [])[0]?.text || "")}" placeholder="${esc(t("物体（英文），例如 bell、chandelier、christmas tree"))}" style="flex:1;min-width:200px">
       <select id="vjpropm">${[["swing", "悬挂摆动（跟着拍子左右摆）"], ["sway", "立着摇晃（从底部慢慢晃）"], ["pulse", "随底鼓弹一下"]].map(([k, l]) => `<option value="${k}" ${((bd.props || [])[0]?.motion || "swing") === k ? "selected" : ""}>${t(l)}</option>`).join("")}</select>
       <button id="vjpropgo" ${data.vj.busy ? "disabled" : ""}>${data.vj.busy ? t("处理中…") : t("应用")}</button>
       ${(bd.props || []).length ? `<button id="vjpropoff" ${data.vj.busy ? "disabled" : ""}>${t("不动了")}</button>` : ""}</div>
-      <span class="muted small">${t("每个场景里用 SAM3 把它抠出来、补上它后面的墙（每个场景约 1.5 分钟），渲染时它按音乐动（幅度随音量，底鼓加一下）；在哪些段落动，在下面方案表每段的「在这段动」里勾选（默认只在副歌等高能量段）。目前每个场景一个物体。")}</span></div>` : "";
+      <span class="muted small">${t("每个场景里用 SAM3 把它抠出来、补上它后面的墙（每个场景约 1.5 分钟），渲染时它按音乐动（幅度随音量，底鼓加一下）；在哪些段落动，在下面方案表每段的「在这段动」里勾选（默认只在副歌等高能量段）。目前每个场景一个物体。")}${owns.length ? " " + t("添加的场景：提示词里写了这个物体（英文）才会抠，否则那个场景不动。") : ""}</span></div>` : "";
   const leads = plan.portraits || (plan.portrait ? [{ ...plan.portrait, key: "a" }] : []);
   const leadName = (k) => t("人物 {0}", k.toUpperCase());
   if (pmode) {
@@ -154,11 +163,14 @@ function renderVj() {
       <td>${r.last_bar > r.first_bar ? `<button data-split title="${esc(t("从中间拆成两段"))}">✂</button>` : ""}${i > 0 ? `<button data-merge title="${esc(t("并入上一段"))}">⤒</button>` : ""}</td></tr>`;
     if (r.template === "custom") h += vjCustomRow(r, i);
     if (r.template === "lightshow" && bd.prompt) {
-      const keys = [...new Set(["", ...Object.keys(bd.variants || {}), ...Object.keys(rl)])];
-      h += `<tr class="vjcustom" data-h="${i}"><td></td><td colspan="8"><div class="row">
-        <label>${t("场景")} <select data-hk="room">${keys.map((k) => `<option value="${esc(k)}" ${k === (r.room || "") ? "selected" : ""}>${esc(roomName(k))}${k && !(bd.variants || {})[k] ? " " + t("（保存时生成）") : ""}</option>`).join("")}</select></label>
-        ${(bd.props || []).length ? `<label class="row"><input type="checkbox" data-propon ${(typeof r.prop_on === "boolean" ? r.prop_on : (["chorus", "drop"].includes(r.room) || r.intensity >= 0.8)) ? "checked" : ""}> ${esc(t("{0} 在这段动", bd.props[0].text))}</label>` : ""}
-        <span class="muted small">${t("同一种段落用同一个场景；换成还没有的场景，保存时由模型写材质并生成。")}</span></div></td></tr>`;
+      const on = rowRooms(r);
+      const keys = [...new Set(["", ...owns, ...Object.keys(vars), ...on])], more = Object.keys(rl).filter((k) => !keys.includes(k));
+      h += `<tr class="vjcustom" data-h="${i}"><td></td><td colspan="8"><div class="row" style="flex-wrap:wrap">
+        <span class="muted" style="white-space:nowrap">${t("场景")}</span>${keys.map((k) => `<label class="row" style="white-space:nowrap"><input type="checkbox" data-rk="${esc(k)}" ${on.includes(k) ? "checked" : ""}> ${esc(roomName(k))}${k && !vars[k] ? " " + t("（保存时生成）") : ""}</label>`).join("")}
+        ${more.length ? `<select data-rmore style="width:auto"><option value="">${esc(t("＋ 换材质的场景…"))}</option>${more.map((k) => `<option value="${esc(k)}">${esc(roomName(k))}</option>`).join("")}</select>` : ""}
+        ${on.length > 1 ? `<label class="row" style="white-space:nowrap">${t("每")} <select data-hk="room_every" style="width:auto">${(data.vj.room_every || [2, 4, 8, 16]).map((n) => `<option value="${n}" ${n === (r.room_every || 4) ? "selected" : ""}>${n}</option>`).join("")}</select> ${t("小节换场景")}</label>` : ""}
+        ${(bd.props || []).length ? `<label class="row" style="white-space:nowrap"><input type="checkbox" data-propon ${(typeof r.prop_on === "boolean" ? r.prop_on : (["chorus", "drop"].includes(r.room) || r.intensity >= 0.8)) ? "checked" : ""}> ${esc(t("{0} 在这段动", bd.props[0].text))}</label>` : ""}
+        <span class="muted small">${t("勾选多个场景，这一段就在它们之间轮换，在黑场里切。")}</span></div></td></tr>`;
     }
     if (r.template === "portrait" && leads.length) {
       const on = r.leads && r.leads.length ? r.leads : [leads[0].key];
@@ -231,13 +243,24 @@ function renderVj() {
   });
   box.querySelectorAll("tr[data-h]").forEach((tr) => {
     const r = plan.rows[+tr.dataset.h];
-    tr.querySelectorAll("[data-hk]").forEach((el) => el.onchange = () => { r[el.dataset.hk] = ["switch", "orbit_n"].includes(el.dataset.hk) ? +el.value : el.value; touch(); $("#vjsave").disabled = false;
+    tr.querySelectorAll("[data-hk]").forEach((el) => el.onchange = () => { r[el.dataset.hk] = ["switch", "orbit_n", "room_every"].includes(el.dataset.hk) ? +el.value : el.value; touch(); $("#vjsave").disabled = false;
       if (el.dataset.hk === "layout") { if (r.layout === "orbit") { r.orbit_n ||= 6; r.center ||= (r.leads || [])[0]; } else if ((r.leads || []).length < 2) delete r.layout; renderVj(); } });
     tr.querySelectorAll("[data-lk]").forEach((el) => el.onchange = () => {
       const on = [...tr.querySelectorAll("[data-lk]:checked")].map((x) => x.dataset.lk);
       if (!on.length) { el.checked = true; return; }   // a part needs a lead
       r.leads = on; if (on.length > 1) { r.switch ||= 2; r.layout ||= "solo"; } else if (r.layout !== "orbit") delete r.layout; touch(); renderVj();
     });
+    const setRooms = (rs) => {
+      r.room = rs[0]; if (rs.length > 1) { r.rooms = rs; r.room_every ||= 4; } else { delete r.rooms; delete r.room_every; }
+      touch(); renderVj();
+    };
+    tr.querySelectorAll("[data-rk]").forEach((el) => el.onchange = () => {   // the order stays; a newly ticked one goes last
+      const rs = rowRooms(r).filter((k) => k !== el.dataset.rk);
+      if (el.checked) rs.push(el.dataset.rk);
+      if (!rs.length) { el.checked = true; return; }   // a part needs a room
+      setRooms(rs);
+    });
+    const rm = tr.querySelector("[data-rmore]"); if (rm) rm.onchange = () => { if (rm.value) setRooms([...rowRooms(r), rm.value]); };
     tr.querySelectorAll("[data-propon]").forEach((el) => el.onchange = () => { r.prop_on = el.checked; touch(); $("#vjsave").disabled = false; });
     tr.querySelectorAll("[data-act]").forEach((el) => el.onchange = () => {
       r.acts = [...tr.querySelectorAll("[data-act]:checked")].map((x) => x.dataset.act); touch(); $("#vjsave").disabled = false;
@@ -264,8 +287,16 @@ function renderVj() {
     setProps([{ text, motion: $("#vjpropm").value }]);
   });
   $("#vjpropoff") && ($("#vjpropoff").onclick = () => setProps([]));
+  const sceneGo = async (body, btn) => {
+    if (vjEdit.dirty) return alert(t("先保存方案，再换场景。"));
+    try { await api(`/api/projects/${cur}/vj/backdrop`, body); }
+    catch (e) { let m = e.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
+    btn.disabled = true; btn.textContent = t("处理中…");
+  };
+  $("#vjscadd") && ($("#vjscadd").onclick = (e) => sceneGo({ add: true, idea: $("#vjscidea").value.trim() }, e.target));
   box.querySelectorAll(".vjvariant").forEach((el) => {
-    const go = el.querySelector("[data-vgo]");
+    const go = el.querySelector("[data-vgo]"), del = el.querySelector("[data-vdel]");
+    if (del) del.onclick = () => { if (confirm(t("删除 {0}？用到它的段落会去掉它。", roomName(el.dataset.room)))) sceneGo({ remove: true, room: el.dataset.room }, del); };
     go.onclick = async () => {
       if (vjEdit.dirty) return alert(t("先保存方案，再换场景。"));
       const room = el.dataset.room, idea = el.querySelector("[data-videa]").value.trim(), prompt = el.querySelector("[data-vprompt]").value.trim();

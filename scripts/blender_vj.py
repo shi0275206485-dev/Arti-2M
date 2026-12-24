@@ -2814,6 +2814,7 @@ class LightShow(Template):
         if not path or not Path(path).exists():
             raise SystemExit(f"lightshow: backdrop mesh missing: {path}")
         self.haze = float(S.get("haze", 1.0))
+        self.sky = {"on": True} if (Path(path).parent / "sky.png").exists() else None   # an outdoor place
         # a moving object (props/<slug>/ from vj_backdrop.py --prop): the room is the picture without it, the
         # object is cut from the full picture's mesh and moves on its own
         bdir = Path(path).parent
@@ -2838,9 +2839,17 @@ class LightShow(Template):
             except Exception as e:   # the room stays as it is (without the object) rather than failing the render
                 print(f"vj: moving object {d.name} skipped ({e})", flush=True)
         co = np.concatenate(co)
-        Ff = self.flatten_floor(room, co)
-        if Ff is not None:
-            co = np.concatenate([self._world_co(o) for o in room])
+        rays = co   # every point's direction from the camera (the field of view)
+        ground = self.push_sky(room)   # outdoors: which points are not sky (None: a room)
+        if ground is not None:
+            co = np.concatenate([self._world_co(o) for o in room])[ground]
+        if ground is None:
+            Ff = self.flatten_floor(room, co)
+            if Ff is not None:
+                co = np.concatenate([self._world_co(o) for o in room])
+        else:   # outdoors the ground slopes and steps, a flat floor cuts through walls: only its height near the camera
+            low = co[:, 2] / np.maximum(co[:, 1], 1e-3)
+            Ff = min(-0.05, float(np.median(co[low < np.percentile(low, 6), 2])))
         y = co[:, 1]
         F, C = np.percentile(co[:, 2], 2), np.percentile(co[:, 2], 97)
         if Ff is not None:
@@ -2850,8 +2859,15 @@ class LightShow(Template):
         mid = np.abs(co[:, 0]) < 0.3 * Wx
         D = np.percentile(y[mid], 85)
         H = C - F
+        if ground is not None:   # a landscape can be far deeper / wider than high: light its near part, the rest is
+            near = y < 40 * abs(F)   # only lit by the floods; its height would make the spots far too strong
+            if near.sum() > 1000:
+                C = min(C, float(np.percentile(co[near, 2], 98)))
+                H = max(C - F, 2.0 * abs(F))
+                C = F + H
+            D, Wx = min(D, 6.0 * H), min(Wx, 4.0 * H)
         self.geo = {"F": F, "C": C, "D": D, "W": Wx, "H": H}
-        self.fov = 2 * math.atan(np.percentile(np.abs(co[:, 0] / np.maximum(y, 1e-3)), 99.5))
+        self.fov = 2 * math.atan(np.percentile(np.abs(rays[:, 0] / np.maximum(rays[:, 1], 1e-3)), 99.5))
         self.focus = (0.0, D, min(max(0.0, F + 0.3 * H), F + 0.75 * H))   # the back wall at eye level
         self.stage = (0.0, 0.85 * D, F + 0.15 * H)
         u = H / 20.0   # fixture scale: a lens of ~0.35 m in a 7 m high hall
@@ -2906,29 +2922,57 @@ class LightShow(Template):
         b.inputs["Base Color"].default_value = (0.01, 0.01, 0.01, 1)
         b.inputs["Roughness"].default_value = 0.4
         P = 8.0e4 * (H / 18.0) ** 2   # spot power for this room size
+        out = ground is not None
+        # the side lights reach across the width, which outdoors is not in proportion to the height
+        Ps = P * (0.35 * min(3.0, max(1.0, (Wx / (1.5 * H)) ** 2)) if out else 1.0)
+        rn = bpy.context.scene.render
+        self.tan_v = tan_v = math.tan(self.fov / 2) * rn.resolution_y / rn.resolution_x
+
+        def above(yy):   # height of an overhead lamp: outdoors there is no roof, so above the picture's upper edge
+            return max(C - 0.05 * H, 1.25 * yy * tan_v) if out else C - 0.05 * H
+
+        def flood(bank, frm, power, color):   # outdoors: a sun lamp, as strong on the far buildings as close by
+            ld = bpy.data.lights.new(f"{bank}{len(self.fx.get(bank, ()))}", "SUN")
+            ld.energy, ld.color, ld.angle = 0.0, color, 0.1
+            try:
+                ld.volume_factor = 0.0
+            except AttributeError:
+                pass
+            ob = link(bpy.data.objects.new(ld.name, ld))
+            ob.location = frm
+            look_at(ob, (0.0, 0.0, 0.0))
+            if bank in self.fx:
+                self.fx[bank].append({"ob": ob, "base": power, "lens": None, "aim": np.zeros(3),
+                                      "loc": np.array(frm, float), "color": color})
+            return ob
+
+        def ground_z(x, yy):   # the surface height there (steps, a slope); the floor height when nothing is near
+            near = (np.abs(co[:, 0] - x) < 0.08 * Wx) & (np.abs(co[:, 1] - yy) < 0.06 * D)
+            return float(np.percentile(co[near, 2], 20)) if out and near.sum() > 50 else F
         # the fixtures are never seen (no lenses / cans): only what they hit lights up, plus a thin beam in the haze
         for i in range(6):   # uplights at the foot of the back wall: colour stripes up the wall and the windows
             x = (i / 5 * 2 - 1) * 0.8 * Wx
-            fixture("back", (x, 0.9 * D, F + 0.05 * H), (x * 1.1, D, F + 0.75 * H), 12 * P, 0.55, 0.5, 0.0,
+            fixture("back", (x, 0.9 * D, ground_z(x, 0.9 * D) + 0.05 * H), (x * 1.1, D, F + 0.75 * H), (5 if out else 12) * P, 0.55, 0.5, 0.0,
                     pal[0], 0.0)
         for i in range(6):   # downlights from the roof: pools on the floor and the stage
             x = (i / 5 * 2 - 1) * 0.6 * Wx
             yy = (0.45 + 0.4 * (i % 3) / 2) * D
-            fixture("truss", (x, yy, C - 0.05 * H), (x * 0.8, yy, F), 10 * P, 0.6, 0.35, 0.0,
+            far_ = (above(yy) - F) / (0.95 * H)   # 1 in a hall: the same pool of light from any height
+            fixture("truss", (x, yy, above(yy)), (x * 0.8, yy, F), 10 * P * far_ ** 2, 0.6 / far_, 0.35, 0.0,
                     pal[1 % len(pal)], 0.45)
         for side, bank in ((-1, "sideL"), (1, "sideR")):   # light raking the pillars of each side wall
             for i in range(5):
                 yy = (0.3 + 0.15 * i) * D
-                fixture(bank, (-side * 0.1 * Wx, yy - 0.05 * D, F + 0.1 * H), (side * Wx, yy, F + 0.5 * H), 12 * P,
+                fixture(bank, (-side * 0.1 * Wx, yy - 0.05 * D, F + 0.1 * H), (side * Wx, yy, F + 0.5 * H), 12 * Ps,
                         0.45, 0.4, 0.0, pal[2 % len(pal)], 0.0)
-        for x in (-0.3, 0.3):   # strobe: white floods from behind the camera, the whole room flashes
+        for x in () if out else (-0.3, 0.3):   # strobe: white floods from behind the camera, the whole room flashes
             fixture("blind", (x * Wx, 0.02 * D, C - 0.1 * H), (x * Wx * 0.5, 0.75 * D, F + 0.3 * H), 12 * P, 1.6,
                     0.4, 0.0, (1.0, 0.95, 0.9), 0.03)
-        fixture("pin", (0.0, 0.25 * D, C - 0.05 * H), self.focus, 6.0 * P, 0.16, 0.25, 0.0, (1, 1, 1), 1.0)
-        for side in (-1, 1):   # colour floods from the front corners across the whole hall
+        fixture("pin", (0.0, 0.25 * D, above(0.25 * D)), self.focus, 6.0 * P, 0.16, 0.25, 0.0, (1, 1, 1), 1.0)
+        for side in () if out else (-1, 1):   # colour floods from the front corners across the whole hall
             fixture("wash", (side * 0.6 * Wx, 0.08 * D, F + 0.3 * H), (-side * 0.5 * Wx, 0.9 * D, F + 0.4 * H),
                     9 * P, 1.4, 0.6, 0.0, pal[0], 0.03)
-        for x in (-0.45, 0.0, 0.45):   # light through the windows: beams from the back wall towards the audience
+        for x in () if out else (-0.45, 0.0, 0.45):   # light through the windows: beams from the back wall towards the audience
             fixture("win", (x * Wx, 0.99 * D, F + 0.55 * H), (x * Wx * 0.6, 0.0, F + 0.05 * H), 0.8 * P, 0.22, 0.3,
                     0.0, (0.75, 0.85, 1.0), 1.0)
         # bounce fill: a wide soft flood from above the camera, no beam
@@ -2942,12 +2986,24 @@ class LightShow(Template):
         self.fill.location = (0.0, -0.05 * D, C - 0.1 * H)
         look_at(self.fill, (0.0, 0.7 * D, F + 0.3 * H))
         self.fill_base = 2.0 * P
+        self.move = (Wx, D, H)   # what the camera moves scale with
+        if out:
+            flood("blind", (0.0, -1.0, 0.7), 9.0, (1.0, 0.95, 0.9))
+            for side in (-1, 1):   # colour across the whole place from one side
+                flood("wash", (side * 1.0, -0.5, 0.35), 9.0, pal[0])
+            bpy.data.objects.remove(self.fill)
+            self.fill, self.fill_base = flood("fill", (0.0, -1.0, 0.8), 0.0, pal[0]), 8.0
+            eye = abs(F)   # a skyline far away must not make the steps big: the near ground shows its edge
+            self.move = (min(Wx, 5 * eye), min(D, 10 * eye), min(H, 4 * eye))
         # haze for the beams
         bpy.ops.mesh.primitive_cube_add(size=1)
         fog = bpy.context.active_object
         fog.name = "haze"
         fog.location = (0, D / 2, (F + C) / 2)
         fog.scale = (2.4 * Wx, 1.15 * D, H * 1.1)
+        if out:   # up past the picture's upper edge, or the beams end in mid-air
+            top = 1.5 * D * tan_v
+            fog.location.z, fog.scale.z = (F + top) / 2, top - F + 0.1 * H
         m = bpy.data.materials.new("haze")
         m.use_nodes = True
         nt = m.node_tree
@@ -2970,9 +3026,12 @@ class LightShow(Template):
         self.cam.data.sensor_fit = "HORIZONTAL"
         self.cam.data.angle = self.fov
         self.lens0 = self.cam.data.lens
-        self.cam.data.clip_end = 3 * D
+        self.cam.data.clip_end = max(3 * D, 1.5 * getattr(self, "sky_r", 0.0))
         n_ = len(CV["bar"])
         self.bar0 = int(CV["bar"][min(n_ - 1, max(0, round(S["start"] * FPS)))])
+        if "bar_t" in S:   # a part that switches rooms is several sections: looks and shots count from the part's start
+            self.bar0 = int(CV["bar"][min(n_ - 1, max(0, round((S["bar_t"] + 0.15) * FPS)))])
+        self.first_idx = None   # shot number of this section's first shot (camera_shot)
         ph = CV["phase"]
         d = np.diff(ph)
         d = d[(d > 0) & (d < 0.5)]
@@ -2984,6 +3043,137 @@ class LightShow(Template):
         o.data.vertices.foreach_get("co", a)
         M = np.array(o.matrix_world)
         return a.reshape(-1, 3) @ M[:3, :3].T + M[:3, 3]
+
+    def push_sky(self, room):
+        """Outdoors (sky.png next to the mesh): the depth model puts the sky at some made-up distance, where it would be
+        lit like a wall. Push its points far out along their rays (from the camera nothing moves); room_material paints
+        them with the show's own sky. Returns which points are not sky, or None for a room."""
+        f = Path(self.sec["backdrop_abs"]).parent / "sky.png"
+        if not getattr(self, "sky", None):
+            return None
+        im = bpy.data.images.load(str(f), check_existing=True)
+        W, H = im.size
+        px = np.zeros(W * H * 4, dtype=np.float32)
+        im.pixels.foreach_get(px)
+        mask = px.reshape(H, W, 4)[:, :, 0] > 0.5   # rows from the bottom, like Blender's UVs
+        ws, skies = [], []
+        for o in room:
+            me = o.data
+            uv = np.zeros(len(me.loops) * 2)
+            me.uv_layers.active.data.foreach_get("uv", uv)
+            vi = np.zeros(len(me.loops), dtype=np.int64)
+            me.loops.foreach_get("vertex_index", vi)
+            vuv = np.zeros((len(me.vertices), 2))
+            vuv[vi] = uv.reshape(-1, 2)
+            skies.append(mask[np.clip((vuv[:, 1] * H).astype(int), 0, H - 1), np.clip((vuv[:, 0] * W).astype(int), 0, W - 1)])
+            ws.append(self._world_co(o))
+        sky = np.concatenate(skies)
+        if (~sky).sum() < 1000:
+            return None
+        self.sky_r = 1.3 * float(np.percentile(np.concatenate(ws)[~sky][:, 1], 99))
+        for o, w, s in zip(room, ws, skies):
+            w[s] *= (self.sky_r / np.maximum(np.linalg.norm(w[s], axis=1), 1e-3))[:, None]
+            Mi = np.linalg.inv(np.array(o.matrix_world))
+            o.data.vertices.foreach_set("co", (w @ Mi[:3, :3].T + Mi[:3, 3]).ravel())
+            o.data.update()
+        print(f"vj: outdoors, sky {100 * sky.mean():.0f}%", flush=True)
+        return ~sky
+
+    def sky_shader(self, nt, bsdf):
+        """The show's own sky where sky.png is white: near-black night with stars and a glow along the horizon in the
+        lights' colour, or a sunrise (section "dawn"). Driven from update() through self.sky."""
+        N, L = nt.nodes.new, nt.links.new
+
+        def math_(op, a, b=None, clamp=False):
+            n = N("ShaderNodeMath")
+            n.operation, n.use_clamp = op, clamp
+            for i, x in enumerate((a, b)):
+                if isinstance(x, (int, float)):
+                    n.inputs[i].default_value = x
+                elif x is not None:
+                    L(x, n.inputs[i])
+            return n.outputs[0]
+
+        def value(name, x=0.0):
+            n = N("ShaderNodeValue")
+            n.outputs[0].default_value = x
+            self.sky[name] = n.outputs[0]
+            return n.outputs[0]
+
+        def scaled(name, col, fac):   # colour node * factor
+            rgb = N("ShaderNodeRGB")
+            rgb.outputs[0].default_value = (*col, 1)
+            self.sky[name] = rgb.outputs[0]
+            v = N("ShaderNodeVectorMath")
+            v.operation = "SCALE"
+            L(rgb.outputs[0], v.inputs[0])
+            L(fac, v.inputs["Scale"])
+            return v.outputs[0]
+
+        def add(a, b):
+            v = N("ShaderNodeVectorMath")
+            v.operation = "ADD"
+            L(a, v.inputs[0])
+            L(b, v.inputs[1])
+            return v.outputs[0]
+
+        geo = N("ShaderNodeNewGeometry")
+        nz = N("ShaderNodeVectorMath")
+        nz.operation = "NORMALIZE"
+        L(geo.outputs["Position"], nz.inputs[0])
+        sep = N("ShaderNodeSeparateXYZ")
+        L(nz.outputs[0], sep.inputs[0])
+        el = math_("MAXIMUM", sep.outputs["Z"], 0.0)
+        low = math_("EXPONENT", math_("MULTIPLY", el, -7.0))          # 1 at the horizon, fading upwards
+        zen = scaled("top", (0.006, 0.012, 0.045), value("base"))
+        hor = scaled("hor", (0.3, 0.1, 0.5), math_("MULTIPLY", low, value("glow")))
+        vo = N("ShaderNodeTexVoronoi")
+        vo.inputs["Scale"].default_value = 90.0
+        L(nz.outputs[0], vo.inputs["Vector"])
+        pick = N("ShaderNodeSeparateColor")
+        L(vo.outputs["Color"], pick.inputs[0])
+        dot = math_("SUBTRACT", 1.0, math_("DIVIDE", vo.outputs["Distance"], 0.085), clamp=True)
+        few = math_("GREATER_THAN", pick.outputs[0], 0.6)
+        star = math_("MULTIPLY", math_("MULTIPLY", dot, few), math_("MULTIPLY", pick.outputs[1], value("stars")))
+        st = scaled("star", (0.85, 0.92, 1.0), star)
+        d = N("ShaderNodeVectorMath")
+        d.operation = "DISTANCE"
+        L(nz.outputs[0], d.inputs[0])
+        sp = N("ShaderNodeCombineXYZ")
+        sp.inputs[1].default_value = 1.0
+        self.sky["sun_z"] = sp.inputs[2]
+        L(sp.outputs[0], d.inputs[1])
+        disc = math_("SUBTRACT", 1.0, math_("DIVIDE", math_("SUBTRACT", d.outputs["Value"], 0.05), 0.012), clamp=True)
+        halo = math_("EXPONENT", math_("MULTIPLY", d.outputs["Value"], -6.0))
+        sun = scaled("sun_col", (1.0, 0.36, 0.07), math_("MULTIPLY", math_("ADD", math_("MULTIPLY", disc, 2.5), halo), value("sun")))
+        em = N("ShaderNodeEmission")
+        L(add(add(zen, hor), add(st, sun)), em.inputs["Color"])
+        tex = N("ShaderNodeTexImage")
+        tex.image = bpy.data.images.load(str(Path(self.sec["backdrop_abs"]).parent / "sky.png"), check_existing=True)
+        tex.image.colorspace_settings.name = "Non-Color"
+        mix = N("ShaderNodeMixShader")
+        L(tex.outputs["Color"], mix.inputs[0])
+        L(bsdf.outputs[0], mix.inputs[1])
+        L(em.outputs[0], mix.inputs[2])
+        L(mix.outputs[0], next(n for n in nt.nodes if n.type == "OUTPUT_MATERIAL").inputs["Surface"])
+
+    def move_sky(self, t, black, pulse, col):
+        """The sky for this frame. Night: a glow on the horizon that pulses with whatever fires. Dawn (section "dawn"
+        [from, to]): the sun comes up behind the skyline and lights the place. Returns the daylight (0..1)."""
+        S, out = self.sky, 0.0 if black else 1.0
+        day = 0.0
+        if self.sec.get("dawn"):
+            a, b = self.sec["dawn"]
+            day = min(1.0, max(0.0, (t - a) / max(0.1, b - a)))
+        S["base"].default_value = out * (1.0 + 5.0 * day)
+        S["top"].default_value = (0.006 + 0.022 * day, 0.012 + 0.016 * day, 0.045 + 0.05 * day, 1)
+        S["glow"].default_value = out * (0.15 + 1.0 * pulse + 0.5 * day)
+        warm = (1.0, 0.24, 0.05)
+        S["hor"].default_value = (*[c * (1 - day ** 0.5) + w * day ** 0.5 for c, w in zip(col, warm)], 1)
+        S["stars"].default_value = out * (1 - day) * 1.6
+        S["sun"].default_value = out * day ** 0.7 * 1.1
+        S["sun_z"].default_value = -0.06 + 0.24 * day
+        return day * out
 
     def flatten_floor(self, room, co):
         """A glossy floor in the picture mirrors the room, and the depth model reads the reflection as depth:
@@ -3242,6 +3432,8 @@ class LightShow(Template):
             self.win_em = em
             nt.links.new(self.win_col.outputs[0], b.inputs["Emission Color"])
             nt.links.new(em.outputs[0], b.inputs["Emission Strength"])
+        if self.sky:
+            self.sky_shader(nt, b)
         o.data.materials.clear()
         o.data.materials.append(m)
         self.room_mat = m
@@ -3332,6 +3524,8 @@ class LightShow(Template):
         black = pos_in > Lb - 1.0 / 8 and loud or pos_in > Lb - 0.25 and not loud
         if v["build"] > 0.85:
             black = True
+        if self.sec.get("cut_black") and self.sec["end"] - t < (1.0 / 8 if loud else 0.25) * self.bar_s:
+            black = True   # the room changes at the end of this section
         build = v["build"]
         colour_key = self._h(self.bar0, rel // 4, 11)
         if harm:   # each chord its own colour: the home chord's colour returns with it
@@ -3342,6 +3536,10 @@ class LightShow(Template):
             swell *= 1.0 - 0.45 * tens
             if tens > 0.5 and len(look) > 1:
                 look = look[:1]
+        # no kick around (a breakdown): the pin spot and the windows live on the kick, so a look of only those would leave
+        # the room black for seconds; they breathe with the beat instead and lift the room a little
+        soft = not loud and self.kick_near(t) < 0.2
+        kick = 0.15 + 0.5 * env if soft else v["kick"]
         bounce, bounce_col = 0.0, None
         for bi, bk in enumerate(self.BANKS):
             fx = self.fx[bk]
@@ -3356,7 +3554,7 @@ class LightShow(Template):
                 if active:
                     on = self.pattern_on(pats[bk], i, len(fx), step + (rel * sub if loud else 0), lkey)
                     if bk in ("pin", "win"):   # single units: pulse on the kick
-                        lv = (0.15 if not loud else 0.1) + 0.9 * v["kick"]
+                        lv = (0.15 if not loud else 0.1) + 0.9 * kick
                     elif on:
                         lv = env
                     elif not loud and not mid:   # quiet: the others in the bank glow faintly
@@ -3378,6 +3576,8 @@ class LightShow(Template):
                 c = col if v["drop"] < 0.3 else (1, 1, 1)
                 if lv > bounce and bk not in ("blind", "pin", "win"):
                     bounce, bounce_col = lv, c
+                elif soft and active and bk in ("pin", "win") and lv > bounce:
+                    bounce, bounce_col = lv, self.pal3[colour_key % len(self.pal3)]
                 f["ob"].data.color = c
                 if f["lens"] is not None:
                     f["lens"].inputs["Strength"].default_value = 60.0 * lv
@@ -3388,27 +3588,55 @@ class LightShow(Template):
                     look_at(f["ob"], aim)
         win = 0.0
         if "win" in look and not black:
-            win = (0.6 if loud else 0.35) * (0.4 + 0.9 * v["kick"])
+            win = (0.6 if loud else 0.35) * (0.4 + 0.9 * kick)
         if v["drop"] > 0.05:
             win = max(win, 1.5 * v["drop"])
-        self.win_val.outputs[0].default_value = 6.0 * win
+        self.win_val.outputs[0].default_value = 0.0 if self.sky else 6.0 * win   # outdoors: the sky glows instead
+        if self.sky and "win" in look and not black and win > bounce:   # outdoors the window look is the glowing sky:
+            bounce, bounce_col = win, self.pal3[colour_key % len(self.pal3)]   # it lights the place too
         # bounce: whatever fires also lifts the whole room a little in its colour (a beam alone looks unreal)
         fl = self.fill.data
-        fl.energy = self.fill_base * bounce ** 2 * swell
+        fl.energy = self.fill_base * bounce ** (1 if self.sky else 2) * swell
         if bounce_col:
             fl.color = bounce_col
+        if self.sky:
+            self.fill.location = (0.8 if (rel if loud else rel // 2) % 2 else -0.8, -1.0, 0.8)   # the key light changes side
+            look_at(self.fill, (0.0, 0.0, 0.0))
+            day = self.move_sky(t, black, min(1.0, max(0.7 * bounce, 1.2 * win)) * swell,
+                                (1.0, 1.0, 1.0) if v["drop"] > 0.3 else self.pal3[(colour_key + 1) % len(self.pal3)])
+            if day > 0 and fl.energy < 0.7 * day * self.fill_base:
+                fl.energy, fl.color = 0.7 * day * self.fill_base, (1.0, 0.45, 0.18)
+            elif not black and fl.energy < 0.7:   # moonlight: between the hits the place stays just visible
+                fl.energy, fl.color = 0.7, (0.35, 0.5, 1.0)
         self.camera_shot(t, v, idx, loud, pos_in / Lb)
+
+    def kick_near(self, t):
+        """The strongest kick within a bar of t, not counting those before this section (a drop that just ended)."""
+        k = CV["kick"]
+        a = int(max(t - self.bar_s, self.sec["start"] + 0.15) * FPS)
+        b = int((t + self.bar_s) * FPS) + 1
+        return float(np.max(k[max(0, a):max(1, b)], initial=0.0))
 
     def camera_shot(self, t, v, idx, loud, prog):
         g = self.geo
         names = list(self.FRAMES) if loud else list(self.FR_CALM)
         fr = "wide" if idx == 0 else names[self._h(self.bar0, idx, 5) % len(names)]
+        if self.sec.get("enter"):   # a room seen for the first time in this part: its first shot shows all of it
+            if self.first_idx is None:
+                j = min(len(CV["bar"]) - 1, round((self.sec["start"] + 0.15) * FPS))
+                self.first_idx = max(0, int(CV["bar"][j]) - self.bar0) // (2 if CV["loud"][j] > 0.5 else 4)
+            if idx == self.first_idx:
+                fr = "wide"
         (px, py, pz), aim, lm = self.FRAMES[fr]
         drift = (prog - 0.5) * 0.06   # a slow dolly through the shot (parallax from the depth mesh)
         side = 0.02 * math.sin(t * 0.21 * self.speed)
         shake = 0.004 * self.k * v["kick"] * (2 if loud else 1)
-        loc = np.array([(px + side) * g["W"], (py + drift) * g["D"], pz * g["H"]])
-        loc += shake * g["H"] * np.array([math.sin(t * 41), 0, math.cos(t * 37)])
+        mw, md, mh = self.move
+        if self.sky:   # outdoors: the ground at the lower edge of the picture is close; go in a little more
+            lm, py = 1 + 0.75 * (lm - 1), py + 0.02
+            lm = max(lm, 1.12)
+        loc = np.array([(px + side) * mw, (py + drift) * md, pz * mh])
+        loc += shake * mh * np.array([math.sin(t * 41), 0, math.cos(t * 37)])
         self.cam.location = loc
         if aim == "ahead":   # straight ahead: the picture's own view
             target = loc + np.array([0.0, g["D"], 0.0])
@@ -3416,6 +3644,9 @@ class LightShow(Template):
             target = np.array([0.0, 0.7 * g["D"], g["C"] - 0.05 * g["H"]])
         else:
             target = np.array(self.focus if aim == "focus" else self.stage) + np.array([0, 0, 0.12 * g["H"]])
+        if self.sky:   # tilt only as far as the zoom leaves room above and below the picture
+            room_ = 0.8 * (target[1] - loc[1]) * self.tan_v * (1 - 1 / lm)
+            target[2] = loc[2] + min(room_, max(-room_, target[2] - loc[2]))
         look_at(self.cam, target)
         punch = 1.0 + (0.06 * v["bighit"] if loud else 0)
         self.cam.data.lens = self.lens0 * lm * punch * (1 + 0.04 * prog)

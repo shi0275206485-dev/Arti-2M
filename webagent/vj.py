@@ -52,12 +52,29 @@ DEFAULT_BACKDROP = ("Huge abandoned industrial warehouse concert hall, black ste
                     "windows with steel grid frames across the back wall, rough concrete pillars along both side walls, "
                     "a low wide stage platform with a DJ desk in the middle, above it on the back wall a large "
                     "geometric triangle emblem with an eye shape, worn concrete floor")
+PRESET_SCENES = (
+    "Vast gothic cathedral nave of pale limestone seen straight down the aisle, rows of tall ribbed pillars and pointed "
+    "arches along both sides, a huge round rose window frame on the back wall above a wide stone altar platform, ribbed "
+    "vaulted ceiling, clear pale stone floor",
+    "Abandoned underground metro station hall seen along its axis, white tiled barrel vault with steel ribs, square tiled "
+    "columns along both sides, a large round clock frame on the back wall above a raised platform, clear concrete floor",
+    "Overgrown Victorian greenhouse hall, white cast-iron arches and glass panels overhead, tall iron columns with ivy "
+    "along both sides, a big stone fountain sculpture in front of the back wall, clear pale paved floor",
+    "Futuristic spacecraft hangar, light grey faceted wall panels and angular ribs along both sides, a giant round "
+    "airlock door with concentric rings on the back wall, raised platform, ribbed ceiling, clear matte deck floor",
+    "Ancient temple hall carved from pale sandstone, massive carved columns along both sides, wide steps leading to a "
+    "colossal seated stone statue against the back wall, stone beam ceiling, clear sandstone floor",
+)
 # club palettes for the light show: quiet sections use the first, loud ones the second (two colours + white)
 # the light show changes room per part of the song: one variant of the base room per kind of part (all choruses in
 # the same one), intro / outro in the base room itself. The keys are the rows' "room" values.
 ROOM_LABELS = {"verse": "主歌", "prechorus": "导歌", "chorus": "副歌", "bridge": "桥段 / 间奏", "drop": "drop"}
 ROOM_KEY = re.compile(r"^[a-z][a-z0-9_-]{0,23}$")
 MAX_ROOMS = 6
+# scenes of their own (variants with "own": another place, drawn from its own description, not the base room redrawn):
+# up to 31 besides the base room (outdoor places too: the description says "outdoor"). A part can switch between several rooms every room_every bars (rows "rooms")
+OWN_KEYS = tuple(f"s{i}" for i in range(2, 33))
+ROOM_EVERY = (2, 4, 8, 16)
 # when the model is not there: materials per kind of part (the model writes the whole room instead)
 ROOM_MATERIALS = {
     "verse": "built of warm pale sandstone: sand-coloured carved stone blocks and slabs on every wall, pillar and "
@@ -404,6 +421,17 @@ def clean_props(props):
     return out[:1]
 
 
+def room_props(plan, key):
+    """The moving object in one room. A scene of its own has it only when its description names it: asked for a
+    bell in an ice palace, SAM3 takes the snowflake (and the ice as its reflection) and the room is painted empty."""
+    bd = plan.get("backdrop") or {}
+    props = clean_props(bd.get("props"))
+    if key not in OWN_KEYS:
+        return props
+    text = str(((bd.get("variants") or {}).get(key) or {}).get("prompt") or "").lower()
+    return [x for x in props if re.search(r"\b" + re.escape(x["text"].lower().split()[-1].rstrip("s")), text)]
+
+
 def prop_on(row):
     """Does the room's moving object move in this row? Set on the page; by default only in loud parts."""
     if isinstance(row.get("prop_on"), bool):
@@ -453,8 +481,8 @@ def default_variant(key, base_prompt):
 
 
 def clean_backdrop(b):
-    """{prompt, dir, variants {room: {prompt, dir}}}: the picture prompt of the light show's room, where its picture /
-    mesh are, and the same room in other materials for other parts of the song."""
+    """{prompt, dir, variants {room: {prompt, dir, own}}}: the picture prompt of the light show's room, where its
+    picture / mesh are, the same room in other materials for other parts of the song, and (own) other places."""
     if not isinstance(b, dict):
         return None
     prompt = str(b.get("prompt") or "").strip()[:800]
@@ -465,10 +493,13 @@ def clean_backdrop(b):
         out["dir"] = b["dir"]
     vs = {}
     for k, v in (b.get("variants") or {}).items() if isinstance(b.get("variants"), dict) else ():
-        if not (isinstance(k, str) and ROOM_KEY.match(k) and isinstance(v, dict)) or len(vs) >= MAX_ROOMS:
+        if not (isinstance(k, str) and ROOM_KEY.match(k) and isinstance(v, dict)) or k in vs \
+                or (k not in OWN_KEYS and len([x for x in vs if x not in OWN_KEYS]) >= MAX_ROOMS):
             continue
         vp = str(v.get("prompt") or "").strip()[:800]
         vs[k] = {"prompt": vp} if vp else {}
+        if k in OWN_KEYS:
+            vs[k]["own"] = True
         if vp and isinstance(v.get("dir"), str) and BACKDROP_DIR.match(v["dir"]):
             vs[k]["dir"] = v["dir"]
     if vs:
@@ -484,6 +515,62 @@ def room_dir(plan, room):
     bd = plan.get("backdrop") or {}
     v = (bd.get("variants") or {}).get(room or "") or {}
     return v.get("dir") or bd.get("dir")
+
+
+def preset_scene(others=()):
+    """A light show place without the model: the warehouse hall, or a preset the show does not have yet."""
+    return next((x for x in (DEFAULT_BACKDROP, *PRESET_SCENES) if x not in others), PRESET_SCENES[-1])
+
+
+def row_rooms(row):
+    """The rooms a light show row uses, in the order it switches through them."""
+    return row.get("rooms") or [row.get("room") or ""]
+
+
+def spread_scenes(rows, keys):
+    """Which scene each part plays in when the light show has several places (keys, "" = the first): the same kind of
+    part comes back to the same place, quiet parts stay in one, loud parts switch through all of them every 4 bars,
+    starting in their own."""
+    home = {}
+    for r in rows:
+        kind = r.get("room") or ""
+        k = home.setdefault(kind, keys[len(home) % len(keys)])
+        r["room"] = k
+        r.pop("rooms", None)
+        r.pop("room_every", None)
+        if len(keys) > 1 and (kind in ("chorus", "drop") or r["intensity"] >= 0.8) and r["last_bar"] - r["first_bar"] >= 4:
+            i = keys.index(k)
+            r["rooms"], r["room_every"] = keys[i:] + keys[:i], 4
+    return rows
+
+
+def join_scene(rows, key):
+    """A scene added later: the loud light show parts switch to it too (none loud: the last part)."""
+    show = [r for r in rows if r["template"] == LIGHTSHOW]
+    for r in [r for r in show if r.get("room") in ("chorus", "drop") or r["intensity"] >= 0.8] or show[-1:]:
+        r["rooms"] = list(dict.fromkeys(row_rooms(r) + [key]))
+        r.setdefault("room_every", 4)
+
+
+def drop_scene(rows, key):
+    for r in rows:
+        if r["template"] == LIGHTSHOW:
+            r["rooms"] = [k for k in row_rooms(r) if k != key] or [""]
+            r["room"] = r["rooms"][0]
+
+
+def scene_chunks(row, bars):
+    """A row that switches rooms, cut at bar lines: [(first bar, last bar, room, first time it shows)]. A last
+    piece of a single bar stays with the piece before it."""
+    ks, every, a, out = row_rooms(row), row.get("room_every", 4), row["first_bar"], []
+    while a <= row["last_bar"]:
+        b = min(a + every - 1, row["last_bar"])
+        if b == row["last_bar"] - 1:
+            b = row["last_bar"]
+        k = ks[len(out) % len(ks)]
+        out.append((a, b, k, k not in [x[2] for x in out]))
+        a = b + 1
+    return out
 
 
 def portrait_dir(prompt, aspect, ref=None, seed=7):
@@ -569,10 +656,10 @@ def portrait_plan(beats, rng=None, portrait=None, palette=0, leads=None):
             "kind": PORTRAIT, "portraits": leads, "rows": rows}
 
 
-def lightshow_plan(beats, rng=None, prompt=None, palette=0):
+def lightshow_plan(beats, rng=None, prompt=None, palette=0, scenes=1):
     """Light-show plan without a model: one row per section; colours and strength by energy (the template itself reads
     quiet / loud / build / drop from the curves). Each row's room: the base room for intro / outro, a variant of it per
-    kind of part otherwise (room_key)."""
+    kind of part otherwise (room_key). scenes > 1: that many different places instead (spread_scenes)."""
     calm, loud = SHOW_PALETTES[palette % len(SHOW_PALETTES)]
     rows = []
     for s in beats["sections"]:
@@ -584,6 +671,11 @@ def lightshow_plan(beats, rng=None, prompt=None, palette=0):
                      "palette": loud if e >= 0.6 else calm, "intensity": round(min(1.0, 0.45 + 0.6 * e), 2),
                      "speed": 1.0, "camera": "drift", "room": room_key(s.get("name"))})
     rows = clip_rows(rows, beats, rng)
+    if scenes > 1:
+        own = list(OWN_KEYS[:scenes - 1])
+        return {"idea": f"light show in {len(own) + 1} places", "background": "#000000", "kind": LIGHTSHOW,
+                "backdrop": {"prompt": prompt or DEFAULT_BACKDROP, "variants": {k: {"own": True} for k in own}},
+                "rows": spread_scenes(rows, [""] + own)}
     keys = list(dict.fromkeys(r["room"] for r in rows if r["room"]))[:MAX_ROOMS]
     for r in rows:
         if r["room"] not in keys:
@@ -614,6 +706,15 @@ def clean_row(r):
     if row["template"] == LIGHTSHOW:
         room = r.get("room")
         row["room"] = room if isinstance(room, str) and ROOM_KEY.match(room) else ""
+        rs = list(dict.fromkeys(k for k in (r.get("rooms") or []) if isinstance(k, str) and (not k or ROOM_KEY.match(k)))) \
+            if isinstance(r.get("rooms"), list) else []
+        if len(rs) > 1:   # several rooms: the part switches to the next one every room_every bars
+            row["rooms"], row["room"] = rs, rs[0]
+            row["room_every"] = r["room_every"] if r.get("room_every") in ROOM_EVERY else 4
+        elif rs:
+            row["room"] = rs[0]
+        if r.get("sky") == "dawn":   # outdoor scenes: the sun rises over this part (else a night sky)
+            row["sky"] = "dawn"
         if isinstance(r.get("prop_on"), bool):   # the moving object moves in this part (unset: loud parts only)
             row["prop_on"] = r["prop_on"]
     if row["template"] == PORTRAIT:
@@ -726,6 +827,16 @@ def normalize(plan, beats, rng=None):
     bd = clean_backdrop(plan.get("backdrop"))
     if bd or any(r["template"] == LIGHTSHOW for r in out):
         res["backdrop"] = bd or {"prompt": DEFAULT_BACKDROP}
+        have = res["backdrop"].get("variants") or {}
+        for r in out:   # a removed scene drops out of its parts
+            if r["template"] == LIGHTSHOW:
+                ks = [k for k in row_rooms(r) if k not in OWN_KEYS or k in have] or [""]
+                r["room"] = ks[0]
+                if len(ks) > 1:
+                    r["rooms"] = ks
+                else:
+                    r.pop("rooms", None)
+                    r.pop("room_every", None)
     return res, notes
 
 
@@ -781,12 +892,25 @@ def spec(plan, beats, seed=7):
             d = room_dir(plan, r.get("room"))
             if d:
                 secs[-1].update(backdrop=d, haze=1.0)
+                if r.get("sky") == "dawn":
+                    secs[-1]["dawn"] = [secs[-1]["start"], secs[-1]["end"]]
                 props = [{"slug": prop_slug(x["text"]), "motion": x["motion"], "on": prop_on(r)}
-                         for x in clean_props((plan.get("backdrop") or {}).get("props"))]
+                         for x in room_props(plan, r.get("room"))]
                 if props:
                     secs[-1]["props"] = props
             else:   # no room picture yet
                 secs[-1]["template"] = "lasers"
+            if d and r.get("rooms"):   # several rooms: one section per stay, cut on the bar line in a short blackout
+                base, chunks = secs.pop(), scene_chunks(r, bars)
+                for n, (ca, cb, k, new) in enumerate(chunks):
+                    last = n == len(chunks) - 1
+                    ps = [{"slug": prop_slug(x["text"]), "motion": x["motion"], "on": prop_on(r)}
+                          for x in room_props(plan, k)]
+                    secs.append(dict({x: y for x, y in base.items() if x != "props"}, **({"props": ps} if ps else {}),
+                                     start=round(bars[ca]["start"], 3) if n else base["start"],
+                                     end=base["end"] if last else round(bars[cb]["end"], 3), name=f"bars {ca}-{cb}",
+                                     backdrop=room_dir(plan, k), bar_t=round(bars[r["first_bar"]]["start"], 3),
+                                     enter=new, cut_black=not last))
         if r["template"] == PORTRAIT:
             pts = {x["key"]: x for x in plan.get("portraits") or []}
             ks = [k for k in r.get("leads") or [] if (pts.get(k) or {}).get("dir")]

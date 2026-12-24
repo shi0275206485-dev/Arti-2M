@@ -91,7 +91,7 @@ def create(title: str = Body(...), brief: str = Body(""), mode: str = Body("revi
            music_source: str | None = Body(None), song_id: str | None = Body(None), cast_ids: list[str] | None = Body(None),
            vmode: str = Body("stage"), style: str | None = Body(None), aspect: str = Body("16:9"), rng: str = Body("full", alias="range"),
            hero: str | None = Body(None), vjkind: str | None = Body(None), vjcast: str | None = Body(None),
-           vjcasts: list[str] | None = Body(None), vjleads: int = Body(1), montage_n: int = Body(0),
+           vjcasts: list[str] | None = Body(None), vjleads: int = Body(1), vjscenes: int = Body(1), montage_n: int = Body(0),
            pacing: str = Body("beat"), i2v: str | None = Body(None)):
     if mode not in ("review", "auto"):
         raise HTTPException(400, "mode must be review or auto")
@@ -108,6 +108,8 @@ def create(title: str = Body(...), brief: str = Body(""), mode: str = Body("revi
             raise HTTPException(400, "unknown VJ kind")
         opts["vjkind"] = vjkind
         opts.pop("hero", None)
+        if vjkind == vj.LIGHTSHOW:   # 1 = one room that changes materials; more = that many different places
+            opts["vjscenes"] = min(len(vj.OWN_KEYS) + 1, max(1, int(vjscenes or 1)))
         if vjkind == vj.PORTRAIT:   # leads from the cast library (faces / shapes kept), the rest drawn from the idea
             picks = list(dict.fromkeys((vjcasts or []) + ([vjcast] if vjcast else [])))
             if len(picks) > vj.MAX_LEADS:
@@ -223,6 +225,7 @@ def project(pid: str, log_lines: int = 200):
             "vj": {"plan": p.jload("shots/vj_plan.json"), "templates": vj.TEMPLATES, "cameras": list(vj.CAMERAS),
                    "hero_envs": list(vj.HERO_ENVS), "hero_motions": list(vj.HERO_MOTIONS), "materials": list(vj.MATERIALS),
                    "hero_acts": list(vj.HERO_ACTS), "trail_shapes": list(vj.TRAIL_SHAPES), "room_labels": vj.ROOM_LABELS,
+                   "own_scenes": list(vj.OWN_KEYS), "room_every": list(vj.ROOM_EVERY),
                    "portrait_desc": vj.PORTRAIT_DESC, "max_leads": vj.MAX_LEADS, "switch_bars": list(vj.SWITCH_BARS), "lead_layouts": list(vj.LEAD_LAYOUTS), "orbit_n": list(vj.ORBIT_N),
                    "hero": ENGINE.vj_hero(p) if is_vj else None, "busy": bool(jobs_for(pid)),
                    "sections": [{k: x.get(k) for k in ("index", "name", "start", "end")}
@@ -452,18 +455,26 @@ def vj_chat(pid: str, message: str = Body(..., embed=True)):
 
 
 @app.post("/api/projects/{pid}/vj/backdrop")
-def vj_backdrop(pid: str, prompt: str = Body(""), idea: str = Body(""), room: str = Body("")):
+def vj_backdrop(pid: str, prompt: str = Body(""), idea: str = Body(""), room: str = Body(""),
+                add: bool = Body(False), remove: bool = Body(False)):
     """A new room for the light show: the prompt as written, or (idea) the model writes one from the user's words.
-    With room (verse / chorus / ...): only that part's variant of the room."""
+    With room (verse / chorus / ... / s2-s6): only that part's variant of the room, or that scene. add: one more
+    scene (prompt and idea may be empty); remove: drop the scene `room`."""
     p = proj(pid)
     if not ENGINE.is_vj(p) or not p.jload("shots/vj_plan.json"):
         raise HTTPException(400, "no VJ plan yet")
     prompt, idea = (prompt or "").strip()[:800], (idea or "").strip()[:1000]
-    if not prompt and not idea:
+    vs = (p.jload("shots/vj_plan.json").get("backdrop") or {}).get("variants") or {}
+    if add and all(k in vs for k in vj.OWN_KEYS):
+        raise HTTPException(400, f"at most {len(vj.OWN_KEYS) + 1} scenes")
+    if remove and (room not in vj.OWN_KEYS or room not in vs):
+        raise HTTPException(400, "only an added scene can be removed")
+    if not prompt and not idea and not add and not remove:
         raise HTTPException(400, "write the room prompt or an idea")
     if room and not vj.ROOM_KEY.match(room):
         raise HTTPException(400, "bad room")
-    ENGINE.submit(pid, "vj_backdrop", prompt=prompt or None, idea=idea or None, room=room or None)
+    ENGINE.submit(pid, "vj_backdrop", prompt=prompt or None, idea=idea or None, room=room or None, add=add,
+                  remove=remove)
     return {"ok": True}
 
 

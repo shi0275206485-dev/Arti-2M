@@ -984,22 +984,29 @@ draws it, then an image-to-3D model reconstructs it from that single picture.
     return r
 
 
-def vj_backdrop_prompt(idea, ctx):
+def vj_backdrop_prompt(idea, ctx, others=()):
     """Picture prompt for the light show's room: an empty venue, photographed evenly lit (the lights come later)."""
     schema = _obj({"prompt": S})
     system = """You describe the room for a VJ light show. An image model draws it once, a depth model turns the
 picture into 3D, and in the video the room is black until hidden stage lights hit parts of it: walls, pillars,
 windows, a centrepiece, the floor. Write one dense English sentence describing ONLY the empty space:
 - an interior (hall, warehouse, club, church, tunnel, hangar, temple, greenhouse...) seen from the audience straight
-  at the back wall, with a clear floor, back wall, side walls and ceiling structure;
+  at the back wall, with a clear floor, back wall, side walls and ceiling structure; or, when the user's idea asks for
+  outside places, an outdoor place (square, canyon, ruins, street, garden, coast...): start the sentence with "Outdoor",
+  open ground in front, tall structures along both sides, a centrepiece in the middle, some open sky (the video puts a
+  night sky there);
 - strong architecture the lights can pick out: rows of pillars or arches, tall windows or grid panels, ribs,
   trusses, steps, a stage platform, one striking centrepiece on the back wall (emblem, sculpture, circle, screen
   frame);
 - materials and colours of the surfaces (light-coloured surfaces catch coloured light best).
 No people, no crowd, no lights switched on, no beams, no fog, no text or letters. Follow the user's idea and the
-song's mood; without an idea, invent a striking venue that suits the song."""
+song's mood; without an idea, invent a striking venue that suits the song.
+If other places of the same show are listed, the video cuts between them: make this one a clearly DIFFERENT place
+(another kind of building, structure, materials and centrepiece) that still belongs to the same world and idea."""
     text = (f"Song: {ctx.get('title') or ''} ({ctx.get('style') or ''}). "
             f"User's idea for the visuals: {idea or '(none)'}")
+    if others:
+        text += "\nOther places already in this show:\n" + "\n".join(f"- {o}" for o in others)
     return _call(system, [{"type": "text", "text": text}], schema, effort="low", max_tokens=4000,
                  task="concept")["prompt"]
 

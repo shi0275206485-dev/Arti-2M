@@ -309,6 +309,7 @@ button.danger:hover:not(:disabled) { background:var(--bad); color:#fff; }
 .vjbackdrop textarea { width:100%; }
 .vjvariant { padding-left:18px; border-left:3px solid var(--line, #333); }
 .vjvariant img { width:240px; }
+.vjsceneadd { padding-left:18px; border-left:3px dashed var(--line, #333); }
 .vjlead { display:flex; align-items:center; gap:12px; margin-bottom:8px; flex-wrap:wrap; }
 .vjlead img { width:64px; height:64px; border-radius:8px; object-fit:cover; background:#000; }
 

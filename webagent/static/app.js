@@ -957,6 +957,7 @@ const vjKind = () => document.querySelector("input[name=vkind]:checked")?.value 
 document.querySelectorAll("input[name=vkind]").forEach((el) => el.onchange = async () => {
   document.querySelectorAll(".vheroRow").forEach((x) => x.classList.toggle("hidden", !!vjKind()));
   document.querySelectorAll(".vportRow").forEach((x) => x.classList.toggle("hidden", vjKind() !== "portrait"));
+  document.querySelectorAll(".vshowRow").forEach((x) => x.classList.toggle("hidden", vjKind() !== "lightshow"));
   if (vjKind() === "portrait") {   // the lead from the cast library (or none: from the visual idea)
     const box = $("#vportcast"), was = new Set([...box.querySelectorAll("input:checked")].map((x) => x.value));
     let list = [];
@@ -974,7 +975,7 @@ $("#vcreate").onclick = async () => {
   const title = $("#vtitle").value.trim(), brief = $("#vbrief").value.trim(), song_id = $("#vsong").value;
   if (!title || (!brief && !song_id)) return alert(t(song_id ? "请填写名称" : "请填写名称和描述"));
   const o = { title, brief, mode: document.querySelector("input[name=vmode]:checked").value, cast_ids: [], vmode: "vj", style: null,
-    ...(vjKind() ? { vjkind: vjKind(), ...(vjKind() === "portrait" ? { vjcasts: [...$("#vportcast").querySelectorAll("input:checked")].map((x) => x.value), vjleads: +$("#vportn").value } : {}) }
+    ...(vjKind() ? { vjkind: vjKind(), ...(vjKind() === "portrait" ? { vjcasts: [...$("#vportcast").querySelectorAll("input:checked")].map((x) => x.value), vjleads: +$("#vportn").value } : { vjscenes: +$("#vscenen").value }) }
       : { hero: vjHeroPick || null }),
     aspect: document.querySelector("input[name=vaspect]:checked")?.value || "16:9", range: $("#vrange").value };
   let r;

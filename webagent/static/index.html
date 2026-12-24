@@ -125,6 +125,9 @@
           <label class="row"><input type="radio" name="vkind" value="portrait"> <span data-i18n>律动人物（伪3D）</span></label></div>
           <div class="muted small" id="vkindhint" data-i18n>灯光秀：按「画面想法」生成一个空场景（不写就由模型按歌曲风格设计），全程黑暗，灯光随节奏和段落照亮场景。</div>
           <div class="muted small" data-i18n>律动人物：一张鲜艳发光的主人物图转成伪3D 悬浮在黑色空间里，随低音呼吸缩放、底鼓闪亮、颜色漂移，背后彩虹光晕、光线和星点（像音频响应的动态壁纸）。</div></div>
+        <div data-i18n class="vshowRow hidden">场景数</div><div class="vshowRow hidden">
+          <select id="vscenen" style="width:auto"><option value="1" data-i18n>1 个（各段落换材质）</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option></select>
+          <div class="muted small" data-i18n>2 个以上：每个是不同的地方，安静段各用一个，副歌等高能段每 4 小节轮换（方案里每段可改）；每个场景约 1.5 分钟。</div></div>
         <div data-i18n class="vportRow hidden">主人物</div><div class="vportRow hidden">
           <div class="row"><span data-i18n style="white-space:nowrap">人物数</span> <select id="vportn" style="width:auto;min-width:70px"><option>1</option><option>2</option><option>3</option><option>4</option></select></div>
           <div id="vportcast" class="row" style="flex-wrap:wrap;gap:4px 12px"></div>

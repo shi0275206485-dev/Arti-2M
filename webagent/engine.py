@@ -1435,10 +1435,23 @@ class Engine:
         if self.vj_kind(p) == vj.LIGHTSHOW and not feedback:   # one room, lit by the music: no model plan needed
             old = (p.jload("shots/vj_plan.json") or {}).get("backdrop") or {}
             prompt = old.get("prompt") or self.vj_backdrop_prompt(p)
-            plan = vj.lightshow_plan(beats, rng, prompt, palette=sum(map(ord, p.dir.name)) % len(vj.SHOW_PALETTES))
+            own = {k: v for k, v in (old.get("variants") or {}).items() if k in vj.OWN_KEYS}
+            # places: the scenes the plan has; the first time, as many as picked at creation (opts vjscenes)
+            n = 1 + len(own) if old.get("prompt") else int(self.opts(p).get("vjscenes") or 1)
+            plan = vj.lightshow_plan(beats, rng, prompt, palette=sum(map(ord, p.dir.name)) % len(vj.SHOW_PALETTES),
+                                     scenes=n)
+            if own:   # keep the scenes made so far under their own keys (one may have been removed in between)
+                ren = dict(zip(vj.OWN_KEYS, own))
+                plan["backdrop"]["variants"] = {k: dict(v) for k, v in own.items()}
+                for r in plan["rows"]:
+                    r["room"] = ren.get(r["room"], r["room"])
+                    if r.get("rooms"):
+                        r["rooms"] = [ren.get(k, k) for k in r["rooms"]]
             if old.get("prompt") == prompt:   # same room: keep its picture and the variants' descriptions
                 if old.get("dir"):
                     plan["backdrop"]["dir"] = old["dir"]
+                if old.get("props"):
+                    plan["backdrop"]["props"] = old["props"]
                 for k, v in (plan["backdrop"].get("variants") or {}).items():
                     v.update({"prompt": x} if (x := ((old.get("variants") or {}).get(k) or {}).get("prompt")) else {})
             return self.vj_write(p, plan, beats)
@@ -1473,9 +1486,13 @@ class Engine:
             if old.get(k) and not plan.get(k):
                 plan[k] = old[k]
         rooms = vj.bar_rooms(beats)   # light show rows from the model: each part in its own room
+        was = {b: r for r in old.get("rows") or [] if r.get("template") == vj.LIGHTSHOW
+               for b in range(r["first_bar"], r["last_bar"] + 1)}
         for r in plan.get("rows") or []:
             if isinstance(r, dict) and r.get("template") == vj.LIGHTSHOW and "room" not in r:
-                r["room"] = rooms.get(r.get("first_bar"), "")
+                o = was.get(r.get("first_bar"))   # the model does not write rooms: keep what these bars had
+                r.update({k: o[k] for k in ("room", "rooms", "room_every", "prop_on") if k in o} if o
+                         else {"room": rooms.get(r.get("first_bar"), "")})
         self.vj_write(p, plan, beats)
 
     def vj_kind(self, p):
@@ -1635,22 +1652,24 @@ class Engine:
         self.vj_write(p, plan)
         self._vj_invalidate(p)
 
-    def vj_backdrop_prompt(self, p):
-        brief = (p.load().get("brief") or "").strip()
+    def vj_backdrop_prompt(self, p, idea=None, others=()):
+        """The picture prompt of a light show place; others = the show's other places (this one must differ)."""
+        brief = idea or (p.load().get("brief") or "").strip()
         try:
             p.log(f"asking {brain.who('concept')} for the light show's room...")
-            prompt = brain.vj_backdrop_prompt(brief, self.vj_context(p)).strip()
+            prompt = brain.vj_backdrop_prompt(brief, self.vj_context(p), others).strip()
             if prompt:
                 p.log(f"  room: {prompt}")
                 return prompt
         except Exception as e:
-            p.log(f"  the room prompt failed ({str(e)[:200]}); using the default warehouse hall")
-        return vj.DEFAULT_BACKDROP
+            p.log(f"  the room prompt failed ({str(e)[:200]}); using a preset")
+        return vj.preset_scene(others)
 
     def vj_backdrop(self, p, plan):
         """The light show's rooms: the base room (t2i picture + MoGe depth mesh) and, for each kind of part the rows
         use (row "room": verse / chorus / ...), the same room in other materials (image-to-image from the base
-        picture, its own mesh). Folders shots/vj_backdrops/<key>/, reused per description and aspect."""
+        picture, its own mesh), plus the scenes of their own (variants "own": other places, each drawn from its own
+        description; kept even while no part uses them). Folders shots/vj_backdrops/<key>/, reused per description and aspect."""
         bd = plan.get("backdrop")
         rows = [r for r in plan["rows"] if r["template"] == vj.LIGHTSHOW]
         if not bd or not rows:
@@ -1659,12 +1678,19 @@ class Engine:
         w, h = {"9:16": (928, 1664), "1:1": (1328, 1328)}.get(aspect, (1664, 928))
         d = vj.backdrop_dir(bd["prompt"], aspect)
         bd["dir"] = d
-        used = list(dict.fromkeys(r.get("room") for r in rows if r.get("room")))[:vj.MAX_ROOMS]
-        vs = {k: (bd.get("variants") or {}).get(k) or {} for k in used}
+        have = bd.get("variants") or {}
+        own = [k for k in vj.OWN_KEYS if k in have]
+        used = own + list(dict.fromkeys(k for r in rows for k in vj.row_rooms(r)
+                                        if k and k not in vj.OWN_KEYS))[:vj.MAX_ROOMS]
+        vs = {k: have.get(k) or {} for k in used}
         if vs:
             bd["variants"] = vs
         else:
             bd.pop("variants", None)
+        for k in own:
+            if not vs[k].get("prompt"):
+                vs[k]["prompt"] = self.vj_backdrop_prompt(
+                    p, others=[bd["prompt"]] + [vs[x]["prompt"] for x in own if vs[x].get("prompt")])[:800]
         missing = [k for k in used if not vs[k].get("prompt")]
         if missing:   # the descriptions first: a local model needs the GPU, ComfyUI comes after
             got = {}
@@ -1676,12 +1702,11 @@ class Engine:
             for k in missing:
                 vs[k]["prompt"] = (got.get(k) or vj.default_variant(k, bd["prompt"]))[:800]
                 p.log(f"  {k}: {vs[k]['prompt']}")
-        props = vj.clean_props(bd.get("props"))
-        ready = lambda x: vj.backdrop_ready(x) and all(vj.prop_ready(x, pr["text"]) for pr in props)
-        todo = [(None, d)] if not ready(p.dir / d) else []
+        ready = lambda k, x: vj.backdrop_ready(x) and all(vj.prop_ready(x, pr["text"]) for pr in vj.room_props(plan, k))
+        todo = [(None, d)] if not ready(None, p.dir / d) else []
         for k in used:
-            vs[k]["dir"] = vj.variant_dir(d, vs[k]["prompt"])
-            if not ready(p.dir / vs[k]["dir"]):
+            vs[k]["dir"] = vj.backdrop_dir(vs[k]["prompt"], aspect) if k in own else vj.variant_dir(d, vs[k]["prompt"])
+            if not ready(k, p.dir / vs[k]["dir"]):
                 todo.append((k, vs[k]["dir"]))
         if not todo:
             return
@@ -1689,17 +1714,17 @@ class Engine:
         self.ensure_comfy(p)
         try:
             for k, vd in todo:
-                what = "the base room" if k is None else f"the room for the {k}"
+                what = "the base room" if k is None else f"scene {k[1:]}" if k in own else f"the room for the {k}"
                 p.log(f"light show: {what}" + (" (bringing it up to date, same picture)"
                                                 if (p.dir / vd / "image.png").exists() else ""))
                 cmd = [SCRIPTS / "vj_backdrop.py", "--prompt", bd["prompt"] if k is None else vs[k]["prompt"],
                        "--dir", vd, "--width", w, "--height", h]
-                if k is not None:
+                if k is not None and k not in own:
                     if "dir" not in bd:
                         vs[k].pop("dir", None)
                         continue
                     cmd += ["--base", str(p.dir / d / "image.png")]
-                for pr in props:   # the moving object: cut out (SAM3), the room behind it filled in
+                for pr in vj.room_props(plan, k):   # the moving object: cut out (SAM3), the room behind it filled in
                     cmd += ["--prop", pr["text"]]
                     p.log(f"light show: '{pr['text']}' moves ({pr['motion']}) - cutting it out of {what}")
                 try:
@@ -1716,14 +1741,36 @@ class Engine:
         finally:
             self.comfy(p, "stop")
 
-    def task_vj_backdrop(self, p, prompt=None, idea=None, room=None):
+    def task_vj_backdrop(self, p, prompt=None, idea=None, room=None, add=False, remove=False):
         """A new room for the light show (the user's prompt, or the model's from the user's words); with room, only
-        that part's variant of the room changes."""
+        that part's variant of the room (or that scene) changes. add: one more scene, another place (without a
+        prompt or idea the model invents it); remove: drop the scene `room`."""
         plan = p.jload("shots/vj_plan.json")
         if not plan:
             raise NeedsUser("no VJ plan yet")
         bd = plan.get("backdrop") or {}
-        if room:
+        if add or remove or room in vj.OWN_KEYS:
+            if not bd.get("prompt"):
+                raise NeedsUser("no light show room yet")
+            vs = bd.setdefault("variants", {})
+            if remove:
+                vs.pop(room, None)
+                vj.drop_scene(plan["rows"], room)
+                p.log(f"light show: scene {room[1:]} removed (its picture stays in the project folder)")
+            else:
+                if add:
+                    room = next((k for k in vj.OWN_KEYS if k not in vs), None)
+                    if not room:
+                        raise NeedsUser(f"at most {len(vj.OWN_KEYS) + 1} scenes")
+                if idea or not prompt:
+                    others = [bd["prompt"]] + [v["prompt"] for k, v in vs.items()
+                                               if k in vj.OWN_KEYS and k != room and v.get("prompt")]
+                    prompt = self.vj_backdrop_prompt(p, idea, others)
+                vs[room] = {"prompt": prompt.strip()[:800], "own": True}
+                if add:
+                    vj.join_scene(plan["rows"], room)
+            plan["backdrop"] = bd
+        elif room:
             if not bd.get("prompt"):
                 raise NeedsUser("no light show room yet")
             if idea:
@@ -1752,8 +1799,11 @@ class Engine:
                     if not prompt:
                         raise
                     p.log(f"  the model failed ({str(e)[:200]}); using the prompt as written")
-            # a new base room: the variants described the old one, so they are written again for the new one
-            plan["backdrop"] = {"prompt": prompt}
+            # a new base room: the variants described the old one, so they are written again for the new one; the
+            # scenes of their own stay
+            own = {k: v for k, v in (bd.get("variants") or {}).items() if k in vj.OWN_KEYS}
+            plan["backdrop"] = {"prompt": prompt, **({"variants": own} if own else {}),
+                                **({"props": bd["props"]} if bd.get("props") else {})}
         self.vj_write(p, plan)
         self._vj_invalidate(p)
 

@@ -19,6 +19,7 @@ looked soft and stair-stepped at the edges in the video) gets the missing parts 
 """
 import argparse
 import json
+import re
 import shutil
 import sys
 import time
@@ -36,6 +37,12 @@ SUFFIX = ("wide symmetrical view from the audience straight at the back wall, ey
           "back wall, side walls and ceiling structure, evenly and flatly lit by soft overcast daylight, no stage "
           "lights switched on, no light beams, no lens flare, no fog, empty, no people, no crowd, realistic "
           "architectural photograph, sharp details, no text, no letters, no watermark")
+# an outdoor place (its description says so): the sky is cut out (sky.png) and Blender puts a night sky / sunrise there
+OUTDOOR = re.compile(r"\b(outdoors?|open[- ]air|open sky)\b", re.I)
+SUFFIX_OUT = ("wide symmetrical view straight ahead at eye level, outdoors, clear open ground in front, evenly and flatly lit "
+              "by soft overcast daylight, plain uniform pale grey sky without clouds, no sun, no lamps switched on, no light "
+              "beams, no lens flare, no fog, empty, no people, no crowd, realistic photograph, sharp details, no text, "
+              "no letters, no signs, no watermark")
 MOGE_MODEL = "moge_2_vitl_normal_fp16.safetensors"
 UPSCALE_MODEL = "RealESRGAN_x4plus.safetensors"
 SAM_MODEL = "sam3.1_multiplex_fp16.safetensors"
@@ -91,7 +98,7 @@ def main():
         else:
             wf, b = load_role("t2i", root="." if Path("workflows").is_dir() else ROOT)
         extra = ", all surfaces matte, no reflections" if args.base else ""
-        wf = fill(wf, b, {"prompt": f"{args.prompt.rstrip('. ')}. {SUFFIX}{extra}.", "seed": args.seed,
+        wf = fill(wf, b, {"prompt": f"{args.prompt.rstrip('. ')}. {SUFFIX_OUT if OUTDOOR.search(args.prompt) else SUFFIX}{extra}.", "seed": args.seed,
                           "width": args.width, "height": args.height, "output": "ai-mv/backdrop"})
         if args.base:   # image-to-image from the base room (the t2i graph's VAE / sampler, the base as the latent)
             wf["970"] = {"class_type": "LoadImage", "inputs": {"image": upload(args.host, args.base)}}
@@ -105,6 +112,8 @@ def main():
         (d / "prompt.txt").write_text(args.prompt, encoding="utf-8")
         print(f"backdrop image: {img.as_posix()} ({time.time() - t0:.0f}s)", flush=True)
 
+    if OUTDOOR.search(args.prompt) and not (d / "sky.png").exists():
+        make_sky(args.host, d, img)
     texture_and_mesh(args.host, d, img, t0)
     if args.prop:
         try:
@@ -184,6 +193,22 @@ def sam_mask(host, img, text, tmp):
     m = np.asarray(Image.open(tmp).convert("L")) > 127
     Path(tmp).unlink()
     return m if m.sum() >= 200 else None
+
+
+def make_sky(host, d, img):
+    """<d>/sky.png: where the sky is (SAM3), grown 2 pixels so no pale fringe stays along roofs and trees; all black
+    when there is none (a canyon, a forest)."""
+    import numpy as np
+    from PIL import Image
+    from scipy import ndimage
+    m = sam_mask(host, img, "sky", d / "sky_raw.png")
+    if m is None:
+        with Image.open(img) as im:
+            m = np.zeros((im.size[1], im.size[0]), bool)
+    else:
+        m = ndimage.binary_dilation(m, iterations=2)
+    Image.fromarray((m * 255).astype(np.uint8)).save(d / "sky.png")
+    print(f"backdrop sky: {100 * m.mean():.0f}% of the picture", flush=True)
 
 
 def match_tone(src, ed, region, grow):
