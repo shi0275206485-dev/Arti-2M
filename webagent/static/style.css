@@ -304,6 +304,13 @@ button.danger:hover:not(:disabled) { background:var(--bad); color:#fff; }
 .vjbackdrop { display:flex; gap:14px; align-items:flex-start; flex-wrap:wrap; margin-bottom:10px; }
 .vjprops { margin:4px 0 12px; padding:10px 12px; border:1px solid #ffffff1a; border-radius:10px; }
 .vjprops .row { gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:4px; }
+.vjlight .row { margin-bottom:8px; column-gap:16px; }
+.vjlight input[type=range] { width:120px; }
+.vjsyms button { padding:4px 9px; font-size:12px; opacity:.5; }
+.vjsyms button.on { opacity:1; border-color:#8a7bff; background:#8a7bff33; }
+.vjsyms button i { font-style:normal; font-size:15px; margin-right:5px; }
+details.vjsyms summary { cursor:pointer; font-size:13px; }
+details.vjsyms button i { margin:0; }
 .vjbackdrop img { width:320px; max-width:100%; border-radius:8px; background:#000; }
 .vjbackdrop .col { display:flex; flex-direction:column; gap:6px; }
 .vjbackdrop textarea { width:100%; }

@@ -1440,6 +1440,10 @@ class Engine:
             n = 1 + len(own) if old.get("prompt") else int(self.opts(p).get("vjscenes") or 1)
             plan = vj.lightshow_plan(beats, rng, prompt, palette=sum(map(ord, p.dir.name)) % len(vj.SHOW_PALETTES),
                                      scenes=n)
+            if (was := p.jload("shots/vj_plan.json") or {}).get("rows"):   # redesigned: the lighting stays as it was set
+                plan.pop("lighting")
+                if was.get("lighting"):
+                    plan["lighting"] = was["lighting"]
             if own:   # keep the scenes made so far under their own keys (one may have been removed in between)
                 ren = dict(zip(vj.OWN_KEYS, own))
                 plan["backdrop"]["variants"] = {k: dict(v) for k, v in own.items()}
@@ -1482,7 +1486,7 @@ class Engine:
         if hero:
             plan["hero"] = hero
         old = p.jload("shots/vj_plan.json") or {}   # a rewrite keeps the light show's room and kind
-        for k in ("backdrop", "kind", "portraits"):
+        for k in ("backdrop", "kind", "portraits", "lighting"):
             if old.get(k) and not plan.get(k):
                 plan[k] = old[k]
         rooms = vj.bar_rooms(beats)   # light show rows from the model: each part in its own room
@@ -1491,7 +1495,7 @@ class Engine:
         for r in plan.get("rows") or []:
             if isinstance(r, dict) and r.get("template") == vj.LIGHTSHOW and "room" not in r:
                 o = was.get(r.get("first_bar"))   # the model does not write rooms: keep what these bars had
-                r.update({k: o[k] for k in ("room", "rooms", "room_every", "prop_on") if k in o} if o
+                r.update({k: o[k] for k in ("room", "rooms", "room_every", "prop_on", "light", "sky") if k in o} if o
                          else {"room": rooms.get(r.get("first_bar"), "")})
         self.vj_write(p, plan, beats)
 
@@ -2031,13 +2035,70 @@ class Engine:
             beats = p.jload("analysis/beats.json")
             (p.dir / "shots/vj_plan.json").write_text(json.dumps(plan, indent=1, ensure_ascii=False), encoding="utf-8")
             (p.dir / "shots/vj.json").write_text(json.dumps(vj.spec(plan, beats), indent=1), encoding="utf-8")
-        self.comfy(p, "stop")   # free the GPU (and the local LLM) for Blender
         w, h = vj.VJ_SIZES[self.opts(p)["aspect"]]
+        sp = p.jload("shots/vj.json") or {}
+        if not preview and vj.relit(plan) and sp.get("sections"):
+            if vj.relit_ok(sp):
+                sp["lighting"] = vj.relit(plan)
+                out = f"clips/vj/vj_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+                self.vj_lightmix(p, "shots/vj.json", sp, out, (w, h), self.time_args(p))
+                p.update(lambda s: s.setdefault("vj", {}).__setitem__("render", out))
+                return
+            p.log("light show: some parts are not light show scenes (or a scene has no picture): rendering with "
+                  "Blender instead of the painted lights")
+        self.comfy(p, "stop")   # free the GPU (and the local LLM) for Blender
         out = f"clips/vj/{'preview' if preview else 'vj'}_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
         self.sh(p, [SCRIPTS / "vj_render.py", "--out", out, "--width", w, "--height", h]
                 + (["--preview"] if preview else []) + self.time_args(p))
         key = "preview" if preview else "render"
         p.update(lambda s: s.setdefault("vj", {}).__setitem__(key, out))
+
+    def vj_lightmix(self, p, spec_file, spec, out, size, extra=()):
+        """The light show from painted light pictures: paint the missing ones (ComfyUI), then blend them to the beat
+        (CPU only). Both keep what is done, so a stopped job goes on from there."""
+        if any((s.get("props") or []) for s in spec["sections"]):
+            p.log("light show: objects do not move with painted lights (only with the Blender lighting)")
+        missing, total = vj.light_pictures(spec, p.dir)
+        if missing:
+            p.log(f"light show: painting {missing} of {total} light pictures (about "
+                  f"{max(1, round(missing * vj.LIGHT_PAINT_S / 60))} min)...")
+            self.need_ram(p, RAM_FRAMES_GB, "light pictures")
+            self.ensure_comfy(p)
+            try:
+                self.sh(p, [SCRIPTS / "vj_relight.py", "--spec", spec_file])
+            finally:
+                if not self.stopping():
+                    self.comfy(p, "stop")
+        self.need_ram(p, 6, "the light mix")
+        jobs = max(1, min(4, int((self.free_ram_gb() - 3) / 2)))   # about 2 GB per process at full size
+        self.sh(p, [SCRIPTS / "vj_lightmix.py", "--spec", spec_file, "--out", out, "--size", f"{size[0]}x{size[1]}",
+                    "--jobs", jobs, *extra])
+        if not (p.dir / out).exists():
+            raise RuntimeError("the light mix wrote no video")
+
+    def task_vj_light_try(self, p, bar, lighting, row_light=None):
+        """A few seconds of the light show with the song, small, with settings that may not be saved yet."""
+        plan, beats = p.jload("shots/vj_plan.json"), p.jload("analysis/beats.json")
+        row = next(r for r in plan["rows"] if r["first_bar"] <= bar <= r["last_bar"])
+        row.pop("light", None)
+        if row_light:
+            row["light"] = row_light
+        plan["lighting"] = lighting
+        sp = vj.spec(plan, beats)
+        bars = {b["index"]: b for b in beats["bars"]}
+        a = bars[bar]["start"]
+        b = min(bars[row["last_bar"]]["end"], a + 8)
+        sp["sections"] = [s for s in sp["sections"] if s["start"] < b and s["end"] > a]
+        if not vj.relit_ok(sp):
+            raise NeedsUser("this part has no scene picture yet: save the plan first")
+        # the first section also covers what is before it, so the frame numbers stay those of the song
+        w, h = vj.VJ_SIZES[self.opts(p)["aspect"]]
+        (p.dir / "shots/vj_try.json").write_text(json.dumps(sp, indent=1), encoding="utf-8")
+        out = f"clips/vj/try/try_{time.strftime('%Y%m%d_%H%M%S')}.mp4"
+        self.vj_lightmix(p, "shots/vj_try.json", sp, out, (w // 2, h // 2),
+                         ["--start", f"{a:.3f}", "--end", f"{b:.3f}", "--audio", "audio/song.wav"])
+        p.update(lambda s: s.setdefault("vj", {}).__setitem__("light_try", {"file": out, "bar": bar}))
+        p.log(f"light show sample: {out}")
 
     def vj_assemble(self, p):
         src = (p.load().get("vj") or {}).get("render")
@@ -2060,7 +2121,7 @@ class Engine:
 
     def task_vj_save(self, p, plan):
         old = p.jload("shots/vj_plan.json") or {}
-        for k in ("kind", "backdrop", "portraits", "portrait"):   # the page's plan may leave these out: keep the scene / leads
+        for k in ("kind", "backdrop", "portraits", "portrait", "lighting"):   # the page's plan may leave these out: keep the scene / leads
             if k in old and k not in plan:
                 plan[k] = old[k]
         self.vj_write(p, plan)

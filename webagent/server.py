@@ -226,6 +226,7 @@ def project(pid: str, log_lines: int = 200):
                    "hero_envs": list(vj.HERO_ENVS), "hero_motions": list(vj.HERO_MOTIONS), "materials": list(vj.MATERIALS),
                    "hero_acts": list(vj.HERO_ACTS), "trail_shapes": list(vj.TRAIL_SHAPES), "room_labels": vj.ROOM_LABELS,
                    "own_scenes": list(vj.OWN_KEYS), "room_every": list(vj.ROOM_EVERY),
+                   "light": _vj_light(p),
                    "portrait_desc": vj.PORTRAIT_DESC, "max_leads": vj.MAX_LEADS, "switch_bars": list(vj.SWITCH_BARS), "lead_layouts": list(vj.LEAD_LAYOUTS), "orbit_n": list(vj.ORBIT_N),
                    "hero": ENGINE.vj_hero(p) if is_vj else None, "busy": bool(jobs_for(pid)),
                    "sections": [{k: x.get(k) for k in ("index", "name", "start", "end")}
@@ -415,6 +416,14 @@ def montage_opts(pid: str, rng: str | dict | None = Body(None, alias="range"), a
     return {"opts": ENGINE.opts(p), "reframe": reframe}
 
 
+def _vj_light(p):
+    """What the page needs for the light show's lighting settings, and how many light pictures are still to paint."""
+    sp = p.jload("shots/vj.json") or {}
+    missing, total = vj.light_pictures(sp, p.dir) if sp.get("sections") else (0, 0)
+    return {"defaults": vj.LIGHT_DEFAULT, "symbols": list(vj.LIGHT_SYMBOLS), "layouts": list(vj.LIGHT_LAYOUTS),
+            "missing": missing, "total": total, "paint_s": vj.LIGHT_PAINT_S}
+
+
 @app.post("/api/projects/{pid}/vj")
 def vj_save(pid: str, plan: dict = Body(..., embed=True)):
     """VJ mode: save the edited plan (rows over the bar grid); preview / render / cut become out of date."""
@@ -436,7 +445,25 @@ def vj_save(pid: str, plan: dict = Body(..., embed=True)):
                                         **({"kind": plan["kind"]} if plan.get("kind") in (vj.LIGHTSHOW, vj.PORTRAIT) else {}),
                                         **({"portraits": [x for x in plan["portraits"] if isinstance(x, dict)][:vj.MAX_LEADS]}
                                            if isinstance(plan.get("portraits"), list) else {}),
-                                        **({"backdrop": bd} if (bd := vj.clean_backdrop(plan.get("backdrop"))) else {})})
+                                        **({"backdrop": bd} if (bd := vj.clean_backdrop(plan.get("backdrop"))) else {}),
+                                        **({"lighting": li} if (li := vj.clean_light(plan.get("lighting"))) else {})})
+    return {"ok": True}
+
+
+@app.post("/api/projects/{pid}/vj/light_try")
+def vj_light_try(pid: str, bar: int = Body(...), lighting: dict = Body(...), light: dict | None = Body(None)):
+    """8 seconds of the light show from `bar` with these settings (saved or not); light: that part's own ones."""
+    p = proj(pid)
+    plan = p.jload("shots/vj_plan.json") if ENGINE.is_vj(p) else None
+    if not plan or plan.get("kind") != vj.LIGHTSHOW:
+        raise HTTPException(400, "no light show plan yet")
+    row = next((r for r in plan["rows"] if r["first_bar"] <= bar <= r["last_bar"]), None)
+    if not row or row["template"] != vj.LIGHTSHOW:
+        raise HTTPException(400, "that part is not a light show scene")
+    lighting = vj.clean_light(lighting)
+    if lighting["engine"] == "mesh":
+        raise HTTPException(400, "samples work with the painted lights only")
+    ENGINE.submit(pid, "vj_light_try", bar=bar, lighting=lighting, row_light=vj.clean_light(light, row=True))
     return {"ok": True}
 
 

@@ -673,7 +673,7 @@ def lightshow_plan(beats, rng=None, prompt=None, palette=0, scenes=1):
     rows = clip_rows(rows, beats, rng)
     if scenes > 1:
         own = list(OWN_KEYS[:scenes - 1])
-        return {"idea": f"light show in {len(own) + 1} places", "background": "#000000", "kind": LIGHTSHOW,
+        return {"idea": f"light show in {len(own) + 1} places", "background": "#000000", "kind": LIGHTSHOW, "lighting": dict(LIGHT_DEFAULT),
                 "backdrop": {"prompt": prompt or DEFAULT_BACKDROP, "variants": {k: {"own": True} for k in own}},
                 "rows": spread_scenes(rows, [""] + own)}
     keys = list(dict.fromkeys(r["room"] for r in rows if r["room"]))[:MAX_ROOMS]
@@ -684,7 +684,7 @@ def lightshow_plan(beats, rng=None, prompt=None, palette=0, scenes=1):
     if keys:
         bd["variants"] = {k: {} for k in keys}   # descriptions: the model (engine.vj_backdrop) or default_variant
     return {"idea": "light show: one room, transformed per part of the song", "background": "#000000",
-            "kind": LIGHTSHOW, "backdrop": bd, "rows": rows}
+            "kind": LIGHTSHOW, "lighting": dict(LIGHT_DEFAULT), "backdrop": bd, "rows": rows}
 
 
 def clip_rows(rows, beats, rng):
@@ -692,6 +692,66 @@ def clip_rows(rows, beats, rng):
         return rows
     out = [dict(r, first_bar=max(r["first_bar"], rng[0]), last_bar=min(r["last_bar"], rng[1])) for r in rows]
     return [r for r in out if r["first_bar"] <= r["last_bar"]]
+
+
+# light show lighting (scripts/vj_lightmix.py): "dark" / "full" blend painted light pictures of each scene
+# (scripts/vj_relight.py), "mesh" is the older Blender render of the depth mesh (the only one that moves objects)
+LIGHT_ENGINES = ("dark", "full", "mesh")
+LIGHT_RATES = ("slow", "normal", "fast")
+LIGHT_FADES = ("short", "normal", "long")
+LIGHT_SYMBOLS = ("circle", "star", "pentagon", "ring", "triangle", "heart", "hexagon", "bolt", "target", "diamond", "moon",
+                 "pentagram", "plus", "sun", "cross", "spiral", "dots", "note")
+LIGHT_LAYOUTS = ("chase", "pair", "big", "row", "floor")
+LIGHT_DEFAULT = {"engine": "dark", "base": 0.03, "rate": "normal", "fade": "normal", "gobo": 0.5, "bright": 1.0, "beams": 1.0,
+                 "spin": True, "flash": True, "symbols": [], "layouts": []}
+LIGHT_PAINT_S = 32   # seconds to paint one light picture
+
+
+def clean_light(x, row=False):
+    """Lighting settings with bad values dropped. row: only what one part may change (unset = like the whole show)."""
+    if not isinstance(x, dict):
+        return None
+    out = {}
+    for k, ok in (("engine", LIGHT_ENGINES), ("rate", LIGHT_RATES), ("fade", LIGHT_FADES)):
+        if isinstance(x.get(k), str) and x[k] in ok:
+            out[k] = x[k]
+    for k, lo, hi in (("base", 0, 0.4), ("gobo", 0, 1), ("bright", 0.3, 2), ("beams", 0, 2)):
+        v = x.get(k)
+        if isinstance(v, (int, float)) and not isinstance(v, bool) and v == v:
+            out[k] = round(max(lo, min(hi, float(v))), 2)
+    for k in ("spin", "flash"):
+        if isinstance(x.get(k), bool):
+            out[k] = x[k]
+    for k, ok in (("symbols", LIGHT_SYMBOLS), ("layouts", LIGHT_LAYOUTS)):
+        if isinstance(x.get(k), list):
+            got = [n for n in ok if n in x[k]]
+            out[k] = [] if len(got) == len(ok) else got   # all = empty
+    if row:
+        out = {k: out[k] for k in ("rate", "gobo", "symbols") if k in out and (k != "symbols" or out[k])}
+        return out or None
+    return {**LIGHT_DEFAULT, **out}
+
+
+def relit(plan):
+    """The plan's lighting when it is drawn from painted light pictures, else None (Blender)."""
+    li = clean_light(plan.get("lighting"))
+    return li if li and li["engine"] != "mesh" and plan.get("kind") == LIGHTSHOW else None
+
+
+def relit_ok(spec):
+    """Whether every section is a light show scene with its picture (the mixer draws nothing else)."""
+    return bool(spec["sections"]) and all(s["template"] == LIGHTSHOW and s.get("backdrop") for s in spec["sections"])
+
+
+def light_pictures(spec, root):
+    """(missing, all) light pictures of a spec; the same naming as scripts/vj_relight.py."""
+    need = set()
+    for s in spec["sections"]:
+        if s.get("backdrop"):
+            key = hashlib.sha1("|".join((list(s["palette"]) * 2)[:3]).encode()).hexdigest()[:8]
+            for n in ("left", "right", "up", "back", "cross", "moon") + (("dawn",) if s.get("dawn") else ()):
+                need.add(f"{s['backdrop']}/lights/{key}/{n}.png")
+    return sum(not (root / x).exists() for x in need), len(need)
 
 
 def clean_row(r):
@@ -715,6 +775,8 @@ def clean_row(r):
             row["room"] = rs[0]
         if r.get("sky") == "dawn":   # outdoor scenes: the sun rises over this part (else a night sky)
             row["sky"] = "dawn"
+        if (li := clean_light(r.get("light"), row=True)):   # this part's own lighting
+            row["light"] = li
         if isinstance(r.get("prop_on"), bool):   # the moving object moves in this part (unset: loud parts only)
             row["prop_on"] = r["prop_on"]
     if row["template"] == PORTRAIT:
@@ -794,6 +856,8 @@ def normalize(plan, beats, rng=None):
     res = {"idea": plan.get("idea") or "", "background": bg, "hero": hero, "rows": out}
     if plan.get("kind") in (LIGHTSHOW, PORTRAIT):
         res["kind"] = plan["kind"]
+    if plan.get("kind") == LIGHTSHOW and (li := clean_light(plan.get("lighting"))):   # none: older plans, Blender
+        res["lighting"] = li
     leads = clean_leads(plan)
     if not leads and any(r["template"] == PORTRAIT for r in out):
         leads = clean_leads({"portraits": [{"prompt": DEFAULT_PORTRAIT, "seed": 7}]})
@@ -892,6 +956,8 @@ def spec(plan, beats, seed=7):
             d = room_dir(plan, r.get("room"))
             if d:
                 secs[-1].update(backdrop=d, haze=1.0)
+                if r.get("light"):
+                    secs[-1]["light"] = r["light"]
                 if r.get("sky") == "dawn":
                     secs[-1]["dawn"] = [secs[-1]["start"], secs[-1]["end"]]
                 props = [{"slug": prop_slug(x["text"]), "motion": x["motion"], "on": prop_on(r)}
@@ -933,7 +999,8 @@ def spec(plan, beats, seed=7):
                 secs[-1]["template"] = "particles"
     for x, y in zip(secs, secs[1:]):   # contiguous
         y["start"] = x["end"]
-    return {"seed": seed, "background": plan["background"], "sections": secs}
+    li = relit(plan)
+    return {"seed": seed, "background": plan["background"], **({"lighting": li} if li else {}), "sections": secs}
 
 
 def scene_for_render(scene, row_camera):

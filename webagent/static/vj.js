@@ -23,6 +23,92 @@ let vjHeroPick = null;   // the VJ maker's lead model
 
 let vjEdit = null;   // {pid, plan (working copy), dirty, msg}
 
+const VJ_SYM = { circle: ["●", "圆形"], star: ["★", "五角星"], pentagon: ["⬠", "五边形"], ring: ["○", "圆环"], triangle: ["△", "三角"], heart: ["♥", "爱心"],
+  hexagon: ["⬡", "六边形"], bolt: ["ϟ", "闪电"], target: ["◎", "靶心"], diamond: ["◇", "菱形"], moon: ["☾", "月牙"], pentagram: ["⛤", "线条五芒星"],
+  plus: ["✚", "十字"], sun: ["☀", "太阳"], cross: ["✖", "叉"], spiral: ["@", "螺旋"], dots: ["⁙", "圆点阵"], note: ["♫", "音符"] };
+const VJ_LAY = { chase: "依次追着亮", pair: "左右成对再到中间", big: "一个超大的", row: "一排五个", floor: "打在地面" };
+const VJ_GOBO = [[0, "不用"], [0.25, "少（每 4 小节一次）"], [0.5, "一半（隔一小节）"], [0.75, "多"], [1, "全部"]];
+const VJ_RATE = { slow: "慢", normal: "正常（高能段一拍两下）", fast: "快（高能段一拍四下）" };
+const VJ_FADE = { short: "短促", normal: "正常", long: "拖长" };
+
+// the light show's lighting: settings for the whole show (plan.lighting); one part's own ones are in its row (r.light)
+function vjLightPanel(plan) {
+  const L = data.vj.light, li = plan.lighting || { engine: "mesh" }, dark = li.engine === "dark", busy = data.vj.busy;
+  const sel = (k, opts) => `<select data-li="${k}" style="width:auto">${opts.map(([v, l]) => `<option value="${v}" ${String(v) === String(li[k]) ? "selected" : ""}>${esc(t(l))}</option>`).join("")}</select>`;
+  const range = (k, lab, min, max, step) => `<label class="row">${t(lab)} <input type="range" data-li="${k}" min="${min}" max="${max}" step="${step}" value="${li[k]}"> <span>${Math.round(li[k] * 100)}%</span></label>`;
+  const on = (k, x) => !(li[k] || []).length || li[k].includes(x);
+  const tryF = data.state.vj?.light_try;
+  const parts = plan.rows.filter((r) => r.template === "lightshow");
+  const tryBar = parts.some((r) => r.first_bar === vjEdit.tryBar) ? vjEdit.tryBar : (parts.find((r) => r.intensity >= 0.8) || parts[0] || {}).first_bar;
+  const paint = li.engine === "mesh" ? "" : L.missing
+    ? t("还有 {0} 张灯光图要画（共 {1} 张，约 {2} 分钟），第一次试看或渲染时自动画，画完一直能用。", L.missing, L.total, Math.max(1, Math.round(L.missing * L.paint_s / 60)))
+    : L.total ? t("灯光图已画好（{0} 张）：改下面的设置不用重新出图，只重新渲染。改配色要重画那一段的图。", L.total) : "";
+  return `<div class="vjprops vjlight"><div class="row"><b>${t("打光方式")}</b>
+      ${sel("engine", [["dark", "黑暗中逐处打光（推荐）"], ["full", "整个场景亮着，每拍换灯"], ["mesh", "旧版：Blender 伪3D 场景"]])}
+      <span class="muted small">${paint}</span></div>
+    ${li.engine === "mesh" ? `<span class="muted small">${t("旧版直接照亮伪3D 模型，画面较糊，但镜头幅度大，场景里的物体能动。")}</span>` : ""}
+    ${(plan.backdrop?.props || []).length && li.engine !== "mesh" ? `<span class="muted small">⚠ ${t("这种打光方式里，场景中的物体不会动；要让它动请选「旧版」。")}</span>` : ""}
+    ${dark ? `<div class="row">${range("base", "底色亮度", 0, 0.4, 0.01)}
+      <label class="row">${t("打光速度")} ${sel("rate", Object.entries(VJ_RATE))}</label>
+      <label class="row">${t("灯灭得多快")} ${sel("fade", Object.entries(VJ_FADE))}</label></div>
+    <div class="row">${range("beams", "光柱", 0, 2, 0.1)}
+      <label class="row"><input type="checkbox" data-li="flash" ${li.flash ? "checked" : ""}> ${t("高能段每小节第一下全场亮")}</label></div>
+    <div class="row"><label class="row">${t("图案光")} ${sel("gobo", VJ_GOBO)}</label>
+      ${range("bright", "图案亮度", 0.3, 2, 0.1)}
+      <label class="row"><input type="checkbox" data-li="spin" ${li.spin ? "checked" : ""}> ${t("图案慢慢转动")}</label></div>
+    ${li.gobo > 0 ? `<div class="row vjsyms"><span class="muted">${t("图案")}</span>${L.symbols.map((k) => `<button type="button" data-sym="${k}" class="${on("symbols", k) ? "on" : ""}" aria-pressed="${on("symbols", k)}" title="${esc(t(VJ_SYM[k][1]))}"><i>${VJ_SYM[k][0]}</i>${esc(t(VJ_SYM[k][1]))}</button>`).join("")}
+      <button type="button" data-symall>${t("全选")}</button></div>
+    <div class="row vjsyms"><span class="muted">${t("排法")}</span>${L.layouts.map((k) => `<button type="button" data-lay="${k}" class="${on("layouts", k) ? "on" : ""}" aria-pressed="${on("layouts", k)}">${esc(t(VJ_LAY[k]))}</button>`).join("")}</div>` : ""}` : ""}
+    ${li.engine !== "mesh" && parts.length ? `<div class="row"><b>${t("试看 8 秒")}</b>
+      <select id="vjtrybar" style="width:auto">${parts.map((r) => `<option value="${r.first_bar}" ${r.first_bar === tryBar ? "selected" : ""}>${t("小节")} ${r.first_bar}–${r.last_bar} ${esc(vjSection(r.first_bar))}</option>`).join("")}</select>
+      <button id="vjtry" ${busy || !plan.backdrop?.dir ? "disabled" : ""}>${busy ? t("处理中…") : t("试看")}</button>
+      <span class="muted small">${t("用现在的设置（不用先保存）渲染几秒带音乐的小样，约半分钟。")}</span></div>
+      ${tryF ? `<video controls src="${F(tryF.file)}" style="width:100%;max-width:640px;border-radius:8px;display:block"></video>
+        <span class="muted small">${t("最近一次试看：从第 {0} 小节开始", tryF.bar)}</span>` : ""}` : ""}</div>`;
+}
+
+function bindVjLight(box, plan, touch) {
+  const el = box.querySelector(".vjlight");
+  if (!el) return;
+  const L = data.vj.light, li = () => plan.lighting ||= { ...structuredClone(L.defaults), engine: "mesh" };
+  const changed = () => { touch(); $("#vjsave").disabled = false; };
+  el.querySelectorAll("[data-li]").forEach((x) => {
+    const k = x.dataset.li;
+    x[x.type === "range" ? "oninput" : "onchange"] = () => {
+      li()[k] = x.type === "checkbox" ? x.checked : x.type === "range" || k === "gobo" ? +x.value : x.value;
+      changed();
+      if (x.type === "range") x.nextElementSibling.textContent = Math.round(+x.value * 100) + "%";
+      else renderVj();
+    };
+  });
+  const toggle = (k, name, all) => {   // an empty list means all of them; the last one stays on
+    const cur = li()[k].length ? li()[k] : all, next = cur.includes(name) ? cur.filter((x) => x !== name) : [...cur, name];
+    if (!next.length) return;
+    li()[k] = next.length === all.length ? [] : next; changed(); renderVj();
+  };
+  el.querySelectorAll("[data-sym]").forEach((b) => b.onclick = () => toggle("symbols", b.dataset.sym, L.symbols));
+  el.querySelectorAll("[data-lay]").forEach((b) => b.onclick = () => toggle("layouts", b.dataset.lay, L.layouts));
+  const all = el.querySelector("[data-symall]"); if (all) all.onclick = () => { li().symbols = []; changed(); renderVj(); };
+  $("#vjtrybar") && ($("#vjtrybar").onchange = (e) => { vjEdit.tryBar = +e.target.value; });
+  $("#vjtry") && ($("#vjtry").onclick = async (e) => {
+    const bar = +$("#vjtrybar").value, r = plan.rows.find((x) => x.first_bar === bar) || {};
+    if (!(data.vj.plan.rows || []).some((x) => x.first_bar === bar)) return alert(t("这一段是新拆出来的，先保存方案再试看。"));
+    try { await api(`/api/projects/${cur}/vj/light_try`, { bar, lighting: li(), light: r.light || null }); }
+    catch (err) { let m = err.message; try { m = JSON.parse(m).detail || m; } catch (_) { /* text */ } return alert(m); }
+    vjEdit.tryBar = bar; e.target.disabled = true; e.target.textContent = t("处理中…");
+  });
+}
+
+// one part's own lighting: unset = like the whole show
+function vjRowLight(r, plan) {
+  if (plan.lighting?.engine !== "dark") return "";
+  const own = r.light || {}, S = data.vj.light.symbols;
+  const pick = (k, opts) => `<select data-rl="${k}" style="width:auto"><option value="">${t("同整体")}</option>${opts.map(([v, l]) => `<option value="${v}" ${own[k] !== undefined && String(own[k]) === String(v) ? "selected" : ""}>${esc(t(l))}</option>`).join("")}</select>`;
+  return `<label class="row" style="white-space:nowrap">${t("图案光")} ${pick("gobo", VJ_GOBO)}</label>
+    <label class="row" style="white-space:nowrap">${t("打光速度")} ${pick("rate", Object.entries(VJ_RATE))}</label>
+    <details class="vjsyms" ${(own.symbols || []).length ? "open" : ""}><summary>${t("这段的图案")}${(own.symbols || []).length ? "" : ` · ${t("同整体")}`}</summary><div class="row">${S.map((k) => `<button type="button" data-rsym="${k}" class="${(own.symbols || []).includes(k) ? "on" : ""}" aria-pressed="${(own.symbols || []).includes(k)}" title="${esc(t(VJ_SYM[k][1]))}"><i>${VJ_SYM[k][0]}</i></button>`).join("")}</div></details>`;
+}
+
 function vjBarTime(i) {
   const b = (data.vj?.bars || []).find((x) => x[0] === i);
   return b ? b[1] : 0;
@@ -48,7 +134,7 @@ function vjPanel(stage) {
   if (stage === "videos") {
     return (v.render ? `<video controls muted src="${F(v.render)}" style="width:100%;border-radius:8px;display:block"></video>
       <p class="muted">${t("高清渲染（无声）：下一步成片会配上歌曲、字幕和调色。")}</p>`
-      : `<p class="muted">${t("用 Blender EEVEE 按成片尺寸渲染整首歌。")}</p>`) + actionsBar(stage,
+      : `<p class="muted">${t(data.vj?.plan?.lighting && data.vj.plan.lighting.engine !== "mesh" ? "按成片尺寸渲染整首歌：先画缺的灯光图，再跟着节奏混光（3 分钟的歌约 15 分钟；没改过的段落直接用上次的）。" : "用 Blender EEVEE 按成片尺寸渲染整首歌。")}</p>`) + actionsBar(stage,
       v.render && st.stages.videos.status !== "running" ? `<button data-run="videos">${t("重新渲染")}</button>` : "");
   }
   if (stage === "refs") return `<p class="muted">${t("VJ 模式没有成员，这一步自动跳过。")}</p>` + actionsBar(stage);
@@ -105,6 +191,7 @@ function renderVj() {
       <div class="row"><input id="vjscidea" placeholder="${esc(t("另一个地方（可空：由模型按画面想法设计一个不同的场景）"))}" style="flex:1;min-width:260px">
         <button id="vjscadd" ${data.vj.busy ? "disabled" : ""}>${data.vj.busy ? t("处理中…") : t("添加")}</button></div>
       <span class="muted small">${t("和换材质不同，这是完全另一个地方（最多 {0} 个场景，每个约 1.5 分钟）。新场景会加入副歌等高能段的轮换；其他段落在下面方案表里勾选。", ownKeys.length + 1)}</span></div></div>` : ""}
+    ${vjLightPanel(plan)}
     <div class="vjprops"><div class="row"><b>${t("让场景里的物体动起来")}</b>
       <input id="vjpropt" value="${esc((bd.props || [])[0]?.text || "")}" placeholder="${esc(t("物体（英文），例如 bell、chandelier、christmas tree"))}" style="flex:1;min-width:200px">
       <select id="vjpropm">${[["swing", "悬挂摆动（跟着拍子左右摆）"], ["sway", "立着摇晃（从底部慢慢晃）"], ["pulse", "随底鼓弹一下"]].map(([k, l]) => `<option value="${k}" ${((bd.props || [])[0]?.motion || "swing") === k ? "selected" : ""}>${t(l)}</option>`).join("")}</select>
@@ -170,7 +257,8 @@ function renderVj() {
         ${more.length ? `<select data-rmore style="width:auto"><option value="">${esc(t("＋ 换材质的场景…"))}</option>${more.map((k) => `<option value="${esc(k)}">${esc(roomName(k))}</option>`).join("")}</select>` : ""}
         ${on.length > 1 ? `<label class="row" style="white-space:nowrap">${t("每")} <select data-hk="room_every" style="width:auto">${(data.vj.room_every || [2, 4, 8, 16]).map((n) => `<option value="${n}" ${n === (r.room_every || 4) ? "selected" : ""}>${n}</option>`).join("")}</select> ${t("小节换场景")}</label>` : ""}
         ${(bd.props || []).length ? `<label class="row" style="white-space:nowrap"><input type="checkbox" data-propon ${(typeof r.prop_on === "boolean" ? r.prop_on : (["chorus", "drop"].includes(r.room) || r.intensity >= 0.8)) ? "checked" : ""}> ${esc(t("{0} 在这段动", bd.props[0].text))}</label>` : ""}
-        <span class="muted small">${t("勾选多个场景，这一段就在它们之间轮换，在黑场里切。")}</span></div></td></tr>`;
+        <span class="muted small">${t("勾选多个场景，这一段就在它们之间轮换，在黑场里切。")}</span></div>
+        ${plan.lighting?.engine === "dark" ? `<div class="row" style="flex-wrap:wrap">${vjRowLight(r, plan)}</div>` : ""}</td></tr>`;
     }
     if (r.template === "portrait" && leads.length) {
       const on = r.leads && r.leads.length ? r.leads : [leads[0].key];
@@ -203,6 +291,7 @@ function renderVj() {
     ${vjEdit.dirty ? `<button id="vjundo">${t("放弃修改")}</button>` : ""}<span class="muted">${esc(vjEdit.msg)}</span></div>`;
   box.innerHTML = h;
   const touch = () => { vjEdit.dirty = true; vjEdit.msg = t("有未保存的修改"); };
+  bindVjLight(box, plan, touch);
   box.querySelectorAll("tr[data-i]").forEach((tr) => {
     const r = plan.rows[+tr.dataset.i];
     tr.querySelectorAll("[data-k]").forEach((el) => el.oninput = () => {
@@ -259,6 +348,18 @@ function renderVj() {
       if (el.checked) rs.push(el.dataset.rk);
       if (!rs.length) { el.checked = true; return; }   // a part needs a room
       setRooms(rs);
+    });
+    const setLight = (k, v) => {
+      const l = { ...(r.light || {}) };
+      if (v === "" || (Array.isArray(v) && !v.length)) delete l[k]; else l[k] = v;
+      if (Object.keys(l).length) r.light = l; else delete r.light;
+      touch(); $("#vjsave").disabled = false;
+    };
+    tr.querySelectorAll("[data-rl]").forEach((el) => el.onchange = () => setLight(el.dataset.rl, el.value !== "" && el.dataset.rl === "gobo" ? +el.value : el.value));
+    tr.querySelectorAll("[data-rsym]").forEach((el) => el.onclick = () => {
+      const now = r.light?.symbols || [], k = el.dataset.rsym;
+      setLight("symbols", now.includes(k) ? now.filter((x) => x !== k) : [...now, k]);
+      renderVj();
     });
     const rm = tr.querySelector("[data-rmore]"); if (rm) rm.onchange = () => { if (rm.value) setRooms([...rowRooms(r), rm.value]); };
     tr.querySelectorAll("[data-propon]").forEach((el) => el.onchange = () => { r.prop_on = el.checked; touch(); $("#vjsave").disabled = false; });
