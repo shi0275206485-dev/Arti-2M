@@ -78,6 +78,17 @@ CROWD = re.compile(r"\b(crowd|animals?|cats?|dogs?|rabbits?|fox(es)?|bears?|peng
                    r"reindeer|dancers?|creatures?)\b", re.I)
 
 
+# people far behind the member (a beach: surfers and swimmers on the sea): "X is the only person in the frame" would
+# contradict them, and "only the scenery moves" would freeze them in an insert
+FAR = re.compile(r"\b(surfers?|swimmers?|bathers?|paddle ?boarders?|kayakers?)\b", re.I)
+
+
+def far_people(r):
+    """"surfers and swimmers" named in the action, or ""."""
+    found = dict.fromkeys(m.group(1).lower() for m in FAR.finditer(r.get("action") or ""))
+    return " and ".join(found)
+
+
 def armed(r):
     return bool(GUN.search(" ".join([r.get("action") or "", r.get("motion") or ""])))
 
@@ -827,7 +838,9 @@ def frame_prompt(r, lights, members_info, vmode="stage"):
             gaze = (("" if "{" in gaze or not gaze else ", eyes fixed on an opponent just outside the frame") +
                     ((GUN_FRAME if shooting(r) else GUN_HOLD) if armed(r) else FIGHT_FRAME))
         x = extra(r)
-        lock = (f"{{{one}}} and the {x} are the only two people in the frame" if x else
+        far = far_people(r)
+        lock = (f"{{{one}}} is the only person in the foreground, the {far} far behind on the sea are tiny" if far else
+                f"{{{one}}} and the {x} are the only two people in the frame" if x else
                 f"{{{one}}} is the only {'person' if nat == 'person' else 'character'} in the frame")
         return f"{action}{gaze}, {_angle(r, story)}, {where}, {light}{tail}, {lock}"
     if k == "duo":
@@ -905,6 +918,8 @@ def motion_prompt(r, members_info, vmode="stage"):
     if k in ("stage_wide", "back_view"):
         return m + (", the two people stay in place, no dancing" if vmode == "story"
                     else ", the performers stand still on the stage, no dancing")
+    if far_people(r):
+        return m + f", the {far_people(r)} keep their size and shape and move naturally with the water, steady camera"
     # LTX runs at cfg=1 and ignores negations ("no people" tends to ADD people): say it positively
     return m + (", only the scenery and the objects already in the first frame move" if vmode != "stage"
                 else ", steady bright light, everyone in the first frame stays in view, the camera stays still"
